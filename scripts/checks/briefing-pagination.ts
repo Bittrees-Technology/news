@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {Pool} from 'pg';
 import {briefingBatch} from '../../lib/briefing-feed';
+import {briefingFingerprintSql} from '../../lib/briefing-semantic-review';
 import {sourceEvidence} from '../../lib/source-evidence';
 
 if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable PostgreSQL database');
@@ -14,7 +15,7 @@ try{
  await db.query('CREATE TEMP TABLE items(id text PRIMARY KEY,source_id text,kind text,title text,excerpt text,url text,source_context text,published_at timestamptz,fetched_at timestamptz,owner_id uuid)');
  await db.query('CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)');
  await db.query('CREATE TEMP TABLE briefing_versions(item_id text,cid text,document jsonb,created_at timestamptz)');
- await db.query('CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text)');
+ await db.query('CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text,reviewed_at timestamptz)');
  const item={source_id:'bbc-world',title:'Reported news',kind:'article',excerpt:'Original source evidence.'};
  const doc={...item,source:{url:'https://example.org/story'},evidence:sourceEvidence(item),briefing:{
   overview:'The publisher reports a new development in the original source.',points:['The source provided a description of the event.'],
@@ -42,5 +43,10 @@ try{
  assert.equal(second.next,null);
  assert.equal((await briefingBatch(null,id(1),snapshot)).entries[0].id,id(1));
  assert.equal((await briefingBatch(id(3),null,snapshot)).entries[0].id,id(1));
+ // A saved draft approved after generation enters in review order and stays outside older snapshots.
+ await db.query(`INSERT INTO quality_reviews SELECT 'briefing_semantics',i.id,'briefing_approved',${briefingFingerprintSql('i','s.document')},'2026-11-20T10:00:00Z'
+   FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1`,[id(5)]);
+ assert.equal((await briefingBatch(null,null,snapshot)).entries[0].id,id(5));
+ assert.deepEqual((await briefingBatch(null,id(5),'2026-11-20T09:59:59Z')).entries,[]);
  console.log('PASS: dense review gaps, publication times, sub-millisecond cursors, private stories, archived-only posts, legacy links and terminal page.');
 }finally{await db.query('ROLLBACK');db.release();await pool.end();delete (globalThis as any).newsPool;}

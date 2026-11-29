@@ -17,7 +17,7 @@ try{
  await d.query(`CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE briefing_versions(item_id text,document jsonb,cid text,created_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE translations(key text,payload jsonb,result jsonb,status text)`);
- await d.query(`CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text)`);
+ await d.query(`CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text,reviewed_at timestamptz)`);
  const snapshot='2026-11-27T12:00:00Z';
  const briefing={overview:'A complete briefing describing the facts reported by the publisher.',points:['The original source provides the reported details.'],context:'The source provides the available background.',limitations:'Further independent details were not available.'};
  for(let n=1;n<=45;n++){

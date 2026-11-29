@@ -6,17 +6,19 @@ import {publishedBriefingEntries} from './briefing-display';
 // If only immutable history survives, use the latest archived version of that post.
 const historySql=`WITH documents AS (
  SELECT s.item_id,s.document,s.cid,
-   CASE WHEN s.pinned_at<=$1 THEN s.pinned_at ELSE s.generated_at END AS published
+   CASE WHEN s.pinned_at<=$1 THEN s.pinned_at END AS published,s.generated_at
  FROM story_documents s WHERE s.document IS NOT NULL
  UNION ALL
- (SELECT DISTINCT ON (v.item_id) v.item_id,v.document,v.cid,v.created_at
+ (SELECT DISTINCT ON (v.item_id) v.item_id,v.document,v.cid,v.created_at,NULL::timestamptz
  FROM briefing_versions v
  WHERE v.created_at<=$1 AND NOT EXISTS (
    SELECT 1 FROM story_documents s WHERE s.item_id=v.item_id AND s.document IS NOT NULL)
  ORDER BY v.item_id,v.created_at DESC,v.cid DESC)
 ), history AS (
- SELECT i.*,d.document,d.cid,coalesce(d.published,i.published_at) AS publication_time
+ SELECT i.*,d.document,d.cid,coalesce(d.published,greatest(d.generated_at,q.reviewed_at),i.published_at) AS publication_time
  FROM documents d JOIN items i ON i.id=d.item_id
+ LEFT JOIN quality_reviews q ON d.published IS NULL AND q.task='briefing_semantics'
+   AND q.artifact_id=i.id AND q.category='briefing_approved'
  WHERE i.owner_id IS NULL AND i.fetched_at<=$1
 )`;
 const stampSql=`to_char(publication_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
