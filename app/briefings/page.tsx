@@ -1,4 +1,4 @@
-import {BriefingLinks} from '@/components/briefing-links';
+import {briefingItemId,validBriefingCursor} from '@/lib/briefing-cursor';
 import {briefingPath} from '@/lib/briefing-links';
 import {briefingMetadata} from '@/lib/briefing-seo';
 import {cache} from 'react';
@@ -7,22 +7,23 @@ import {briefingBatch} from '@/lib/briefing-feed';
 import {BriefingReader} from '@/components/briefing-reader';
 import {pageMetadata} from '@/lib/seo';
 export const dynamic='force-dynamic';
-const valid=(v?:string)=>v&&/^[a-f0-9]{64}$/.test(v)?v:null;
-const batchFor=cache((before:string|null,story:string|null)=>briefingBatch(before,story));
-export async function generateMetadata({searchParams}:{searchParams:Promise<{story?:string;before?:string}>}){
+
+const batchFor=cache((before:string|null,story:string|null,snapshot?:string)=>briefingBatch(before,story,snapshot));
+export async function generateMetadata({searchParams}:{searchParams:Promise<{story?:string;before?:string;snapshot?:string}>}){
  const {story,before}=await searchParams;
- if(before&&!valid(before))return {title:"Briefing unavailable",robots:{index:false}};
+ if(before&&!validBriefingCursor(before))return {title:"Briefing unavailable",robots:{index:false}};
  if(story){
-  const id=valid(story);if(!id)return {title:'Briefing unavailable',robots:{index:false}};
+  const id=story;if(!briefingItemId(id))return {title:'Briefing unavailable',robots:{index:false}};
   const batch=await batchFor(null,id);const item=batch.entries.find(item=>item.id===id);
   return item?briefingMetadata(item,briefingPath(item)):{title:'Briefing unavailable',robots:{index:false}};
  }
  return pageMetadata('Briefings','Read TBN briefings from all public sources in publication order.',before?'/briefings?before='+before:'/briefings');
 }
-export default async function Page({searchParams}:{searchParams:Promise<{story?:string;before?:string}>}){
- const {story,before}=await searchParams;
- if((story&&!valid(story))||(before&&!valid(before)))notFound();
- const batch=await batchFor(valid(before),valid(story));
+export default async function Page({searchParams}:{searchParams:Promise<{story?:string;before?:string;snapshot?:string}>}){
+ const {story,before,snapshot}=await searchParams;
+ if((story&&!briefingItemId(story))||(before&&!validBriefingCursor(before)))notFound();
+ if(snapshot&&(!Number.isFinite(Date.parse(snapshot))||Date.parse(snapshot)>Date.now()))notFound();
+ const batch=await batchFor(before||null,story||null,snapshot?new Date(snapshot).toISOString():undefined);
  if(story&&batch.entries[0]?.id!==story)notFound();
- return <><BriefingReader key={story||before||'latest'} initial={batch}/><BriefingLinks entries={batch.entries} next={batch.next} currentId={story}/></>;
+ return <BriefingReader key={story||before||'latest'} initial={batch}/>;
 }

@@ -14,9 +14,10 @@ const p=new Pool({connectionString:process.env.DATABASE_URL}),d=await p.connect(
 try{
  await d.query('BEGIN');
  await d.query(`CREATE TEMP TABLE items(id text PRIMARY KEY,source_id text,authors text[],topic text,tags text[],kind text,title text,url text,excerpt text,summary text,summary_kind text,published_at timestamptz,fetched_at timestamptz,observation_period text,source_context text,owner_id uuid)`);
- await d.query(`CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz)`);
+ await d.query(`CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)`);
+ await d.query(`CREATE TEMP TABLE briefing_versions(item_id text,document jsonb,cid text,created_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE translations(key text,payload jsonb,result jsonb,status text)`);
- await d.query(`CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text)`);
+ await d.query(`CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text,reviewed_at timestamptz)`);
  const snapshot='2026-11-27T12:00:00Z';
  const briefing={overview:'A complete briefing describing the facts reported by the publisher.',points:['The original source provides the reported details.'],context:'The source provides the available background.',limitations:'Further independent details were not available.'};
  for(let n=1;n<=45;n++){

@@ -1,5 +1,5 @@
+import {briefingCursor} from '@/lib/briefing-cursor';
 import {notFound} from 'next/navigation';
-import {BriefingLinks} from '@/components/briefing-links';
 import {BriefingReader} from '@/components/briefing-reader';
 import {briefingBatch} from '@/lib/briefing-feed';
 import {briefingVersion} from '@/lib/briefing-versions';
@@ -14,7 +14,7 @@ export async function generateMetadata({params}:{params:Promise<{shortId:string}
 }
 export default async function Page({params}:{params:Promise<{shortId:string}>}){
  const {shortId}=await params;const item=await version(shortId);if(!item)notFound();
- const older=await briefingBatch(item.id);
+ const older=await briefingBatch(briefingCursor(item));
  const schema=briefingSchema(item,briefingPath(item));
- return <>{schema&&<script type="application/ld+json" dangerouslySetInnerHTML={{__html:schemaJson(schema)}}/>}<BriefingReader key={shortId} initial={{...older,entries:[item,...older.entries],selectedId:item.id}}/><BriefingLinks entries={older.entries} next={older.next} currentId={item.id}/></>;
+ return <>{schema&&<script type="application/ld+json" dangerouslySetInnerHTML={{__html:schemaJson(schema)}}/>}<BriefingReader key={shortId} initial={{...older,entries:[item,...older.entries],selectedId:item.id}}/></>;
 }

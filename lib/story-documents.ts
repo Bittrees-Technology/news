@@ -10,7 +10,19 @@ import {z} from 'zod';
 import {pool,tx} from './db';
 import {HttpError} from './model';
 import {sourceLicense,sourceName} from './catalog';
-export const briefingSchema=z.object({overview:z.string().min(40).max(2200),points:z.array(z.string().min(10).max(500)).min(1).max(4),context:z.string().min(10).max(600),limitations:z.string().min(10).max(600)}).refine(b=>b.context.trim().toLowerCase()!==b.limitations.trim().toLowerCase(),{message:'Context and limitations must be distinct'});
+// Archived v1 documents stored context and limitations in a single field.
+const v1BriefingSchema=z.object({
+ overview:z.string().min(40).max(2200),
+ points:z.array(z.string().min(10).max(500)).min(1).max(4),
+ limitations:z.string().min(10).max(600),
+});
+export const briefingSchema=v1BriefingSchema.extend({context:z.string().min(10).max(600)}).refine(
+ b=>b.context.trim().toLowerCase()!==b.limitations.trim().toLowerCase(),{message:'Context and limitations must be distinct'});
+const archivedV1Schema=v1BriefingSchema.strict();
+export function completeReaderBriefing(document:{version?:number;briefing?:unknown},cid?:string|null){
+ if(document.version===1)return !!cid&&archivedV1Schema.safeParse(document.briefing).success;
+ return briefingSchema.safeParse(document.briefing).success;
+}
 export async function claimStory(input:unknown={}){const {phase}=z.object({phase:z.enum(['generation','archive','both']).default('both')}).parse(input);return tx(async d=>{
  // Serialize the slot decision and advance only after a real claim in this transaction.
  const scheduler='scheduler-briefing-slots';

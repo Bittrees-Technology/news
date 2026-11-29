@@ -1,55 +1,60 @@
-import {briefingSchema} from './story-documents';
-import {englishReaderItem} from './english-reader';
-import {reviewedBriefingItems} from './briefing-semantic-review';
-import {failedEvidence,cleanFailureText} from './feed-safeguards';
-import {prostStoryId,prostBriefingCid,correctProstDisplay} from './briefing-search-review';
-import {archivedBriefingDisplay} from './briefing-versions';
+import {briefingCursor,briefingItemId,parseBriefingCursor} from './briefing-cursor';
 import {pool} from './db';
-import {sourceIsEnglish,translationNumbersSupported,translationKey,translationStatus} from './translation';
-import {sourceEvidence,evidenceLabel} from './source-evidence';
-async function displayEntries(items:any[]){
- const checked=await reviewedBriefingItems(items);
- const prepared=checked.map(raw=>{
-  const failed=failedEvidence(raw);
-  const evidence=raw.document?.evidence||sourceEvidence(raw);
-  const {source_context,...display}=raw;
-  const item=cleanFailureText(correctProstDisplay({
-   ...display,...(raw.cid&&raw.document?archivedBriefingDisplay(raw):{}),
-   ...(raw.cid===prostBriefingCid||failed||!raw.briefing_semantic_approved||raw.document?.evidence?.revision!==sourceEvidence(raw).revision||!briefingSchema.safeParse(raw.document?.briefing).success?{document:undefined}:{}),
-   ...(!raw.briefing_semantic_approved?{quality_issue:'This generated briefing is awaiting editorial review of the source and meaning.'}:{}),
-   ...(failed?{quality_issue:'The source feed returned an error message. This briefing is withheld pending review.'}:{}),
-   evidence,evidence_label:evidenceLabel(evidence.kind),
-  }));
-  return item;
- });
- const translations=new Map((await translationStatus(prepared.map(translationKey))).map(row=>[row.key,row]));
- return prepared.map(i=>{
-  const row=translations.get(translationKey(i));
-  const translation=row?.status==='done' && row.result && i.id!==prostStoryId &&
-   !sourceIsEnglish(i) && translationNumbersSupported({title:i.title,summary:i.summary||i.excerpt},row.result)
-   ? row.result : undefined;
-  return englishReaderItem({...i,translation_key:translationKey(i),translation_reviewed:row?.status==='done'&&!!row.result,translation,translation_status:row?.status});
- }).filter(i=>i.publication_ready&&i.document&&!i.quality_issue);
-}
-export async function briefingBatch(before:string|null=null,selected:string|null=null,snapshot=new Date().toISOString()):Promise<{entries:any[];next:string|null;snapshot:string;selectedId?:string}>{
- // Direct links select an identity, never just a position in the completed queue.
- if(selected){
-  const item=(await pool().query(`SELECT i.*,s.document,s.cid FROM items i LEFT JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1 AND i.owner_id IS NULL`,[selected])).rows[0];
-  if(!item)return {entries:[],next:null,snapshot};
-  const entries=await displayEntries([item]);
-  if(!entries.length)return {entries:[],next:null,snapshot};
-  const older=await briefingBatch(selected,null,snapshot);
-  return JSON.parse(JSON.stringify({...older,entries:[...entries,...older.entries.filter(i=>i.id!==selected)],selectedId:selected}));
- }
+import {englishSourceIds} from './briefing-semantic-review';
+import {publishedBriefingEntries} from './briefing-display';
+// A post appears once. Prefer the current document, including an editorial hold.
+// If only immutable history survives, use the latest archived version of that post.
+const historySql=`WITH documents AS (
+ SELECT s.item_id,s.document,s.cid,
+   CASE WHEN s.pinned_at<=$1 THEN s.pinned_at END AS published,s.generated_at
+ FROM story_documents s WHERE s.document IS NOT NULL
+ UNION ALL
+ (SELECT DISTINCT ON (v.item_id) v.item_id,v.document,v.cid,v.created_at,NULL::timestamptz
+ FROM briefing_versions v
+ WHERE v.created_at<=$1 AND NOT EXISTS (
+   SELECT 1 FROM story_documents s WHERE s.item_id=v.item_id AND s.document IS NOT NULL)
+ ORDER BY v.item_id,v.created_at DESC,v.cid DESC)
+), history AS (
+ SELECT i.*,d.document,d.cid,coalesce(d.published,greatest(d.generated_at,q.reviewed_at),i.published_at) AS publication_time
+ FROM documents d JOIN items i ON i.id=d.item_id
+ LEFT JOIN quality_reviews q ON d.published IS NULL AND q.task='briefing_semantics'
+   AND q.artifact_id=i.id AND q.category='briefing_approved'
+ WHERE i.owner_id IS NULL AND i.fetched_at<=$1
+)`;
+const stampSql=`to_char(publication_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
- // Completion time, not the source's earlier publication date. A stable ID breaks ties.
- const rows=(await pool().query(`SELECT i.*,s.document,s.cid FROM story_documents s JOIN items i ON i.id=s.item_id
- WHERE s.document IS NOT NULL AND i.owner_id IS NULL AND COALESCE(s.generated_at,i.published_at)<=$3 AND i.fetched_at<=$3
- AND ($1::text IS NULL OR (COALESCE(s.generated_at,i.published_at),i.id)<(SELECT COALESCE(d.generated_at,x.published_at),x.id FROM items x JOIN story_documents d ON d.item_id=x.id WHERE x.id=$1 AND x.owner_id IS NULL))
- AND ($2::text IS NULL OR (COALESCE(s.generated_at,i.published_at),i.id)<=(SELECT COALESCE(d.generated_at,x.published_at),x.id FROM items x JOIN story_documents d ON d.item_id=x.id WHERE x.id=$2 AND x.owner_id IS NULL))
- ORDER BY COALESCE(s.generated_at,i.published_at) DESC,i.id DESC LIMIT 65`,[before,selected,snapshot])).rows;
- const scanned=rows.slice(0,64),ready=await displayEntries(scanned),entries=ready.slice(0,8);
- const cursor=ready.length>=8?entries.at(-1)?.id:scanned.at(-1)?.id;
- const hasMore=ready.length>8||rows.length>64||(ready.length===8&&scanned.at(-1)?.id!==cursor);
- return JSON.parse(JSON.stringify({entries,next:hasMore?cursor||null:null,snapshot}));
+export async function briefingBatch(before:string|null=null,selected:string|null=null,snapshot=new Date().toISOString()):Promise<{entries:any[];next:string|null;snapshot:string;selectedId?:string}>{
+ const empty={entries:[],next:null,snapshot};
+ let position=before?parseBriefingCursor(before):null;
+ let entries:any[]=[];
+ // Old bookmarks may have just a story ID. New cursors keep their position even if the post is withdrawn.
+ if(selected||(before&&!position)){
+  const id=selected||before!;
+  if(!briefingItemId(id))return empty;
+  const row=(await pool().query(historySql+` SELECT *,${stampSql} AS briefing_published_at
+    FROM history WHERE id=$2 AND publication_time<=$1`,[snapshot,id])).rows[0];
+  if(!row)return empty;
+  if(selected){
+   entries=await publishedBriefingEntries([row]);
+   if(!entries.length)return empty;
+  }
+  position={time:row.briefing_published_at,id:row.id};
+ }
+ // Eliminate ineligible sources and missing provenance before limiting the window.
+ // Continue past any remaining malformed, rejected or untranslated documents until a real next post or EOF.
+ const pageSize=8,scanSize=64;
+ while(entries.length<=pageSize){
+  const rows=(await pool().query(historySql+` SELECT *,${stampSql} AS briefing_published_at FROM history
+   WHERE publication_time<=$1 AND ($2::timestamptz IS NULL OR (publication_time,id)<($2,$3::text))
+    AND document#>>'{evidence,revision}' IS NOT NULL
+    AND (source_id=ANY($4::text[]) OR id IN (SELECT artifact_id FROM quality_reviews
+      WHERE task='briefing_semantics' AND category='briefing_approved'))
+   ORDER BY publication_time DESC,id DESC LIMIT $5`,[snapshot,position?.time??null,position?.id??null,englishSourceIds,scanSize])).rows;
+  entries.push(...await publishedBriefingEntries(rows));
+  if(rows.length<scanSize)break;
+  const last=rows[rows.length-1];
+  position={time:last.briefing_published_at,id:last.id};
+ }
+ const page=entries.slice(0,pageSize);
+ return JSON.parse(JSON.stringify({entries:page,next:entries.length>pageSize?briefingCursor(page[pageSize-1]):null,snapshot,...(selected?{selectedId:selected}:{})}));
 }
