@@ -893,6 +893,7 @@
   },
   {
     "id": "un-news",
+    "language": "en",
     "name": "UN News",
     "url": "https://news.un.org/feed/subscribe/en/news/all/rss.xml",
     "homepage": "https://news.un.org",
@@ -1169,6 +1170,7 @@
   },
   {
     "id": "dw-world",
+    "language": "en",
     "name": "DW World",
     "url": "https://rss.dw.com/rdf/rss-en-world",
     "homepage": "https://www.dw.com/en/",
@@ -1178,6 +1180,7 @@
   },
   {
     "id": "france24",
+    "language": "en",
     "name": "France 24 English",
     "url": "https://www.france24.com/en/rss",
     "homepage": "https://www.france24.com/",

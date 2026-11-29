@@ -39,5 +39,14 @@ try{
  const held=(await briefingSemanticReviewQueue()).find(r=>r.id===queued);
  assert.equal(held?.held,true);
  assert.equal(held?.approved,false);
+ for(const edition of ['un-news','dw-world','france24'])assert.ok(englishSourceIds.includes(edition));
+ await c.query("UPDATE items SET source_id='un-news' WHERE id IN ($1,$2)",[queued,historical]);
+ const dispositions=await reviewedBriefingItems([{...input,id:queued,source_id:'un-news'},{...input,id:historical,source_id:'un-news'}]);
+ assert.deepEqual(dispositions.map(row=>row.briefing_semantic_approved),[false,true]);
+ assert.equal((await c.query(sql+' WHERE i.id=$2',[englishSourceIds,queued])).rows[0].approved,false);
+ assert.equal((await c.query(sql+' WHERE i.id=$2',[englishSourceIds,historical])).rows[0].approved,true);
+ assert.equal((await briefingSemanticReviewQueue()).find(r=>r.id===queued)?.held,true);
+ await c.query("UPDATE items SET source_id='france24' WHERE id=$1",[id]);
+ assert.equal((await c.query(sql+' WHERE i.id=$2',[englishSourceIds,id])).rows[0].approved,false);
  console.log('PASS: briefing held, approval accepted, and document/source changes invalidate review and archive eligibility.');
 } finally {await c.query('ROLLBACK');c.release();await p.end();delete (globalThis as any).newsPool;}
