@@ -1,20 +1,46 @@
-import {Pool} from 'pg';
 import assert from 'node:assert/strict';
+import {Pool} from 'pg';
 import {briefingBatch} from '../../lib/briefing-feed';
-const p=new Pool({connectionString:process.env.DATABASE_URL}),c=await p.connect();
-(globalThis as any).newsPool={query:c.query.bind(c)};
+import {sourceEvidence} from '../../lib/source-evidence';
+
+if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable PostgreSQL database');
+const pool=new Pool({connectionString:process.env.DATABASE_URL});
+const db=await pool.connect();
+(globalThis as any).newsPool={query:db.query.bind(db)};
+const id=(n:number)=>n.toString(16).padStart(64,'0');
+const snapshot='2026-11-20T12:00:00Z';
 try{
- await c.query('BEGIN');
- for(const table of ['items','story_documents','translations'])await c.query(`CREATE TEMP TABLE ${table} (LIKE public.${table} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES) ON COMMIT DROP`);
- for(let n=1;n<=49;n++)await c.query(`INSERT INTO items(id,source_id,topic,kind,title,url,excerpt,published_at,fetched_at,owner_id) VALUES($1,$2,'World',$3,'Fixture title','https://example.org','Fixture excerpt',$4,'2010-01-01',$5)`,[n.toString(16).padStart(64,'0'),'source-'+n%3,['article','podcast','data'][n%3],n===47?'2099-01-01':n>=48?'2021-01-01':'2020-01-01',n===46?'00000000-0000-4000-8000-000000000001':null]);
- for(let n=1;n<=48;n++)await c.query(`INSERT INTO story_documents(item_id,document) VALUES($1,$2)`,[n.toString(16).padStart(64,'0'),n===48?null:JSON.stringify({briefing:{overview:'Prepared briefing',points:[],limitations:'Fixture'}})]);
- const first=await briefingBatch(null,null,'2026-01-01T00:00:00Z');
- assert.equal(first.entries.length,30);assert.ok(first.next);assert.equal(first.entries[0].id,(45).toString(16).padStart(64,'0'));assert.equal(new Set(first.entries.map((i:any)=>i.kind)).size,3);
- const second=await briefingBatch(first.next,null,first.snapshot);
- assert.equal(second.entries.length,15);assert.equal(second.next,null);
- const all=[...first.entries,...second.entries];assert.equal(new Set(all.map(i=>i.id)).size,45);assert.equal(new Set(all.map(i=>i.source_id)).size,3);assert.equal(all.filter(i=>i.document).length,45);
- assert.ok(all.every(i=>i.owner_id===null&&i.evidence_label));
- const selected=await briefingBatch(null,(10).toString(16).padStart(64,'0'),first.snapshot);assert.equal(selected.entries.length,10);
- assert.equal((await briefingBatch((46).toString(16).padStart(64,'0'),null,first.snapshot)).entries.length,0);
- console.log('PASS: stable tie pagination, all source kinds, newer pending/missing briefings excluded, selected start, private/future exclusion; rollback-only fixtures');
-}finally{await c.query('ROLLBACK');c.release(true);await p.end();delete (globalThis as any).newsPool;}
+ await db.query('BEGIN');
+ await db.query('CREATE TEMP TABLE items(id text PRIMARY KEY,source_id text,kind text,title text,excerpt text,url text,source_context text,published_at timestamptz,fetched_at timestamptz,owner_id uuid)');
+ await db.query('CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)');
+ await db.query('CREATE TEMP TABLE briefing_versions(item_id text,cid text,document jsonb,created_at timestamptz)');
+ await db.query('CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text)');
+ const item={source_id:'bbc-world',title:'Reported news',kind:'article',excerpt:'Original source evidence.'};
+ const doc={...item,source:{url:'https://example.org/story'},evidence:sourceEvidence(item),briefing:{
+  overview:'The publisher reports a new development in the original source.',points:['The source provided a description of the event.'],
+  context:'The report describes the circumstances.',limitations:'Independent confirmation was unavailable.'}};
+ await db.query(`INSERT INTO items SELECT lpad(to_hex(n),64,'0'),'bbc-world','article',$1,$2,'https://example.org',NULL,'2020-01-01','2020-01-01',NULL FROM generate_series(1,160) n`,[item.title,item.excerpt]);
+ // Newer malformed records span two raw windows. All complete posts share one millisecond.
+ await db.query(`INSERT INTO story_documents SELECT id,
+   CASE WHEN n>16 THEN jsonb_set($1::jsonb,'{briefing}','{}'::jsonb) ELSE $1 END,NULL,
+   '2026-11-19'::timestamptz + n*interval '1 microsecond',NULL
+   FROM generate_series(1,160) n JOIN items ON id=lpad(to_hex(n),64,'0')`,[JSON.stringify(doc)]);
+ // The first story has only archived versions. Publish it once at the most recent archive time.
+ await db.query('DELETE FROM story_documents WHERE item_id=$1',[id(1)]);
+ await db.query("INSERT INTO briefing_versions VALUES($1,'older',$2,'2026-10-31'),($1,'latest',$2,'2026-11-01')",[id(1),JSON.stringify(doc)]);
+ await db.query("UPDATE story_documents SET pinned_at='2026-11-20' WHERE item_id=$1",[id(2)]);
+ await db.query("UPDATE story_documents SET pinned_at='2026-11-21' WHERE item_id=$1",[id(3)]);
+ await db.query("UPDATE items SET owner_id='00000000-0000-4000-8000-000000000001' WHERE id=$1",[id(4)]);
+ const first=await briefingBatch(null,null,snapshot);
+ assert.deepEqual(first.entries.map(i=>i.id),[2,16,15,14,13,12,11,10].map(id));
+ assert.ok(first.next?.startsWith('2026-11-19T00:00:00.000010Z~'));
+ // Withdrawing the cursor item between requests must not break a previously issued link.
+ await db.query('DELETE FROM story_documents WHERE item_id=$1',[id(10)]);
+ const second=await briefingBatch(first.next,null,snapshot);
+ assert.deepEqual(second.entries.map(i=>i.id),[9,8,7,6,5,3,1].map(id));
+ assert.equal(second.entries.at(-1).cid,'latest');
+ assert.equal(second.next,null);
+ assert.equal((await briefingBatch(null,id(1),snapshot)).entries[0].id,id(1));
+ assert.equal((await briefingBatch(id(3),null,snapshot)).entries[0].id,id(1));
+ console.log('PASS: dense review gaps, publication times, sub-millisecond cursors, private stories, archived-only posts, legacy links and terminal page.');
+}finally{await db.query('ROLLBACK');db.release();await pool.end();delete (globalThis as any).newsPool;}

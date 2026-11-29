@@ -20,6 +20,8 @@ test('story, archived and legacy query metadata agree with the sitemap canonical
  let served:any=item;
  state.newsPool={query:async(sql:string)=>{
   if(sql.includes('jsonb_to_recordset'))return {rows:[{id,approved:true}]};
+  if(sql.includes('FROM history WHERE id=$2'))return {rows:[{...served,briefing_published_at:'2026-10-21T00:00:00.000000Z'}]};
+  if(sql.includes('FROM history'))return {rows:[]};
   if(sql.includes('SELECT s.item_id'))return {rows:[{item_id:id,cid,generated_at:item.document.generatedAt}]};
   return {rows:sql.includes('WHERE i.id=$1')||sql.includes('FROM briefing_versions')?[served]:[]};
  }};

@@ -11,5 +11,6 @@ test('public briefings render before personal reading state is available',()=>{
  assert.match(html,/Read full article at source/);
  assert.match(html,/Older briefings/);
  assert.doesNotMatch(html,/Loading read status/);
- assert.match(html,/<button[^>]*disabled[^>]*aria-label="Mark as read/);
+ assert.match(html,/<button class="briefing-advance">Next briefing/);
+ assert.doesNotMatch(html,/Mark as read &amp; next/);
 });
