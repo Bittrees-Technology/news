@@ -48,5 +48,16 @@ try{
    FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1`,[id(5)]);
  assert.equal((await briefingBatch(null,null,snapshot)).entries[0].id,id(5));
  assert.deepEqual((await briefingBatch(null,id(5),'2026-11-20T09:59:59Z')).entries,[]);
+ // A historic CID may use the original combined context/limitations field. Drafts and incomplete v2 documents cannot opt into it.
+ const {context,...combined}=doc.briefing;
+ const legacy={...doc,version:1,briefing:combined};
+ await db.query('UPDATE briefing_versions SET document=$2 WHERE item_id=$1',[id(1),JSON.stringify(legacy)]);
+ assert.equal((await briefingBatch(null,id(1),snapshot)).entries[0]?.document.version,1);
+ await db.query('UPDATE story_documents SET document=$2 WHERE item_id=$1',[id(6),JSON.stringify(legacy)]);
+ assert.equal((await briefingBatch(null,id(6),snapshot)).entries.length,0);
+ await db.query('UPDATE briefing_versions SET document=$2 WHERE item_id=$1',[id(1),JSON.stringify({...legacy,version:2})]);
+ assert.equal((await briefingBatch(null,id(1),snapshot)).entries.length,0);
+ await db.query('UPDATE briefing_versions SET document=$2 WHERE item_id=$1',[id(1),JSON.stringify({...legacy,evidence:{revision:'obsolete'}})]);
+ assert.equal((await briefingBatch(null,id(1),snapshot)).entries.length,0);
  console.log('PASS: dense review gaps, publication times, sub-millisecond cursors, private stories, archived-only posts, legacy links and terminal page.');
 }finally{await db.query('ROLLBACK');db.release();await pool.end();delete (globalThis as any).newsPool;}

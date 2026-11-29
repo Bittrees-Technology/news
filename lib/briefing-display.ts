@@ -1,4 +1,4 @@
-import {briefingSchema} from './story-documents';
+import {completeReaderBriefing} from './story-documents';
 import {englishReaderItem} from './english-reader';
 import {reviewedBriefingItems} from './briefing-semantic-review';
 import {failedEvidence,cleanFailureText} from './feed-safeguards';
@@ -10,7 +10,7 @@ export async function publishedBriefingEntries(items:any[]){
  const prepared=checked.filter(raw=>raw.briefing_semantic_approved && raw.document &&
   !briefingSearchNote(raw.cid) && !failedEvidence(raw) &&
   raw.document.evidence?.revision===sourceEvidence(raw).revision &&
-  briefingSchema.safeParse(raw.document.briefing).success &&
+  completeReaderBriefing(raw.document,raw.cid) &&
   (!raw.cid||typeof raw.document.source?.url==='string')).map(raw=>{
    const {source_context,...display}=raw;
    const evidence=raw.document.evidence;
