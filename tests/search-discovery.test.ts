@@ -18,7 +18,11 @@ test('story, archived and legacy query metadata agree with the sitemap canonical
  const state=globalThis as any,previous=state.newsPool,old=process.env.DATABASE_URL;
  process.env.DATABASE_URL='postgresql://unused';
  let served:any=item;
- state.newsPool={query:async(sql:string)=>({rows:sql.includes('SELECT s.item_id')?[{item_id:id,cid,generated_at:item.document.generatedAt}]:sql.includes('WHERE i.id=$1')||sql.includes('FROM briefing_versions')?[served]:[]})};
+ state.newsPool={query:async(sql:string)=>{
+  if(sql.includes('jsonb_to_recordset'))return {rows:[{id,approved:true}]};
+  if(sql.includes('SELECT s.item_id'))return {rows:[{item_id:id,cid,generated_at:item.document.generatedAt}]};
+  return {rows:sql.includes('WHERE i.id=$1')||sql.includes('FROM briefing_versions')?[served]:[]};
+ }};
  try{
   const expected='https://news.bittrees.org/briefings/'+'c'.repeat(12);
   const results=[await storyMetadata({params:Promise.resolve({id})}),await queryMetadata({searchParams:Promise.resolve({story:id})}),await versionMetadata({params:Promise.resolve({shortId:'c'.repeat(12)})})];
