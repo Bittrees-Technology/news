@@ -1,5 +1,6 @@
 'use client';
 import {canApprove} from '@/lib/permissions';
+import {hasNewUnreadBriefing,shouldPrefetchBriefings} from '@/lib/briefing-prefetch';
 import {briefingPath} from '@/lib/briefing-links';
 import {useCallback,useEffect,useRef,useState} from 'react';
 import {call} from './client';
@@ -14,6 +15,8 @@ export function BriefingReader({initial}:{initial:Batch}){
  const [items,setItems]=useState(initial.entries),[next,setNext]=useState(initial.next),[emptyBatch,setEmptyBatch]=useState(false);
  const [reading,setReading]=useState<ReadingState>({}),[signed,setSigned]=useState(false),[ready,setReady]=useState(false),[busy,setBusy]=useState<string|null>(null),[error,setError]=useState(''),[skipped,setSkipped]=useState<string[]>([]),[loading,setLoading]=useState(false),[loadError,setLoadError]=useState('');
  const fetching=useRef(false),heading=useRef<HTMLHeadingElement>(null);
+ const latestView=useRef({items,reading,skipped});
+ latestView.current={items,reading,skipped};
  useEffect(()=>{
   let active=true,version=0;
   const load=async()=>{const request=++version;try{const session=await call('session');const value=await loadReading(!!session.account);if(active&&request===version){setSigned(!!session.account);setReviewAllowed(canApprove(session.account?.role));setReading(value);setReady(true);setError('');}}catch{if(active){setError('Could not load read status. Refresh to retry.');setReady(false);}}};
@@ -22,7 +25,7 @@ export function BriefingReader({initial}:{initial:Batch}){
  },[]);
  const loadMore=useCallback(async()=>{
   if(!next||fetching.current)return;fetching.current=true;setLoading(true);setLoadError('');
-  try{const response=await fetch(`/api/briefings?before=${next}&snapshot=${encodeURIComponent(initial.snapshot)}`,{cache:'no-store'});if(!response.ok)throw Error();const batch:Batch=await response.json();setItems(old=>[...new Map([...old,...batch.entries].map(i=>[i.id,i])).values()]);setNext(batch.next);setEmptyBatch(batch.entries.length===0);}
+  try{const response=await fetch(`/api/briefings?before=${next}&snapshot=${encodeURIComponent(initial.snapshot)}`,{cache:'no-store'});if(!response.ok)throw Error();const batch:Batch=await response.json();setItems(old=>[...new Map([...old,...batch.entries].map(i=>[i.id,i])).values()]);setNext(batch.next);const view=latestView.current;setEmptyBatch(!hasNewUnreadBriefing(batch.entries,view.items,view.reading,view.skipped));}
   catch{setLoadError('Could not load older briefings. Try again.');}
   finally{fetching.current=false;setLoading(false);}
  },[next,initial.snapshot]);
@@ -45,8 +48,8 @@ export function BriefingReader({initial}:{initial:Batch}){
  },[ready,current?.id,current?.cid]);
  // Fetch older batches only as the reader approaches the end; never poll for new posts.
  useEffect(()=>{
-  if(ready&&!loadError&&!emptyBatch&&next&&visible.length>0&&visible.length<3)void loadMore();
- },[ready,loadError,emptyBatch,next,visible.length,loadMore]);
+  if(shouldPrefetchBriefings({ready,loading,next,error:loadError,emptyBatch,visible:visible.length}))void loadMore();
+ },[ready,loading,loadError,emptyBatch,next,visible.length,loadMore]);
  async function advance(id:string,mark:boolean){
   if(busy)return;setBusy(id);setError('');
   try{
