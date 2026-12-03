@@ -9,7 +9,9 @@ import { createHash } from "node:crypto";
 import {collectionMinutes,retryMinutes,nextSourcePoll} from "./collection-policy";
 import {withTranslations} from "./translation";
 import { safeFetchResponse,type FetchValidators,SourceFetchError } from "./safe-fetch";
-import { isLiveReportKind, sources, type Source } from "./catalog";
+import { isOfficialReportKind, isLiveReportKind, sources, type Source } from "./catalog";
+import { officialReports } from "./official-alerts";
+import { fetchFaaArchive } from "./faa-archive";
 import { liveReports } from "./live-reports";
 import { pool, tx } from "./db";
 import type { Item } from "./model";
@@ -60,12 +62,14 @@ function item(
 }
 function withObservation(i:Item|null,dates:ReturnType<typeof annualObservation>):Item|null{return i?{...i,...dates}:null;}
 export async function fetchSource(s:Source,owner?:string):Promise<Item[]>{return (await fetchSourceSnapshot(s,owner)).items || [];}
-export async function fetchSourceSnapshot(s: Source, owner?: string, previousHash?:string,validators:FetchValidators={}): Promise<{hash:string;items?:Item[];etag:string|null;lastModified:string|null;bytes:number;notModified:boolean}> {
+export async function fetchSourceSnapshot(s: Source, owner?: string, previousHash?:string,validators:FetchValidators={}, lastSuccess?:string|Date): Promise<{hash:string;items?:Item[];etag:string|null;lastModified:string|null;bytes:number;notModified:boolean}> {
   // Catalogue feeds often include years of episodes. Keep custom endpoints on
   // the smaller limit and enforce a hard byte limit on every response.
   const catalogued =
     !owner ? sources.find((entry) => entry.id === s.id && entry.url === s.url) : undefined;
-  const response = await safeFetchResponse(s.url, catalogued?.maxResponseBytes ?? (catalogued ? 32_000_000 : 2_000_000),previousHash?validators:{});
+  const response = catalogued?.kind === 'faa-advisories'
+    ? await fetchFaaArchive(catalogued, new Date(), lastSuccess)
+    : await safeFetchResponse(s.url, catalogued?.maxResponseBytes ?? (catalogued ? 32_000_000 : 2_000_000),previousHash?validators:{});
   if(response.notModified && previousHash)return {...response,hash:previousHash};
   const {body}=response;
   const hash=createHash("sha256").update(body).digest("hex");
@@ -73,9 +77,12 @@ export async function fetchSourceSnapshot(s: Source, owner?: string, previousHas
   const now = new Date().toISOString();
   const list: (Item | null)[] = [];
   if (catalogued && isLiveReportKind(catalogued.kind)) {
-    for (const r of liveReports(catalogued,body,Date.parse(now))) {
+    const reports = isOfficialReportKind(catalogued.kind)
+      ? await officialReports(catalogued,body,Date.parse(now))
+      : liveReports(catalogued,body,Date.parse(now));
+    for (const r of reports) {
       const row = item(s,r.title,r.url,r.evidence,new Date(r.occurred).toISOString());
-      if (row) list.push({...row, released_at:new Date(r.updated).toISOString(), retrieved_at:now, date_basis:'provider_revision'});
+      if (row) list.push({...row,authors:r.issuer?[r.issuer]:[],observation_period:r.period??null, released_at:new Date(r.updated).toISOString(), retrieved_at:now, date_basis:'provider_revision'});
     }
   } else if (s.kind === "hfpapers") {
     const data = JSON.parse(body);
@@ -194,6 +201,7 @@ export async function rssItems(s: Source, body: string, now: string, owner?: str
       if (catalogued.id === 'plos-one' && (link.pathname !== '/plosone/article' ||
         !/^10\.1371\/journal\.pone\.\d+$/.test(link.searchParams.get('id') || ''))) continue;
       if (catalogued.id === 'agencia-brasil-education' && !isBrazilEducationReport(link, row.authors)) continue;
+      if (catalogued.id === 'curia-media-en' && !/\b(?:judgments?|orders?|opinions?)\b/i.test(row.title)) continue;
       if (catalogued.id === 'factly' && (entry.categories || []).some(c => /^videos?$/i.test(String(c)))) continue;
       if (catalogued.id === 'techdirt' && /^(?:daily deals?|sponsored(?: post)?):/i.test(row.title)) continue;
       if (items.some(i => i.id === row.id)) continue;
@@ -257,7 +265,7 @@ export async function claimSource(ids:string[]){
 }
 export async function collect() {
  const started=Date.now(),ids=sources.map(s=>s.id);
- await pool().query('INSERT INTO sources(id,next_poll_at) SELECT id,next_poll_at FROM jsonb_to_recordset($1::jsonb) AS x(id text,next_poll_at timestamptz) ON CONFLICT DO NOTHING',[JSON.stringify(sources.map(s=>({id:s.id,next_poll_at:nextSourcePoll(s.id,collectionMinutes(s))})))]);
+ await pool().query('INSERT INTO sources(id,next_poll_at) SELECT id,next_poll_at FROM jsonb_to_recordset($1::jsonb) AS x(id text,next_poll_at timestamptz) ON CONFLICT DO NOTHING',[JSON.stringify(sources.map(s=>({id:s.id,next_poll_at:nextSourcePoll(s.id,isOfficialReportKind(s.kind) || s.id === 'curia-media-en' ? 5 : collectionMinutes(s))})))]);
  let ok=0,failed=0,unchanged=0,claimed=0;
  const changedIds:string[]=[];
  // A time and work budget keeps this job below the route's five-minute limit.
@@ -268,7 +276,7 @@ export async function collect() {
    if(!row)return;
    const source=sources.find(s=>s.id===row.id)!,minutes=collectionMinutes(source);
    try{
-    const result=await fetchSourceSnapshot(source,undefined,row.body_hash,{etag:row.etag,lastModified:row.last_modified});
+    const result=await fetchSourceSnapshot(source,undefined,row.body_hash,{etag:row.etag,lastModified:row.last_modified},row.status==='healthy'?row.checked_at:undefined);
     if(result.items){await storeItems(result.items);changedIds.push(...result.items.map(i=>i.id));}else unchanged++;
     await pool().query("WITH completed AS (UPDATE sources SET status='healthy',checked_at=now(),error=NULL,item_count=coalesce($3,item_count),body_hash=$4,etag=$6,last_modified=$7,transferred_bytes=transferred_bytes+$8,conditional_hits=conditional_hits+CASE WHEN $9 THEN 1 ELSE 0 END,completed_checks=completed_checks+1,collected_items=collected_items+coalesce($3,0),failures=0,next_poll_at=$5::timestamptz,collection_lease=NULL,collection_lease_until=NULL WHERE id=$1 AND collection_lease=$2 RETURNING id,checked_at,status) INSERT INTO source_observations(source_id,observed_at,status) SELECT id,checked_at,status FROM completed ON CONFLICT DO NOTHING",[row.id,row.collection_lease,result.items?.length??null,result.hash,nextSourcePoll(source.id,minutes,Math.max(Date.now()+1,new Date(row.next_poll_at).getTime()+minutes*60_000)),result.etag,result.lastModified,result.bytes,result.notModified]);
     ok++;

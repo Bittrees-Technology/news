@@ -1659,5 +1659,110 @@
       "name": "Open Government Licence v3.0",
       "url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/"
     }
+  },
+  {
+    "id": "faa-traffic-advisories",
+    "name": "FAA Air Traffic Control System Command Center",
+    "url": "https://www.fly.faa.gov/adv/adv_list?whichAdvisories=ATCSCC&advisoryCategory=NotAll&gStop=true&gDelay=true",
+    "homepage": "https://www.fly.faa.gov/adv/advAdvisoryForm.jsp",
+    "topic": "World",
+    "language": "en",
+    "kind": "faa-advisories",
+    "type": "article",
+    "maxResponseBytes": 524288,
+    "maxItems": 200,
+    "pollMinutes": 5
+  },
+  {
+    "id": "gdacs-disasters",
+    "name": "Global Disaster Alert and Coordination System",
+    "url": "https://www.gdacs.org/xml/rss.xml",
+    "homepage": "https://www.gdacs.org/",
+    "topic": "World",
+    "language": "en",
+    "kind": "gdacs-alerts",
+    "type": "article",
+    "maxResponseBytes": 2097152,
+    "maxItems": 100,
+    "pollMinutes": 10,
+    "license": {
+      "name": "GDACS (EC-JRC), CC BY 4.0",
+      "url": "https://creativecommons.org/licenses/by/4.0/"
+    }
+  },
+  {
+    "id": "jma-weather-warnings",
+    "name": "Japan Meteorological Agency",
+    "url": "https://www.data.jma.go.jp/developer/xml/feed/extra.xml",
+    "homepage": "https://www.jma.go.jp/",
+    "topic": "World",
+    "language": "ja",
+    "kind": "jma-warnings",
+    "type": "article",
+    "maxResponseBytes": 2097152,
+    "maxItems": 250,
+    "pollMinutes": 5
+  },
+  {
+    "id": "curia-media-en",
+    "name": "Court of Justice of the European Union",
+    "url": "https://curia.europa.eu/site/rss.jsp?lang=en",
+    "homepage": "https://curia.europa.eu/",
+    "topic": "Politics",
+    "language": "en",
+    "kind": "rss",
+    "type": "article",
+    "maxResponseBytes": 262144,
+    "maxItems": 20,
+    "pollMinutes": 60,
+    "feedDescriptionOnly": true,
+    "articlePathPrefix": "/site/jcms/"
+  },
+  {
+    "id": "cisa-kev",
+    "name": "CISA Known Exploited Vulnerabilities Catalog",
+    "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+    "homepage": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+    "topic": "Tech",
+    "language": "en",
+    "kind": "cisa-kev",
+    "type": "article",
+    "maxResponseBytes": 4194304,
+    "maxItems": 100,
+    "pollMinutes": 240
+  },
+  {
+    "id": "japan-consular-alerts",
+    "name": "Japan Ministry of Foreign Affairs – embassy and consulate notices",
+    "url": "https://www.ezairyu.mofa.go.jp/opendata/area/newarrival.xml",
+    "homepage": "https://www.ezairyu.mofa.go.jp/html/opendata/",
+    "topic": "World",
+    "language": "ja",
+    "kind": "consular-notices",
+    "type": "article",
+    "maxResponseBytes": 2097152,
+    "maxItems": 150,
+    "pollMinutes": 5,
+    "license": {
+      "name": "Japan MOFA Overseas Safety Open Data",
+      "url": "https://www.ezairyu.mofa.go.jp/html/opendata/"
+    }
+  },
+  {
+    "id": "uk-travel-advice",
+    "name": "UK Foreign, Commonwealth & Development Office – travel advice",
+    "url": "https://www.gov.uk/foreign-travel-advice.atom",
+    "homepage": "https://www.gov.uk/foreign-travel-advice",
+    "topic": "World",
+    "language": "en",
+    "kind": "fcdo-advice",
+    "type": "article",
+    "maxResponseBytes": 524288,
+    "maxItems": 100,
+    "pollMinutes": 15,
+    "license": {
+      "name": "Open Government Licence v3.0",
+      "url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/"
+    }
   }
 ]

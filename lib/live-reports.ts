@@ -1,7 +1,7 @@
 import {z} from 'zod';
 import type {Source} from './catalog';
 
-type Report = {url:string; title:string; evidence:string; occurred:number; updated:number};
+export type Report = {url:string; title:string; evidence:string; occurred:number; updated:number; issuer?:string; period?:string};
 const day = 86_400_000;
 const time = z.iso.datetime({offset:true}).transform(Date.parse);
 const earthquake = z.object({
