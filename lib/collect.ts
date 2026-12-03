@@ -11,7 +11,6 @@ import {withTranslations} from "./translation";
 import { safeFetchResponse,type FetchValidators,SourceFetchError } from "./safe-fetch";
 import { isOfficialReportKind, isLiveReportKind, sources, type Source } from "./catalog";
 import { officialReports } from "./official-alerts";
-import { fetchFaaArchive } from "./faa-archive";
 import { liveReports } from "./live-reports";
 import { pool, tx } from "./db";
 import type { Item } from "./model";
@@ -62,14 +61,12 @@ function item(
 }
 function withObservation(i:Item|null,dates:ReturnType<typeof annualObservation>):Item|null{return i?{...i,...dates}:null;}
 export async function fetchSource(s:Source,owner?:string):Promise<Item[]>{return (await fetchSourceSnapshot(s,owner)).items || [];}
-export async function fetchSourceSnapshot(s: Source, owner?: string, previousHash?:string,validators:FetchValidators={}, lastSuccess?:string|Date): Promise<{hash:string;items?:Item[];etag:string|null;lastModified:string|null;bytes:number;notModified:boolean}> {
+export async function fetchSourceSnapshot(s: Source, owner?: string, previousHash?:string,validators:FetchValidators={}): Promise<{hash:string;items?:Item[];etag:string|null;lastModified:string|null;bytes:number;notModified:boolean}> {
   // Catalogue feeds often include years of episodes. Keep custom endpoints on
   // the smaller limit and enforce a hard byte limit on every response.
   const catalogued =
     !owner ? sources.find((entry) => entry.id === s.id && entry.url === s.url) : undefined;
-  const response = catalogued?.kind === 'faa-advisories'
-    ? await fetchFaaArchive(catalogued, new Date(), lastSuccess)
-    : await safeFetchResponse(s.url, catalogued?.maxResponseBytes ?? (catalogued ? 32_000_000 : 2_000_000),previousHash?validators:{});
+  const response = await safeFetchResponse(s.url, catalogued?.maxResponseBytes ?? (catalogued ? 32_000_000 : 2_000_000),previousHash?validators:{});
   if(response.notModified && previousHash)return {...response,hash:previousHash};
   const {body}=response;
   const hash=createHash("sha256").update(body).digest("hex");
@@ -294,7 +291,7 @@ export async function collect() {
    if(!row)return;
    const source=sources.find(s=>s.id===row.id)!,minutes=collectionMinutes(source);
    try{
-    const result=await fetchSourceSnapshot(source,undefined,row.body_hash,{etag:row.etag,lastModified:row.last_modified},row.status==='healthy'?row.checked_at:undefined);
+    const result=await fetchSourceSnapshot(source,undefined,row.body_hash,{etag:row.etag,lastModified:row.last_modified});
     if(result.items){await storeItems(result.items);changedIds.push(...result.items.map(i=>i.id));}else unchanged++;
     await pool().query("WITH completed AS (UPDATE sources SET status='healthy',checked_at=now(),error=NULL,item_count=coalesce($3,item_count),body_hash=$4,etag=$6,last_modified=$7,transferred_bytes=transferred_bytes+$8,conditional_hits=conditional_hits+CASE WHEN $9 THEN 1 ELSE 0 END,completed_checks=completed_checks+1,collected_items=collected_items+coalesce($3,0),failures=0,next_poll_at=$5::timestamptz,collection_lease=NULL,collection_lease_until=NULL WHERE id=$1 AND collection_lease=$2 RETURNING id,checked_at,status) INSERT INTO source_observations(source_id,observed_at,status) SELECT id,checked_at,status FROM completed ON CONFLICT DO NOTHING",[row.id,row.collection_lease,result.items?.length??null,result.hash,nextSourcePoll(source.id,minutes,Math.max(Date.now()+1,new Date(row.next_poll_at).getTime()+minutes*60_000)),result.etag,result.lastModified,result.bytes,result.notModified]);
     ok++;

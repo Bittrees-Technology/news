@@ -138,30 +138,65 @@ function cisaReports(body:string, now:number):Report[] {
   });
 }
 
-// The FAA archive has permanent, dated links for individual notices, including
-// cancellations. The live airport map drops an entry when its restriction ends.
-function faaReports(body:string):Report[] {
-  requireFeed(/GROUND STOPS/i.test(body) && /GROUND DELAY PROGRAMS/i.test(body) && /SEND TIME/i.test(body));
+const faaTimestamp = z.iso.datetime({offset:true}).transform(Date.parse);
+const airportEvent = z.object({
+  airportId:z.string(), id:z.uuid(), updatedAt:faaTimestamp, startTime:faaTimestamp.nullable().optional(),
+  endTime:faaTimestamp.nullable().optional(), issuedDate:faaTimestamp.nullable().optional(),
+  advisoryUrl:z.string().nullable().optional(), simpleText:z.string().optional(),
+});
+const airportConditions = {
+  groundStop:'ground stop', groundDelay:'ground delay program',
+  arrivalDelay:'arrival delays', departureDelay:'departure delays', airportClosure:'closure notice',
+} as const;
+
+function faaRecordLink(id:string,advisoryUrl?:string|null) {
+  // Published program advisories have a permanent archive entry. Otherwise
+  // link directly to the issuing FAA snapshot and identify its original record.
+  if (advisoryUrl) {
+    try {
+      const link = new URL(advisoryUrl), date = link.searchParams.get('adv_date'), number = link.searchParams.get('advn');
+      if (['https:','http:'].includes(link.protocol) && link.host === 'www.fly.faa.gov' && !link.username && !link.password &&
+        /^\/adv\/adv_otherdis(?:\.jsp)?$/.test(link.pathname) && /^\d{8}$/.test(date || '') && /^\d+$/.test(number || '')) {
+        return 'https://www.fly.faa.gov/adv/adv_otherdis?adv_date='+date+'&advn='+number;
+      }
+    } catch { /* Use the record in the official snapshot. */ }
+  }
+  return 'https://nasstatus.faa.gov/api/airport-events#:~:text='+id;
+}
+
+function faaReports(body:string, now:number):Report[] {
+  const airports = z.array(z.object({airportId:z.string(),airportLongName:z.string().nullable().optional()}).passthrough()).parse(JSON.parse(body));
   const result:Report[] = [];
-  for (const [row] of body.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)) {
-    const cells = [...row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map(m=>m[1].trim());
-    if (cells.length !== 5) continue;
-    const ref = /href="(\/adv\/adv_otherdis\?adv_date=(\d{8})&(?:amp;)?advn=(\d+))"/i.exec(cells[0]);
-    const airport = /^([A-Z0-9]{3})\/[A-Z]{3}$/.exec(cells[1])?.[1];
-    const sent = /^(\d\d)\/(\d\d)\/(\d\d) (\d\d:\d\d)$/.exec(cells[4]);
-    const subject = cells[3].replace(/\s+/g,' ').toUpperCase();
-    if (!ref || !airport || !sent || ref[2] !== sent[1]+sent[2]+'20'+sent[3] ||
-        !/^[A-Z0-9 /()-]{2,100}$/.test(subject)) continue;
-    const program = /\b(?:GROUND STOP|GS)\b/.test(subject) ? 'ground stop'
-      : /\b(?:GROUND DELAY(?: PROGRAM)?|GDP)\b/.test(subject) ? 'ground delay program'
-      : /\b(?:ARRIVAL|DEPARTURE) DELAYS?\b/.test(subject) ? 'airport delay' : null;
-    if (!program || /\b(?:POSSIBLE|TEST|EXERCISE|PLANNING)\b/.test(subject)) continue;
-    const cancelled = /\b(?:CNX|CANCEL(?:ED|LED|LATION)?)\b/.test(subject);
-    const occurred = Date.parse('20'+sent[3]+'-'+sent[1]+'-'+sent[2]+'T'+sent[4]+':00Z');
-    const title = 'FAA '+program+(cancelled?' cancellation':' advisory')+' for '+airport;
-    const evidence = 'The FAA issued '+program+' notice '+ref[3]+' for '+airport+' at '+sent[4]+' UTC on '+
-      '20'+sent[3]+'-'+sent[1]+'-'+sent[2]+'. The FAA lists its subject as “'+subject+'”.';
-    result.push({url:'https://www.fly.faa.gov'+ref[1].replace('&amp;','&'),title,evidence,occurred,updated:occurred});
+  for (const airport of airports) {
+    requireFeed(Object.hasOwn(airport,'groundStop') && Object.hasOwn(airport,'groundDelay'));
+    if (!/^[A-Z0-9]{3,4}$/.test(airport.airportId)) continue;
+    for (const [field,label] of Object.entries(airportConditions)) {
+      const parsed = airportEvent.safeParse(airport[field]);
+      if (!parsed.success) continue;
+      const event = parsed.data;
+      if (event.airportId !== airport.airportId || (event.endTime != null && (event.endTime <= now ||
+        (event.startTime != null && event.endTime <= event.startTime)))) continue;
+      const location = airport.airportLongName ? airport.airportLongName+' ('+airport.airportId+')' : airport.airportId;
+      let detail = '';
+      if (field === 'airportClosure') {
+        // Only describe an unqualified public closure or an explicit daily
+        // window. Other notices may apply solely to particular operations.
+        const text = event.simpleText?.replace(/\s+/g,' ').trim() || '';
+        const match = /^!([A-Z0-9]{3,4}) (\d{2}\/\d{3}) ([A-Z0-9]{3,4}) AD AP CLSD(?: DLY ((?:[01]\d|2[0-3])[0-5]\d)-((?:[01]\d|2[0-3])[0-5]\d))? (\d{10})-(\d{10})$/.exec(text);
+        if (!match || match[1] !== event.airportId || match[3] !== event.airportId || !event.startTime || !event.endTime) continue;
+        const stamp = (t:number) => new Date(t).toISOString().slice(2,16).replace(/[-T:]/g,'');
+        if (stamp(event.startTime) !== match[6] || stamp(event.endTime) !== match[7]) continue;
+        detail = ' FAA notice '+match[1]+' '+match[2]+' gives a validity period from '+new Date(event.startTime).toISOString()+
+          ' to '+new Date(event.endTime).toISOString()+'.';
+        if (match[4]) detail += ' The closure applies daily from '+match[4]+' to '+match[5]+' UTC during that period.';
+      } else if (event.endTime) {
+        detail = ' The FAA listed '+new Date(event.endTime).toISOString()+' as the scheduled end.';
+      }
+      const updated = event.updatedAt;
+      result.push({url:faaRecordLink(event.id,event.advisoryUrl),title:'FAA '+label+' for '+location,
+        evidence:'In its '+new Date(updated).toISOString()+' airport status update, the FAA listed '+label+' for '+location+'.'+detail,
+        occurred:event.issuedDate ?? updated,updated});
+    }
   }
   return result;
 }
@@ -169,7 +204,7 @@ function faaReports(body:string):Report[] {
 export async function officialReports(s:Source,body:string,now:number):Promise<Report[]> {
   let records:Report[];
   if (s.kind === 'cisa-kev') records = cisaReports(body,now);
-  else if (s.kind === 'faa-advisories') records = faaReports(body);
+  else if (s.kind === 'faa-advisories') records = faaReports(body,now);
   else {
     requireFeed(!/<!DOCTYPE|<!ENTITY/i.test(body));
     const xml:Element = await parseStringPromise(body, s.kind === 'fcdo-advice'
