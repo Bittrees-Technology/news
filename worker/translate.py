@@ -25,6 +25,9 @@ def local_translation(text, language):
             value,model=result
             used_models.add(model)
             return value
+    except ModelBusy:
+        # The job loop already defers a busy lease without spending a translation attempt.
+        raise
     except Exception as error:
         # A missing/incompatible package cannot block another language's delivery.
         logging.warning('Local translation fallback: language=%s type=%s',language,type(error).__name__)

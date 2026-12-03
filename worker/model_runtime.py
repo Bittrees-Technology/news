@@ -7,24 +7,43 @@ class ModelBusy(Exception):
     pass
 
 @contextlib.contextmanager
+def inference_slot(state, *, wait_seconds=0):
+    """Share one machine-local slot across the News model gateway and translation packages."""
+    state.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + wait_seconds
+    with (state / 'inference.lock').open('a') as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ModelBusy() from None
+                time.sleep(min(0.5, remaining))
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
 def model_slot(state, priority):
     state.mkdir(parents=True, exist_ok=True)
     waiting = state / 'translation-waiting'
     if priority == 'translation':
         waiting.touch()
-    elif waiting.exists() and time.time() - waiting.stat().st_mtime < 120:
-        raise ModelBusy()
-    with (state / 'inference.lock').open('a') as lock:
+    else:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ModelBusy()
-        try:
-            if priority == 'translation':
-                waiting.unlink(missing_ok=True)
-            yield
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            if time.time() - waiting.stat().st_mtime < 120:
+                raise ModelBusy()
+        except FileNotFoundError:
+            pass
+    with inference_slot(state):
+        if priority == 'translation':
+            waiting.unlink(missing_ok=True)
+        yield
+
 
 def add_inference_timings(timings, result):
     if timings is None: return
