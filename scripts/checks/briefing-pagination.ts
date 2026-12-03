@@ -39,6 +39,9 @@ try{
  assert.ok(first.next?.startsWith('2026-11-19T00:00:00.000010Z~'));
  const watch=await briefingBatch(null,null,snapshot,'watch');
  assert.equal(watch.entries[0].id,id(16));
+ assert.ok(!watch.entries.some(row=>row.id===id(1)), 'a malformed archive CID cannot break the watch page');
+ assert.deepEqual((await briefingBatch(null,null,snapshot,'watch','un-news')).entries,[]);
+ assert.deepEqual((await briefingBatch(null,null,snapshot,'watch','bbc-world')).entries.map(row=>row.id),watch.entries.map(row=>row.id));
  assert.equal(watch.entries.find(i=>i.id===id(2))?.briefing_published_at,'2026-11-19T00:00:00.000002Z');
  // Withdrawing the cursor item between requests must not break a previously issued link.
  await db.query('DELETE FROM story_documents WHERE item_id=$1',[id(10)]);

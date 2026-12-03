@@ -13,7 +13,7 @@ const story={id:'a'.repeat(64),source_id:'un-news',kind:'article',topic:'General
 
 test('the wire excludes held, private, incomplete and undatable briefings',()=>{
   const results=watchStories([story,{...story,publication_ready:false},{...story,owner_id:'private'},
-    {...story,document:{}},{...story,quality_issue:'review'},{...story,published_at:'unknown'},{...story,url:'javascript:alert(1)'}],now);
+    {...story,document:{}},{...story,quality_issue:'review'},{...story,cid:'broken-archive-reference'},{...story,published_at:'unknown'},{...story,url:'javascript:alert(1)'}],now);
   assert.equal(results.length,1);
   assert.ok(results[0].breaking);
   assert.equal(watchStories([story],now+3*3600000)[0].breaking,null);

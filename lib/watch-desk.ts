@@ -1,4 +1,4 @@
-import {briefingPath} from './briefing-links';
+import {briefingPath,validBriefingCid} from './briefing-links';
 import {sourceLicense,sourceName} from './catalog';
 import {eventReason} from './editorial-priority';
 import type {Item} from './model';
@@ -38,9 +38,12 @@ function publicSourceUrl(value:string) {
     return ['https:','http:'].includes(url.protocol) && !url.username && !url.password;
   } catch {return false;}
 }
+export function eligibleForWatch(i:PublishedItem) {
+  return i.owner_id==null && i.publication_ready===true && !i.quality_issue && !!i.document?.briefing?.overview?.trim() &&
+    (!i.cid||validBriefingCid(i.cid)) && publicSourceUrl(i.url) && Number.isFinite(Date.parse(i.published_at)) && Number.isFinite(Date.parse(i.briefing_published_at));
+}
 export function watchStories(rows:PublishedItem[], now:number) {
-  const visible=rows.filter(i=>i.owner_id==null && i.publication_ready===true && !i.quality_issue && i.document?.briefing?.overview?.trim() &&
-    publicSourceUrl(i.url) && Number.isFinite(Date.parse(i.published_at)) && Number.isFinite(Date.parse(i.briefing_published_at)));
+  const visible=rows.filter(eligibleForWatch);
   const ids=new Set(visible.map(i=>i.id));
   return visible.map(i=>{
     const released=new Date(i.briefing_published_at).toISOString();
@@ -49,7 +52,7 @@ export function watchStories(rows:PublishedItem[], now:number) {
     const reason=age>=0 && age<=2*hour ? eventReason(i) : null;
     // Membership comes exclusively from current, reviewed coverage. Never export hidden reports.
     const group=i.coverage && i.coverage.reports.every(r=>ids.has(r.id)) ? i.coverage : undefined;
-    return {id:i.id,title:i.title,summary:i.document!.briefing!.overview!,published:released,sourceAt,
+    return {id:i.id,title:i.title,summary:i.document!.briefing!.overview!,published:released,order:i.briefing_published_at+'~'+i.id,sourceAt,
       source:i.publication||sourceName(i.source_id),url:siteUrl+briefingPath(i),original:i.url,
       terms:watchTerms(i),breaking:reason,thread:group?.id||i.id,
       license:sourceLicense(i.source_id)?.url};

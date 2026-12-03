@@ -1,15 +1,26 @@
 import {createHash} from 'node:crypto';
-import {watchSnapshot} from '@/lib/watch-snapshot';
+import {allSources} from '@/lib/catalog';
+import {parseBriefingCursor} from '@/lib/briefing-cursor';
+import {watchPage,watchSnapshot} from '@/lib/watch-snapshot';
 import {watchRss} from '@/lib/watch-desk';
 export const dynamic='force-dynamic';
 
 export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}>}) {
   const path=(await params).asset?.join('/');
   if(path==='robots.txt') return new Response('User-agent: *\nAllow: /\n',{headers:{'Content-Type':'text/plain'}});
-  if(path!=='wire.json'&&path!=='rss.xml') return new Response('Not found',{status:404,headers:{'Cache-Control':'no-store'}});
+  if(path==='sources.json')return Response.json(allSources.map(({id,name,retired})=>({id,name,retired:!!retired})),{headers:{'Cache-Control':'public, max-age=300'}});
+  if(path!=='wire.json'&&path!=='rss.xml'&&path!=='history.json') return new Response('Not found',{status:404,headers:{'Cache-Control':'no-store'}});
   try {
-    const stories=await watchSnapshot();
-    const body=path==='rss.xml'?watchRss(stories):JSON.stringify({stories});
+    const params=new URL(req.url).searchParams;
+    const sourceId=params.get('source');
+    if(sourceId!==null&&!allSources.some(s=>s.id===sourceId))return new Response('Unknown source',{status:404,headers:{'Cache-Control':'no-store'}});
+    let page;
+    if(path==='history.json'){
+      const before=params.get('before');
+      if(!before||!parseBriefingCursor(before))return new Response('Invalid archive position',{status:400,headers:{'Cache-Control':'no-store'}});
+      page=await watchPage(before,sourceId||undefined);
+    } else page=await watchSnapshot(sourceId);
+    const body=path==='rss.xml'?watchRss(page.stories):JSON.stringify(page);
     const etag='"'+createHash('sha256').update(body).digest('hex')+'"';
     const headers={'Content-Type':path==='rss.xml'?'application/rss+xml; charset=utf-8':'application/json; charset=utf-8',
       'Cache-Control':'public, max-age=0, must-revalidate','Vercel-CDN-Cache-Control':'public, s-maxage=2, must-revalidate','ETag':etag};

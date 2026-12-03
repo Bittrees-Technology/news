@@ -1,6 +1,7 @@
 // The full CID remains authoritative. The short suffix is a database-checked alias.
+export const validBriefingCid=(cid:string)=>/^b[a-z2-7]{30,120}$/.test(cid);
 export function briefingShortId(cid:string){
- if(!/^b[a-z2-7]{30,120}$/.test(cid))throw Error('Invalid briefing CID');
+ if(!validBriefingCid(cid))throw Error('Invalid briefing CID');
  return cid.slice(-12);
 }
 export function briefingPath(item:{id:string;cid?:string|null}){
