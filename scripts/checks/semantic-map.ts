@@ -119,6 +119,22 @@ try{
  assert.ok(keys.includes('magnetopause')&&keys.includes('fuel prices'));
  assert.equal(keys.length,new Set(keys).size);
  assert.equal((await semanticMap(null,'','settler attacks','churches')).evidence.length,2);
+ // Plain mentions of a structured key still contribute when all result slots
+ // can be filled by structured terms. Arrays alone also remain eligible.
+ const classified=Object.fromEntries(Array.from({length:24},(_,i)=>['class '+i,{label:'Class '+i,kind:'subject'}]));
+ await db.query('UPDATE news_semantic_documents SET terms=$2 WHERE item_id=$1',[id(10),
+   JSON.stringify({...classified,focus:['focus','title'],plain:['plain','title']})]);
+ await db.query('UPDATE news_semantic_documents SET terms=$2 WHERE item_id=$1',[id(11),
+   JSON.stringify({focus:['focus','title'],'class 0':['class 0','title'],plain:['plain','title']})]);
+ const full=await semanticMap(null,'','focus','class 0');
+ const preview=await semanticMap(null,'','focus','','','',false,true);
+ assert.deepEqual(preview.connections,full.connections.slice(0,6));
+ assert.equal(full.connections.length,24);
+ assert.ok(full.connections.every(row=>row.key!=='plain'));
+ assert.equal(full.connections.find(row=>row.key==='class 0')?.reports,2);
+ assert.equal(full.evidence.length,2);
+ await db.query("UPDATE news_semantic_documents SET terms=terms-'class 23' WHERE item_id=$1",[id(10)]);
+ assert.equal((await semanticMap(null,'','focus','')).connections.find(row=>row.key==='plain')?.reports,2);
  console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
 }finally{
  await db.end();

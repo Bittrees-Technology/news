@@ -12,7 +12,19 @@
 <meta property="og:image" content="https://news.bittrees.org/brand/social-v4.png">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"CollectionPage","name":"Watch Desk","url":"https://feed.bittrees.org/","description":"Follow published English briefings, breaking developments and the subjects that connect them on the TBN Watch Desk.","inLanguage":"en","isPartOf":{"@type":"WebSite","name":"TBN Watch Desk","url":"https://feed.bittrees.org/"}}</script>
-<link rel="alternate" type="application/rss+xml" title="TBN Watch Desk" href="https://feed.bittrees.org/rss.xml"><link rel="stylesheet" href="/desk.css"><script type="module" src="/desk.js"></script></head>
+<link rel="alternate" type="application/rss+xml" title="TBN Watch Desk" href="https://feed.bittrees.org/rss.xml">
+<script>
+  if (!document.hidden) {
+    const source = new URLSearchParams(location.search).get('source');
+    const url = source ? '/wire.json?' + new URLSearchParams({source}) : '/wire.json';
+    window.firstWatchWire = fetch(url, {
+      credentials: 'omit', cache: 'no-cache', signal: AbortSignal.timeout(12000)
+    }).catch(() => null);
+  }
+</script>
+<link rel="stylesheet" href="/desk.css"><link rel="modulepreload" href="/archive.js">
+<link rel="modulepreload" href="/semantic.js"><link rel="modulepreload" href="/bubble-map.js">
+<script type="module" src="/desk.js"></script></head>
 <body><a class="skip-link" href="#content">Skip to content</a>
 <header><nav class="site-nav" aria-label="Main"><a class="brand" href="https://news.bittrees.org" aria-label="The Bittrees News">TBN</a>
 <a href="/" aria-current="page" data-map-navigation>Watch Desk</a>

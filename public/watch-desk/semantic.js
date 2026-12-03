@@ -3,9 +3,6 @@ import {clearBubbleMap,drawBubbleMap} from './bubble-map.js';
 export function archiveWordMap(container, source, period) {
   const recentWindow=period==='72h';
   const scope=recentWindow?'the last 72 hours':'the full archive';
-  for(const link of document.querySelectorAll('[data-map-navigation]')){
-    if(source)link.search=new URLSearchParams({source}).toString();
-  }
   const search = document.getElementById('archive-word');
   const results = container.querySelector('[data-results]');
   const status = container.querySelector('[role=status]');
@@ -196,9 +193,14 @@ export function archiveWordMap(container, source, period) {
   return {refresh,select};
 }
 
+const source=new URLSearchParams(location.search).get('source');
+if(source){
+  for(const link of document.querySelectorAll('[data-map-navigation]')){
+    link.search=new URLSearchParams({source}).toString();
+  }
+}
 const library=document.querySelector('[data-word-library]');
 if(library){
-  const source=new URLSearchParams(location.search).get('source');
   if(source){
     const filter=document.getElementById('library-source');
     const reset=document.createElement('a');reset.href='/word-map-library';reset.textContent='Show all sources';
