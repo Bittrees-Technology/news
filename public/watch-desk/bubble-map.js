@@ -1,6 +1,6 @@
 const svgNS='http://www.w3.org/2000/svg';
 const colors=['#8cd4be','#8cbbe2','#c0a3de','#eb9caa','#bad388','#83d3df','#dbb891','#aaaee8'];
-const observers=new WeakMap();
+const stopResizing=new WeakMap();
 
 export function bubbleLabel(text){
   const label=document.createElement('span');
@@ -13,8 +13,8 @@ export function bubbleLabel(text){
 }
 
 export function clearBubbleMap(container){
-  observers.get(container)?.disconnect();
-  observers.delete(container);
+  stopResizing.get(container)?.();
+  stopResizing.delete(container);
   container.replaceChildren();
 }
 
@@ -154,6 +154,10 @@ export function drawBubbleMap(container,focus,neighbors){
   }
   fit();
   if(hadFocus)nodes[0].button.focus({preventScroll:true});
-  const observer=new ResizeObserver(fit);observer.observe(viewport);
-  observers.set(container,observer);
+  let frame=0;
+  const observer=new ResizeObserver(()=>{
+    if(!frame&&viewport.clientWidth!==previousWidth)frame=requestAnimationFrame(()=>{frame=0;fit();});
+  });
+  observer.observe(viewport);
+  stopResizing.set(container,()=>{observer.disconnect();cancelAnimationFrame(frame);});
 }

@@ -52,6 +52,91 @@ nav{flex-wrap:wrap;row-gap:6px}.history-controls{display:flex;align-items:center
 .bubble-key{font-size:.8rem;color:var(--dim)}
 @media(min-width:950px){.layout{grid-template-columns:minmax(0,1.65fr) minmax(20rem,1fr)}}
 @media(forced-colors:active){.bubble-dot{border:1px solid ButtonText}.bubble-canvas svg line:first-of-type{stroke:CanvasText}}
-.word-library{max-width:54rem;padding-bottom:2rem}
-.word-library>.mast,.word-library>#archive-caption{margin-bottom:1rem}
+.word-library{padding-bottom:2rem}
 #live-map{margin-top:1rem}
+
+/* Navigation and reading order are shared across the desk, library and guide. */
+.skip-link{position:fixed;z-index:5;inset:8px auto auto 12px;transform:translateY(-160%);background:var(--ink);color:var(--paper);padding:9px 14px}
+.skip-link:focus{transform:none}
+.site-nav{gap:clamp(.65rem,2.4vw,2rem);padding-block:0;min-height:54px}
+.site-nav a{display:inline-flex;align-items:center;min-height:48px}
+.site-nav a[aria-current=page]{box-shadow:inset 0 -2px var(--fresh);color:var(--ink)}
+.site-nav .rss{color:var(--dim)}
+.site-nav .brand{margin-right:.35rem}
+.mast{padding-block:22px 18px;border-bottom:1px solid var(--line)}
+.mast h1{font-size:clamp(2.35rem,5vw,3.8rem)}
+.mast>a,.panel-heading>a{font-size:.875rem;color:var(--accent);text-decoration-thickness:1px}
+.desk-switch{display:none}
+#wire-heading,#map-heading,.map-tools-panel summary,.map-root,#archive-word{scroll-margin-block-start:4rem}
+.panel-heading,.selection-bar,.result-actions{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap}
+.selection-bar{margin:.65rem 0;color:var(--accent)}
+.section-head,.panel-heading{min-height:44px}
+.stamp{gap:.65rem;font-variant-numeric:tabular-nums}
+.stamp a{color:var(--fresh);text-decoration:none;font-weight:600}
+.stamp a:hover,.stamp a:focus-visible,#wire h3 a:hover,#wire h3 a:focus-visible{text-decoration:underline;text-decoration-thickness:1px}
+#wire h3 a{text-decoration:none}
+#wire article{padding-block:1.15rem}
+#wire article p{color:#d7e1df;line-height:1.55}
+#wire details[open] ol{margin:.6rem 0 0 .25rem;padding:0 0 0 1.15rem;border-left:1px solid var(--line);list-style:none}
+#wire details[open] time{display:block}
+.empty-state{border-top:1px solid var(--line);padding-block:1.2rem}
+.empty-state p{margin-bottom:.7rem}
+#archive-caption{margin:.45rem 0 1rem}
+#archive-caption small{display:block;color:var(--dim);font-size:.76rem}
+.map-tools-panel{min-width:0}
+.map-tools-panel label{color:var(--ink);font-weight:600;font-size:.95rem}
+#archive-word{display:block;width:100%;height:42px;padding:8px 12px;margin:6px 0 0;border:1px solid #687c80;border-radius:4px;background:#0d191e;color:var(--ink);font:inherit}
+#archive-word:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#semantic-map{margin-top:.35rem;padding:0;border:0}
+#semantic-map summary,#live-map summary,#wire summary{padding-block:.45rem}
+#semantic-map[open]{border-bottom:1px solid var(--line);padding-bottom:.8rem}
+#semantic-map [role=status]:empty{display:none}
+#semantic-map [role=status]{font-size:.84rem;color:var(--dim)}
+.result-actions{justify-content:flex-start;margin:.25rem 0 .8rem}
+.result-actions button,.connection-index button{font:inherit;text-align:start}
+.result-actions button{font-size:.8rem}
+.evidence-context{font-size:.86rem;color:var(--dim);margin:.35rem 0}
+#semantic-map .evidence-list,.connection-index{list-style:none;margin:0;padding:0}
+.evidence-list li,.connection-index li{border-top:1px solid var(--line);margin:0;padding:.65rem 0}
+.evidence-list li a{display:block;font-weight:600;line-height:1.35;text-underline-offset:.18em}
+#semantic-map .evidence-list small{margin:.25rem 0;font-size:.77rem}
+.evidence-list small,#semantic-map h3,.connection-index span{overflow-wrap:anywhere}
+.library-explorer{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(17rem,1fr);align-items:start;gap:clamp(1.2rem,4vw,3.25rem);padding-top:1.5rem}
+.library-explorer .map-tools-panel{grid-column:2;grid-row:1;border-left:1px solid var(--line);padding-left:clamp(1rem,2vw,2rem)}
+.library-visual{grid-column:1;grid-row:1;min-width:0}
+#library-source{margin-top:.6rem}
+#library-connections{margin-top:1.65rem}
+#library-connections h3{line-height:1.35;font-family:inherit;font-size:1rem;font-weight:600;margin-bottom:.65rem;letter-spacing:normal}
+.connection-index button{background:none;border:0;border-radius:0;padding:0;width:100%;font-size:.94rem}
+.connection-index span,.connection-index small{display:block}
+.connection-index small{color:var(--dim);font-size:.78rem}
+#semantic-map[open]~#library-connections{display:none}
+@media(max-width:850px){
+  .layout,.layout:has(.expanded-map){display:block;margin:0 0 1rem}
+  .desk-switch{display:flex;position:sticky;top:0;z-index:2;max-width:none;padding:.25rem 0;gap:1.15rem;background:var(--paper);border-bottom:1px solid var(--line)}
+  .desk-switch a{display:inline-flex;align-items:center;min-height:40px;font-size:.92rem;text-decoration:none}
+  main:not(:has(#map-heading:target)) .desk-switch a[href="#wire-heading"],main:has(#map-heading:target) .desk-switch a[href="#map-heading"]{color:var(--fresh);box-shadow:inset 0 -2px var(--fresh)}
+  .layout .wire-panel,.layout .map-panel{padding:.75rem 0 0;border:0}
+  .layout:not(:has(#map-heading:target)) .map-panel,.layout:has(#map-heading:target) .wire-panel{display:none}
+  .library-explorer{display:flex;flex-direction:column;gap:1.25rem;padding-top:1rem}
+  .library-explorer .map-tools-panel,.library-visual{width:100%;padding:0;border:0}
+  #library-connections{display:none}
+}
+@media(max-width:520px){
+  .site-nav{gap:.8rem;min-height:46px;flex-wrap:nowrap}
+  .site-nav a,.desk-switch a{min-height:44px}
+  .site-nav a:not(.brand){font-size:.83rem}
+  .site-nav .brand{font-size:1.6rem;margin:0}
+  .mast{padding-block:15px 12px}
+  .mast .controls{gap:.55rem}
+  .mast .controls button{padding:5px 8px}
+  .wire-panel .section-head{display:flex}
+  .wire-panel .section-head .controls{margin:.25rem 0;gap:.5rem}
+  .mast:has(.desk-controls){display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.65rem}
+  .desk-controls{display:contents}
+  .desk-controls #status{grid-column:2;grid-row:1;justify-self:end;max-width:8rem}
+  .desk-controls #pause{grid-column:2;grid-row:2;justify-self:end}
+  .desk-controls .source-filter{display:inline-flex;align-items:center;gap:.35rem}
+  .desk-controls .source-filter select{min-width:0;max-width:min(36vw,12rem)}
+  .source-filter select{max-width:47vw}
+}

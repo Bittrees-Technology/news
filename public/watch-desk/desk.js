@@ -17,6 +17,16 @@ import {joinBands} from './archive.js';
   const cachedCards=new Map();
   const sourceId=new URLSearchParams(location.search).get('source');
   const historical=archiveWordMap(byId('semantic-map'),sourceId,'72h');
+  const viewLinks=document.querySelectorAll('.desk-switch a');
+  function markView(){
+    const view=location.hash==='#map-heading'?'#map-heading':'#wire-heading';
+    for(const link of viewLinks){
+      if(link.hash===view)link.setAttribute('aria-current','location');
+      else link.removeAttribute('aria-current');
+    }
+    scrollIntent=false;
+  }
+  markView();window.addEventListener('hashchange',markView);
   function feedUrl(path, before){
     const query=new URLSearchParams();if(sourceId)query.set('source',sourceId);if(before)query.set('before',before);
     return path+(query.size?'?'+query:'');
@@ -47,7 +57,9 @@ import {joinBands} from './archive.js';
   }
   function pending() {return paused?latest.filter(s=>!heldIds.has(s.id)).length:0;}
   function showStatus() {
-    byId('status').textContent=failures?'Connection interrupted · retrying':paused?'Updates paused':loaded?'Following live':'Connecting…';
+    const state=failures?'Connection interrupted · retrying':paused?'Updates paused':loaded?'Following live':'Connecting…';
+    if(byId('status').textContent!==state)byId('status').textContent=state;
+    byId('pause').disabled=!loaded;
     byId('status').dataset.live=String(loaded&&!paused&&!failures);
     byId('pause').textContent=paused?'Resume updates':'Pause updates';
     byId('pause').setAttribute('aria-pressed',String(paused));
@@ -73,7 +85,10 @@ import {joinBands} from './archive.js';
     byId('more-words').hidden=!expandedMap||found.length<=wordLimit;
     if(selected&&terms.has(selected)&&!query&&!choices.some(([t])=>t===selected))choices.unshift([selected,inWindow.length]);
     function chooseTerm(term){
-      selected=selected===term?'':term;render();if(selected)historical.select(selected);
+      selected=selected===term?'':term;render();
+      if(matchMedia('(max-width:850px)').matches){
+        location.hash='wire-heading';byId('wire-heading').focus({preventScroll:true});
+      }else if(selected)historical.select(selected);
     }
     function termButton([term,count]) {
       const button=el('button');button.append(bubbleLabel(term),' ');button.type='button';button.dataset.term=term;
@@ -111,7 +126,7 @@ import {joinBands} from './archive.js';
       : terms.size+' words across '+inWindow.length+' loaded briefings from the last 72 hours. Lines join words in the same briefing.';
     byId('terms').replaceChildren(...choices.filter(([t])=>!mapped.has(t)).map(termButton));
     byId('clear').hidden=!selected;
-    byId('selection').hidden=!selected;byId('selection').textContent=selected+' · '+matching.length+' matching briefings';
+    byId('selection').parentElement.hidden=!selected;byId('selection').textContent=selected+' · '+matching.length+' matching briefings';
     return matching;
   }
   function archiveButton(cursor){
@@ -159,11 +174,11 @@ import {joinBands} from './archive.js';
       }
       const card=el('article');card.dataset.thread=id;
       newCache.set(id,{card,rows,lead:s});card.dataset.storyId=s.id;card.dataset.published=s.published;
-      const stamp=el('div',undefined,'stamp');stamp.append(clock(s.published));
+      const stamp=el('div',undefined,'stamp');stamp.append(link(s.source,s.original),clock(s.published));
       const breaking=rows.find(row=>row.breaking);
       if(breaking) stamp.append(el('span','Breaking · '+breaking.breaking,'breaking'));
       const h=el('h3'),title=link(s.title,s.url);title.dataset.focus='title-'+id;h.append(title);
-      const meta=el('div',undefined,'meta');meta.append(link(s.source,s.original));
+      const meta=el('div',undefined,'meta');
       if(s.license)meta.append(link('Source license',s.license));
       if(rows.length>1)meta.append(el('span',String(rows.length)+' approved reports'));
       const timeline=el('details');timeline.open=expanded.has(id);
@@ -177,11 +192,24 @@ import {joinBands} from './archive.js';
       for(const [ts,label,url] of events.sort((a,b)=>Date.parse(b[0])-Date.parse(a[0]))){
         const li=el('li');li.append(clock(ts),link(label,url));history.append(li);
       }
-      timeline.append(summary,history);card.append(stamp,h,el('p',s.summary),meta,timeline);cards.push(card);
+      timeline.append(summary,history);card.append(stamp,h,el('p',s.summary));
+      if(meta.childElementCount)card.append(meta);
+      card.append(timeline);cards.push(card);
     }
     addGaps(Math.max(0,bands.length-1));
     cachedCards.clear();for(const [id,value] of newCache)cachedCards.set(id,value);
-    if(!cards.length)cards.push(el('p',breakingOnly||selected?'No loaded briefings match this selection.':'No approved English briefings are available.'));
+    if(!groups.size){
+      const empty=el('div',undefined,'empty-state');
+      empty.append(el('p',breakingOnly?'No breaking stories in these loaded briefings.':selected?'No loaded briefings match this word.':'No published briefings are available for this selection.'));
+      if(breakingOnly||selected){
+        const reset=el('button','Clear wire filters');reset.type='button';
+        reset.onclick=()=>{breakingOnly=false;selected='';byId('breaking-filter').setAttribute('aria-pressed','false');render();byId('wire-heading').focus();};
+        empty.append(reset);
+      }else if(sourceId){
+        const all=el('a','Show all sources');all.href='/';empty.append(all);
+      }
+      cards.unshift(empty);
+    }
     retainOrder(wire,cards);
     wire.setAttribute('aria-busy','false');showStatus();
     const cursor=bands.at(-1)?.next,more=byId('older');
@@ -193,12 +221,13 @@ import {joinBands} from './archive.js';
     if(anchor){const moved=newCache.get(anchor.dataset.thread)?.card;if(moved)window.scrollBy(0,moved.getBoundingClientRect().top-top);}
     if(focusKey||termKey) {
       const control=[...document.querySelectorAll('[data-focus],[data-term]')].find(n=>focusKey?n.dataset.focus===focusKey:n.dataset.term===termKey);
-      control?.focus({preventScroll:true});
+      if(control?.getClientRects().length)control.focus({preventScroll:true});
     }
   }
   function resume(){paused=false;heldIds.clear();render(true);}
   byId('pause').onclick=()=>{if(paused)resume();else{heldIds=new Set(visible.map(row=>row.id));paused=true;showStatus();}};
   byId('catchup').onclick=resume;byId('clear').onclick=()=>{selected='';render();};
+  byId('clear-wire').onclick=()=>{selected='';render();byId('wire-heading').focus({preventScroll:true});};
   byId('expand-map').onclick=()=>{
     expandedMap=!expandedMap;wordLimit=40;byId('map-tools').hidden=!expandedMap;
     document.querySelector('aside').classList.toggle('expanded-map',expandedMap);
@@ -226,7 +255,7 @@ import {joinBands} from './archive.js';
   }
   byId('older').onclick=()=>loadOlder(byId('older').dataset.before);
   const observer='IntersectionObserver' in window?new IntersectionObserver(entries=>{
-    const target=entries.find(x=>x.isIntersecting&&!x.target.hidden);
+    const target=entries.find(x=>x.isIntersecting&&x.target.getClientRects().length);
     if(target&&scrollIntent&&!failedCursor)void loadOlder(target.target.dataset.before);
   },{rootMargin:'0px 0px 300px'}):null;
   let lastScroll=window.scrollY;
@@ -234,7 +263,7 @@ import {joinBands} from './archive.js';
     const y=window.scrollY;if(y>lastScroll){scrollIntent=true;
       if(!requestCursor&&!failedCursor){
         const target=[...byId('wire').querySelectorAll('.archive-gap'),byId('older')].find(b=>{
-          if(b.hidden)return false;const rect=b.getBoundingClientRect();return rect.bottom>=0&&rect.top<innerHeight+300;
+          if(!b.getClientRects().length)return false;const rect=b.getBoundingClientRect();return rect.bottom>=0&&rect.top<innerHeight+300;
         });
         if(target)void loadOlder(target.dataset.before);
       }
@@ -259,7 +288,7 @@ import {joinBands} from './archive.js';
       }
       if(Date.now()>=nextMapExpiry)drawMap();
       failures=0;void historical.refresh();
-    } catch {failures++;if(!loaded)byId('wire').textContent='Briefings could not be loaded. Reconnecting…';}
+    } catch {failures++;if(!loaded){byId('wire').textContent='Briefings could not be loaded. Reconnecting…';byId('wire').setAttribute('aria-busy','false');}}
     finally{busy=false;showStatus();schedule();}
   }
   byId('breaking-filter').onclick=()=>{breakingOnly=!breakingOnly;byId('breaking-filter').setAttribute('aria-pressed',String(breakingOnly));render();};

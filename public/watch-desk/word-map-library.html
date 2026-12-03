@@ -11,20 +11,32 @@
   <link rel="stylesheet" href="/desk.css"><script type="module" src="/semantic.js"></script>
 </head>
 <body>
-  <header><nav aria-label="Main"><a class="brand" href="https://news.bittrees.org">TBN</a><a href="/" data-map-navigation>Watch desk</a><a href="/how-feed-works">How Feed works</a><a class="rss" href="/rss.xml">Subscribe via RSS ↗</a></nav></header>
-  <main class="word-library">
-    <div class="mast"><h1>Word map library</h1></div>
-    <p><a href="/#map-heading" data-map-navigation>← Last 72 hours on the Watch Desk</a></p>
+  <a class="skip-link" href="#content">Skip to content</a>
+<header><nav class="site-nav" aria-label="Main"><a class="brand" href="https://news.bittrees.org" aria-label="The Bittrees News">TBN</a>
+<a href="/" data-map-navigation>Watch Desk</a>
+<a href="/word-map-library" aria-current="page" data-map-navigation>Word library</a>
+<a href="/how-feed-works">Guide</a>
+<a class="rss" href="/rss.xml" aria-label="Subscribe via RSS">RSS</a></nav></header>
+  <main id="content" tabindex="-1" class="word-library">
+    <div class="mast"><h1>Word map library</h1><a href="/#map-heading" data-map-navigation>Open the 72-hour map →</a></div>
     <p id="library-source" hidden></p>
-    <p id="archive-caption" role="status">Loading the full archive…</p>
-    <div id="archive-network" role="group" aria-label="Word connections across the full archive"></div>
-    <label for="archive-word">Search words across the full briefing archive</label>
-    <input id="archive-word" type="search" maxlength="76" autocomplete="off">
-    <details id="semantic-map" data-word-library><summary>Browse archive vocabulary</summary>
-      <p role="status" aria-live="polite"></p><div data-results></div>
-    </details>
+    <div class="map-explorer library-explorer">
+      <section class="map-tools-panel" aria-label="Explore the archive">
+        <label for="archive-word">Find a word in the archive</label>
+        <input id="archive-word" type="search" maxlength="76" autocomplete="off">
+        <details id="semantic-map" data-word-library><summary>Browse words</summary>
+          <p role="status" aria-live="polite"></p><div data-results></div>
+        </details>
+        <div id="library-connections" hidden></div>
+      </section>
+      <section class="library-visual" aria-labelledby="library-map-heading">
+        <h2 id="library-map-heading">Word connections</h2>
+        <p id="archive-caption" role="status">Loading the full archive…</p>
+        <div id="archive-network" role="group" aria-label="Word connections across the full archive"></div>
+      </section>
+    </div>
   </main>
-  <footer><a href="https://news.bittrees.org">The Bittrees News</a><a href="https://news.bittrees.org/privacy">Privacy</a><span>All times UTC</span></footer>
+  <footer><a href="https://news.bittrees.org/briefings">All News briefings</a><a href="https://news.bittrees.org/privacy">Privacy</a><span>All times UTC</span></footer>
   <noscript><p>Enable JavaScript to explore word connections or <a href="https://news.bittrees.org/briefings">read the briefings</a>.</p></noscript>
   <script async src="https://insights.bittrees.org/consent.js" data-insights-site="bittrees-feed"></script>
 </body></html>
