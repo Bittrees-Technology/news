@@ -1,4 +1,4 @@
-import {archiveWordMap} from './semantic.js';
+import {archiveWordMap,bubbleLabel,drawWordTree} from './semantic.js';
 import {joinBands} from './archive.js';
 (() => {
   'use strict';
@@ -15,7 +15,7 @@ import {joinBands} from './archive.js';
   let breakingOnly=false, expandedMap=false, wordLimit=40, heldIds=new Set();
   const cachedCards=new Map();
   const sourceId=new URLSearchParams(location.search).get('source');
-  const historical=archiveWordMap(byId('semantic-map'),sourceId);
+  const historical=archiveWordMap(byId('semantic-map'),sourceId,'72h');
   function feedUrl(path, before){
     const query=new URLSearchParams();if(sourceId)query.set('source',sourceId);if(before)query.set('before',before);
     return path+(query.size?'?'+query:'');
@@ -53,19 +53,26 @@ import {joinBands} from './archive.js';
     const n=pending();
     byId('catchup').hidden=!n;byId('catchup').textContent=n+' new '+(n===1?'briefing':'briefings');
   }
+  let nextMapExpiry=Infinity;
   function drawMap() {
     const terms=new Map();
     const matching=visible.filter(s=>(!selected||s.terms.includes(selected))&&(!breakingOnly||s.breaking));
-    for(const s of matching) for(const t of s.terms) terms.set(t,(terms.get(t)||0)+1);
+    const now=Date.now();
+    const inWindow=matching.filter(story=>{
+      const at=Date.parse(story.published);
+      return at>now-72*3600000&&at<=now;
+    });
+    nextMapExpiry=inWindow.reduce((expiry,s)=>Math.min(expiry,Date.parse(s.published)+72*3600000),Infinity);
+    for(const s of inWindow) for(const t of s.terms) terms.set(t,(terms.get(t)||0)+1);
     byId('map-caption').textContent=selected?'Terms appearing with '+selected:'Subjects in current briefings';
     const ranked=[...terms].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]));
     const query=expandedMap?byId('term-search').value.trim().toLocaleLowerCase():'';
     const found=query?ranked.filter(([term])=>term.toLocaleLowerCase().includes(query)):ranked;
     const choices=found.slice(0,expandedMap?wordLimit:16);
     byId('more-words').hidden=!expandedMap||found.length<=wordLimit;
-    if(selected&&!query&&!choices.some(([t])=>t===selected))choices.unshift([selected,matching.length]);
+    if(selected&&terms.has(selected)&&!query&&!choices.some(([t])=>t===selected))choices.unshift([selected,inWindow.length]);
     function termButton([term,count]) {
-      const button=el('button',term);button.type='button';button.dataset.term=term;
+      const button=el('button');button.append(bubbleLabel(term),' ');button.type='button';button.dataset.term=term;
       button.setAttribute('aria-pressed',String(selected===term));
       button.setAttribute('aria-label',term+' · '+count+(count===1?' briefing':' briefings'));
       button.append(el('span',String(count),'strength'));
@@ -73,35 +80,25 @@ import {joinBands} from './archive.js';
     }
     const root=selected||choices[0]?.[0];
     const neighbors=new Map();
-    for(const story of matching.filter(s=>s.terms.includes(root))){
+    for(const story of inWindow.filter(s=>s.terms.includes(root))){
       for(const term of story.terms)if(term!==root)neighbors.set(term,(neighbors.get(term)||0)+1);
     }
     const pairs=[...neighbors].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).slice(0,expandedMap?8:4);
     const network=byId('network');network.replaceChildren();network.hidden=!pairs.length||!!query;
     const mapped=new Set();
     if(pairs.length&&!query){
-      const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');
-      svg.setAttribute('viewBox','0 0 100 100');svg.setAttribute('preserveAspectRatio','none');svg.setAttribute('aria-hidden','true');
-      network.append(svg);
-      const points=expandedMap?[[21,10],[79,10],[21,37],[79,37],[21,64],[79,64],[21,91],[79,91]]:[[24,15],[76,15],[24,85],[76,85]];
-      function node(term,count,x,y){
-        const button=termButton([term,count]);button.style.left=x+'%';button.style.top=y+'%';
-        network.append(button);mapped.add(term);
-      }
-      node(root,terms.get(root)||0,50,50);
-      for(const [[term,shared],[x,y]] of pairs.map((pair,n)=>[pair,points[n]])){
-        const line=document.createElementNS(ns,'line');
-        for(const [attr,value] of Object.entries({x1:50,y1:50,x2:x,y2:y,'stroke-width':Math.min(4,1+Math.log2(shared))}))line.setAttribute(attr,String(value));
-        line.classList.add('explore-link');
-        const edgeTitle=document.createElementNS(ns,'title');edgeTitle.textContent='Explore '+root+' and '+term;
-        line.append(edgeTitle);line.onclick=()=>historical.select(root,term);
-        svg.append(line);node(term,terms.get(term),x,y);
-      }
+      mapped.add(root);
+      const branches=pairs.map(([term,shared])=>{
+        mapped.add(term);
+        return {node:termButton([term,terms.get(term)]),strength:shared,
+          explore:()=>historical.select(root,term),label:'Explore '+root+' and '+term};
+      });
+      drawWordTree(network,termButton([root,terms.get(root)]),branches);
       byId('map-caption').textContent=selected?'Terms appearing with '+selected:'Lines connect words found in the same briefing.';
     }
     byId('map-caption').textContent=query
-      ? found.length+' matching words in loaded briefings'
-      : terms.size+' words across '+matching.length+' loaded briefings. Lines join words in the same briefing.';
+      ? found.length+' matching words in loaded briefings from the last 72 hours'
+      : terms.size+' words across '+inWindow.length+' loaded briefings from the last 72 hours. Lines join words in the same briefing.';
     byId('terms').replaceChildren(...choices.filter(([t])=>!mapped.has(t)).map(termButton));
     byId('clear').hidden=!selected;
     byId('selection').hidden=!selected;byId('selection').textContent=selected+' · '+matching.length+' matching briefings';
@@ -250,6 +247,7 @@ import {joinBands} from './archive.js';
           loaded=true;etag=nextTag||'';render(true);
         }
       }
+      if(Date.now()>=nextMapExpiry)drawMap();
       failures=0;void historical.refresh();
     } catch {failures++;if(!loaded)byId('wire').textContent='Briefings could not be loaded. Reconnecting…';}
     finally{busy=false;showStatus();schedule();}
