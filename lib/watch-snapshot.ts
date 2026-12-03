@@ -8,8 +8,14 @@ export async function watchPage(before:string|null=null,sourceId?:string) {
   const {entries,next}=await briefingBatch(before,null,now.toISOString(),'watch',sourceId);
   const byId=new Map((await reviewedCoverage(entries,'web')).map(i=>[i.id,i.coverage]));
   const stories=watchStories(entries.map(i=>({...i,coverage:byId.get(i.id)})),now.valueOf());
-  return {stories,next};
+  const releases=new Map(entries.map(i=>[i.id,{id:i.id,draft:i.briefing_drafted_at,approval:i.briefing_published_at}]));
+  const appearances=stories.flatMap(s=>{
+    const release=releases.get(s.id);
+    // Archived legacy copies can lack the original draft time.
+    return release?.draft?[release]:[];
+  });
+  return {stories,next,appearances};
 }
 
-export const watchSnapshot=unstable_cache((sourceId:string|null)=>watchPage(null,sourceId||undefined),['public-watch-desk-page-v2'],
+export const watchSnapshot=unstable_cache((sourceId:string|null)=>watchPage(null,sourceId||undefined),['public-watch-desk-page-v3'],
   {revalidate:30,tags:['public-watch-desk']});

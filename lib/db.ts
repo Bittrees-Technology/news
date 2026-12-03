@@ -68,6 +68,11 @@ ALTER TABLE sources ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS body_hash text;
 CREATE INDEX IF NOT EXISTS sources_due ON sources(next_poll_at);
 CREATE TABLE IF NOT EXISTS items(id text PRIMARY KEY,source_id text NOT NULL,topic text NOT NULL,kind text NOT NULL,title text NOT NULL,url text NOT NULL,excerpt text NOT NULL,summary text,summary_kind text NOT NULL DEFAULT 'excerpt',published_at timestamptz NOT NULL,fetched_at timestamptz NOT NULL DEFAULT now(),owner_id uuid REFERENCES accounts ON DELETE CASCADE);
+-- Keep legacy discovery times unknown. Setting the default separately only timestamps future inserts.
+ALTER TABLE items ADD COLUMN IF NOT EXISTS first_collected_at timestamptz;
+ALTER TABLE items ALTER COLUMN first_collected_at SET DEFAULT now();
+CREATE INDEX IF NOT EXISTS items_public_first_collection ON items(first_collected_at)
+  WHERE owner_id IS NULL AND first_collected_at IS NOT NULL;
 ALTER TABLE items ADD COLUMN IF NOT EXISTS observation_period text;
 ALTER TABLE items ADD COLUMN IF NOT EXISTS released_at timestamptz;
 ALTER TABLE items ADD COLUMN IF NOT EXISTS retrieved_at timestamptz;
@@ -80,6 +85,11 @@ ALTER TABLE items ADD COLUMN IF NOT EXISTS source_context text;
 CREATE TABLE IF NOT EXISTS reader_events(account_id uuid NOT NULL REFERENCES accounts ON DELETE CASCADE,item_id text NOT NULL REFERENCES items ON DELETE CASCADE,event_type text NOT NULL CHECK(event_type IN ('impression','source_click')),bucket date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC')::date,PRIMARY KEY(account_id,item_id,event_type,bucket));
 CREATE INDEX IF NOT EXISTS reader_events_bucket ON reader_events(bucket);
 CREATE TABLE IF NOT EXISTS story_documents(item_id text PRIMARY KEY REFERENCES items ON DELETE CASCADE,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz,claimed_at timestamptz,error text);
+CREATE TABLE IF NOT EXISTS news_briefing_appearances(
+  item_id text NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  draft_at timestamptz NOT NULL, approved_at timestamptz NOT NULL, first_response_at timestamptz NOT NULL,
+  PRIMARY KEY(item_id,draft_at,approved_at), CHECK(draft_at<=approved_at AND approved_at<=first_response_at)
+);
 CREATE TABLE IF NOT EXISTS briefing_versions(short_id text PRIMARY KEY,cid text NOT NULL UNIQUE,item_id text NOT NULL REFERENCES items(id) ON DELETE CASCADE,document jsonb NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS briefing_versions_item ON briefing_versions(item_id);
 CREATE UNIQUE INDEX IF NOT EXISTS briefing_versions_compact ON briefing_versions((right(cid,12)));
