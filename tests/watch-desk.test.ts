@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Parser from 'rss-parser';
+import {eventReason} from '../lib/editorial-priority';
 import {watchRss, watchStories, watchTerms} from '../lib/watch-desk';
 import type {Coverage} from '../lib/coverage';
 
@@ -43,5 +44,63 @@ test('RSS retains source credit, canonical links and stable IDs across correctio
     assert.equal(entry.isoDate,'2026-12-03T08:15:10.000Z');
     assert.match(entry.content||'',/A &amp; B/);
     assert.ok(entry.categories?.includes('Flooding'));
+  }
+});
+
+const breakingCases = [
+  ['Retailer discloses a data breach', 'The company said customer records were accessed without authorization.', 'cybersecurity · disclosed data breach'],
+  ['Ransomware attack disrupts hospital network', 'The hospital confirmed appointments were suspended across three clinics.', 'cybersecurity · service disruption'],
+  ['Vendor warns of actively exploited software flaw', 'Researchers confirmed attacks affecting the software.', 'cybersecurity · active exploitation'],
+  ['Central bank cuts benchmark rate', 'The committee lowered its policy rate by 25 basis points.', 'finance · central bank rate decision'],
+  ['Bank of Japan raises interest rates', 'The board raised the policy rate at its meeting.', 'finance · central bank rate decision'],
+  ['ECB holds rates steady', 'The central bank left its benchmark rate unchanged.', 'finance · central bank rate decision'],
+  ['Regulators seize Harbor Bank', 'The deposit insurer was appointed as receiver.', 'finance · bank failure or intervention'],
+  ['Stock exchange halts all trading', 'The exchange activated its market-wide circuit breaker.', 'finance · market-wide trading halt'],
+] as const;
+
+test('cyber and financial events identify the reason on the wire and carry the Breaking RSS category',async()=>{
+  for(const [title,excerpt,reason] of breakingCases){
+    const row=watchStories([{...story,title,excerpt}],now)[0];
+    assert.equal(row.breaking,reason,title);
+    const rss=await new Parser().parseString(watchRss([row]));
+    assert.ok(rss.items[0].categories?.includes('Breaking'),title);
+  }
+});
+
+test('watch classification excludes unsupported or hypothetical cyber and financial reports',()=>{
+  const examples=[
+    ['Retailer discloses a data breach','The company launched a customer rewards program.'],
+    ['Is the retailer reporting a data breach?','Customer records were stolen.'],
+    ['Retailer discloses a data breach','No customer records were stolen.'],
+    ['Exchange halts trading in Acme','No market-wide circuit breaker was triggered.'],
+    ['Retailer reportedly confirms a data breach','Customer records were stolen.'],
+    ['Retailer discloses a data breach','There is no evidence that customer records were exposed.'],
+    ['Hospital confirms a ransomware attack','The hospital said services were never disrupted.'],
+    ['Vendor patches a critical vulnerability','The vendor confirmed attacks were observed.'],
+    ['Vendor warns of actively exploited flaw','Researchers said the bug could enable attacks.'],
+    ['Fed cuts rates','Markets expected the board to cut its policy rate.'],
+    ['Fed cuts rates','The committee raised the policy rate by 25 basis points.'],
+    ['Retail bank cuts rates','The lender lowered its mortgage rate.'],
+    ['Bank fails to file its annual report','The filing concerns insured deposits.'],
+    ['Exchange halts trading in Acme','Trading in the company’s shares was suspended.'],
+    ['Exchange tests its market-wide circuit breaker','The exchange tested a market-wide halt.'],
+    ['Bitcoin jumps after speculation over a rate cut','Markets rallied sharply this morning.'],
+    ['Sponsored: Retailer reports a data breach','Customer accounts were compromised.'],
+  ];
+  for(const [title,excerpt] of examples){
+    assert.equal(watchStories([{...story,title,excerpt}],now)[0].breaking,null,title);
+  }
+});
+
+test('new watch categories use the source clock and apply only to publishable stories',()=>{
+  const limit=Date.parse(story.published_at)+2*3600000;
+  for(const [title,excerpt,reason] of [breakingCases[0],breakingCases[3]]){
+    const recent={...story,title,excerpt};
+    assert.equal(watchStories([recent],limit)[0].breaking,reason);
+    assert.equal(watchStories([recent],limit+1)[0].breaking,null);
+    assert.equal(watchStories([recent],Date.parse(story.published_at)-1)[0].breaking,null);
+    assert.equal(watchStories([{...recent,publication_ready:false}],now).length,0);
+    assert.equal(watchStories([{...recent,quality_issue:'review'}],now).length,0);
+    assert.equal(eventReason(recent),null);
   }
 });
