@@ -263,9 +263,27 @@ export async function claimSource(ids:string[]){
     SELECT id FROM sources WHERE id=ANY($1::text[]) AND next_poll_at<=now() AND (collection_lease_until IS NULL OR collection_lease_until<now()) ORDER BY next_poll_at,id FOR UPDATE SKIP LOCKED LIMIT 1
    ) UPDATE sources s SET collection_lease=gen_random_uuid(),collection_lease_until=now()+interval '10 minutes' FROM candidate c WHERE s.id=c.id RETURNING s.*`,[ids])).rows[0];
 }
+// A publisher can move a feed while its old URL is in backoff. Discard only
+// the old endpoint's schedule and validators. A check after the dated change
+// (including a failure) uses the normal retry policy.
+export async function scheduleCatalogSources(catalog:Source[],db:Pick<import('pg').Pool,'query'>=pool()) {
+ const entries=catalog.map(s=>({
+   id:s.id, changed_at:s.endpointChangedAt || null,
+   next_poll_at:nextSourcePoll(s.id,isOfficialReportKind(s.kind) || s.id === 'curia-media-en' ? 5 : collectionMinutes(s)),
+ }));
+ await db.query(`WITH catalog AS (
+   SELECT * FROM jsonb_to_recordset($1::jsonb) AS c(id text,next_poll_at timestamptz,changed_at timestamptz)
+ ), moved AS (
+   UPDATE sources s SET etag=NULL,last_modified=NULL,body_hash=NULL,next_poll_at=least(s.next_poll_at,now())
+   FROM catalog c WHERE s.id=c.id AND s.checked_at<c.changed_at AND c.changed_at<=now()
+   AND (s.collection_lease_until IS NULL OR s.collection_lease_until<=now())
+   AND (s.next_poll_at>now() OR s.etag IS NOT NULL OR s.last_modified IS NOT NULL OR s.body_hash IS NOT NULL)
+ )
+ INSERT INTO sources(id,next_poll_at) SELECT id,next_poll_at FROM catalog ON CONFLICT DO NOTHING`,[JSON.stringify(entries)]);
+}
 export async function collect() {
  const started=Date.now(),ids=sources.map(s=>s.id);
- await pool().query('INSERT INTO sources(id,next_poll_at) SELECT id,next_poll_at FROM jsonb_to_recordset($1::jsonb) AS x(id text,next_poll_at timestamptz) ON CONFLICT DO NOTHING',[JSON.stringify(sources.map(s=>({id:s.id,next_poll_at:nextSourcePoll(s.id,isOfficialReportKind(s.kind) || s.id === 'curia-media-en' ? 5 : collectionMinutes(s))})))]);
+ await scheduleCatalogSources(sources);
  let ok=0,failed=0,unchanged=0,claimed=0;
  const changedIds:string[]=[];
  // A time and work budget keeps this job below the route's five-minute limit.

@@ -4,6 +4,7 @@ export type Source = {
   retired?: boolean;
   language?: string;
   pollMinutes?: number;
+  endpointChangedAt?: string;
   maxResponseBytes?: number;
   maxItems?: number;
   publication?: string;
