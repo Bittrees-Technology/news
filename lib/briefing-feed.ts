@@ -1,6 +1,7 @@
 import {briefingCursor,briefingItemId,parseBriefingCursor} from './briefing-cursor';
 import {pool} from './db';
 import {englishSourceIds} from './briefing-semantic-review';
+import {eligibleForWatch} from './watch-desk';
 import {publishedBriefingEntries} from './briefing-display';
 // A post appears once. Prefer the current document, including an editorial hold.
 // If only immutable history survives, use the latest archived version of that post.
@@ -32,7 +33,7 @@ const historyQuery=(watch:boolean)=>`WITH documents AS (
 )`;
 const stampSql=`to_char(publication_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
-export async function briefingBatch(before:string|null=null,selected:string|null=null,snapshot=new Date().toISOString(),channel:'reader'|'watch'='reader'):Promise<{entries:any[];next:string|null;snapshot:string;selectedId?:string}>{
+export async function briefingBatch(before:string|null=null,selected:string|null=null,snapshot=new Date().toISOString(),channel:'reader'|'watch'='reader',sourceId?:string):Promise<{entries:any[];next:string|null;snapshot:string;selectedId?:string}>{
  const watch=channel==='watch';
  const historySql=historyQuery(watch);
  const pageSize=watch?48:8;
@@ -58,11 +59,13 @@ export async function briefingBatch(before:string|null=null,selected:string|null
  while(entries.length<=pageSize){
   const rows=(await pool().query(historySql+` SELECT *,${stampSql} AS briefing_published_at FROM history
    WHERE publication_time<=$1 AND ($2::timestamptz IS NULL OR (publication_time,id)<($2,$3::text))
+    ${sourceId?'AND source_id=$6':''}
     AND document#>>'{evidence,revision}' IS NOT NULL
     AND (source_id=ANY($4::text[]) OR id IN (SELECT artifact_id FROM quality_reviews
       WHERE task='briefing_semantics' AND category='briefing_approved'))
-   ORDER BY publication_time DESC,id DESC LIMIT $5`,[snapshot,position?.time??null,position?.id??null,englishSourceIds,scanSize])).rows;
-  entries.push(...await publishedBriefingEntries(rows));
+   ORDER BY publication_time DESC,id DESC LIMIT $5`,[snapshot,position?.time??null,position?.id??null,englishSourceIds,scanSize,...(sourceId?[sourceId]:[])])).rows;
+  const published=await publishedBriefingEntries(rows);
+  entries.push(...(watch?published.filter(eligibleForWatch):published));
   if(rows.length<scanSize)break;
   const last=rows[rows.length-1];
   position={time:last.briefing_published_at,id:last.id};
