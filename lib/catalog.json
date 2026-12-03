@@ -1721,7 +1721,8 @@
   {
     "id": "cisa-kev",
     "name": "CISA Known Exploited Vulnerabilities Catalog",
-    "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+    "url": "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json",
+    "endpointChangedAt": "2026-12-03T10:01:00Z",
     "homepage": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
     "topic": "Tech",
     "language": "en",

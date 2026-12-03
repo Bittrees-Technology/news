@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {pool} from '../lib/db';
-import {claimSource} from '../lib/collect';
+import {claimSource,scheduleCatalogSources} from '../lib/collect';
+import {sources} from '../lib/catalog';
 const id='collection-test-'+randomUUID();
 try{
  await pool().query('INSERT INTO sources(id) VALUES($1)',[id]);
@@ -13,5 +14,17 @@ try{
  const stale=await pool().query("UPDATE sources SET status='healthy' WHERE id=$1 AND collection_lease=$2",[id,claims[0].collection_lease]);assert.equal(stale.rowCount,0);
  await pool().query("UPDATE sources SET collection_lease_until=NULL,next_poll_at=now()+interval '1 hour' WHERE id=$1",[id]);
  assert.equal(await claimSource([id]),undefined);
+ const relocated={...sources[0],id,endpointChangedAt:new Date(Date.now()-60000).toISOString()};
+ await pool().query("UPDATE sources SET checked_at=now()-interval '2 hours',etag='old',body_hash='old',last_modified='old',status='unavailable',failures=1 WHERE id=$1",[id]);
+ await scheduleCatalogSources([relocated]);
+ const moved=(await pool().query('SELECT etag,body_hash,last_modified,next_poll_at<=now() AS due,failures FROM sources WHERE id=$1',[id])).rows[0];
+ assert.deepEqual(moved,{etag:null,body_hash:null,last_modified:null,due:true,failures:1});
+ await pool().query("UPDATE sources SET checked_at=now(),next_poll_at=now()+interval '1 day' WHERE id=$1",[id]);
+ await scheduleCatalogSources([relocated]);
+ assert.equal(await claimSource([id]),undefined);
+ await pool().query("UPDATE sources SET checked_at=now()-interval '2 hours',collection_lease_until=now()+interval '1 minute',etag='held' WHERE id=$1",[id]);
+ await scheduleCatalogSources([relocated]);
+ assert.equal((await pool().query('SELECT etag FROM sources WHERE id=$1',[id])).rows[0].etag,'held');
+ console.log('PASS: stale origin validators expire once; fresh failures and active leases retain their backoff');
  console.log('PASS: concurrent claims are exclusive, expired claims recover, stale claims cannot finalize, future sources are skipped');
 }finally{await pool().query('DELETE FROM sources WHERE id=$1',[id]);await pool().end()}
