@@ -6,6 +6,8 @@ import json
 import pathlib
 import re
 
+from model_runtime import inference_slot
+
 
 class BPETokenizer:
     def __init__(self, folder):
@@ -60,6 +62,16 @@ class LocalTranslators:
         folder = self.root / model['folder']
         if not (folder / 'model').is_dir():
             return None
+        # The gateway uses this same state directory. Cache hits above need no model.
+        with inference_slot(self.root.parent, wait_seconds=60):
+            value = self._translate_uncached(text, language, folder, model)
+        translated = (value, 'Bittrees-hosted Argos ' + language + '-en ' + model['version'])
+        self.cache[key] = translated
+        while len(self.cache) > self.cache_size:
+            self.cache.popitem(last=False)
+        return translated
+
+    def _translate_uncached(self, text, language, folder, model):
         if self.loaded is None or self.loaded[0] != language:
             if self.loaded is not None:
                 self.loaded[1].unload_model()
@@ -89,8 +101,4 @@ class LocalTranslators:
             return collections.Counter(found)
         if numbers(text) != numbers(value):
             raise ValueError('Local translation changed numbers')
-        translated = (value, 'Bittrees-hosted Argos ' + language + '-en ' + model['version'])
-        self.cache[key] = translated
-        while len(self.cache) > self.cache_size:
-            self.cache.popitem(last=False)
-        return translated
+        return value
