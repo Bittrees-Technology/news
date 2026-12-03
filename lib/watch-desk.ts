@@ -5,12 +5,12 @@ import type {Item} from './model';
 import {xml} from './rss';
 import {articleTags} from './tags';
 import {siteUrl} from './seo';
-import {semanticTerms,termKey} from './semantic-terms';
+import {semanticGroup,semanticTerms,termKey} from './semantic-terms';
 
 const deskUrl='https://feed.bittrees.org';
 const hour=3600000;
-export function watchTerms(item:Item) {
-  const evidence=Object.values(semanticTerms(item));
+export function watchTerms(item:Item, indexed=semanticTerms(item)) {
+  const evidence=Object.values(indexed);
   const terms=new Map<string,string>();
   for(const label of [...evidence.filter(e=>e.kind!=='category' && e.kind!=='word').map(e=>e.label),...articleTags(item),...evidence.map(e=>e.parent),...evidence.filter(e=>e.kind==='word').map(e=>e.label)]){
     if(label && !['General','World'].includes(label) && !terms.has(termKey(label)))terms.set(termKey(label),label);
@@ -40,9 +40,16 @@ export function watchStories(rows:PublishedItem[], now:number) {
     const reason=age>=0 && age<=2*hour ? eventReason(i,'watch') : null;
     // Membership comes exclusively from current, reviewed coverage. Never export hidden reports.
     const group=i.coverage && i.coverage.reports.every(r=>ids.has(r.id)) ? i.coverage : undefined;
+    const indexed=semanticTerms(i);
+    const terms=watchTerms(i,indexed);
+    const termGroups=Object.fromEntries(terms.flatMap(label=>{
+      const entry=indexed[termKey(label)];
+      const group=semanticGroup(entry?.kind??'category',entry?.parent);
+      return group==='Words and phrases'?[]:[[label,group]];
+    }));
     return {id:i.id,title:i.title,summary:i.document!.briefing!.overview!,published:released,order:i.briefing_published_at+'~'+i.id,sourceAt,
       source:i.publication||sourceName(i.source_id),url:siteUrl+briefingPath(i),original:i.url,
-      terms:watchTerms(i),breaking:reason,thread:group?.id||i.id,
+      terms,termGroups,breaking:reason,thread:group?.id||i.id,
       license:sourceLicense(i.source_id)?.url};
   });
 }

@@ -24,17 +24,34 @@ nav{flex-wrap:wrap;row-gap:6px}.history-controls{display:flex;align-items:center
 #archive-network,#network{max-width:100%;overflow-x:auto;margin:.65rem 0 1rem;padding:4px}
 #archive-network:empty{display:none}
 .layout aside{min-width:0}
-.word-tree{min-width:min-content}
-.word-tree button:not(.map-edge),#terms button{white-space:normal;overflow-wrap:normal;word-break:normal;hyphens:none;line-height:1.35}
-.word-tree button:not(.map-edge){border-radius:1rem;padding:.28rem .65rem;background:var(--paper);font-size:.84rem;text-align:start}
-.map-root{border-color:var(--accent)}
-.map-token,.strength{white-space:nowrap}
-.word-branch{display:flex;align-items:center;position:relative;margin-left:1rem;padding-top:.45rem}
-.word-branch::before{content:"";position:absolute;left:0;top:0;bottom:0;border-left:1px solid #738f91}
-.word-branch:last-child::before{bottom:calc(50% - .225rem)}
-.map-edge{position:relative;flex:0 0 1.6rem;align-self:stretch;border:0;padding:0}
-.map-edge::after{content:"";position:absolute;inset:50% 0 auto;border-top:var(--weight,1px) solid #738f91}
-button.map-edge:hover::after,button.map-edge:focus-visible::after{border-color:var(--accent)}
+.map-token,.strength,.bubble-count{white-space:nowrap}
+#terms button,.bubble-caption{overflow-wrap:normal;word-break:normal;hyphens:none}
+.bubble-viewport{width:100%;overflow-x:auto;border-block:1px solid var(--line);background:#101b21}
+.bubble-canvas{position:relative;margin-inline:auto;isolation:isolate}
+.bubble-canvas svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.bubble-canvas svg line{stroke:color-mix(in srgb,var(--edge-color,#819796) 70%,var(--paper));stroke-width:1.5}
+.bubble-canvas svg .line-target{stroke:transparent;stroke-width:16;cursor:pointer;pointer-events:stroke}
+.bubble-canvas svg g:focus-visible line:first-of-type,.bubble-canvas svg g:hover line:first-of-type{stroke:var(--ink);stroke-width:3}
+.bubble-node{position:absolute;min-height:0;padding:0;border:0;border-radius:4px;background:none;color:var(--ink);font:inherit}
+.bubble-dot{position:absolute;left:50%;transform:translate(-50%,-50%);border-radius:50%;
+  background:color-mix(in srgb,var(--bubble-color) 26%,#122028);box-shadow:inset 0 0 0 1.5px var(--bubble-color)}
+.bubble-node.map-root .bubble-dot{background:color-mix(in srgb,var(--accent) 32%,#122028)}
+.bubble-node:hover .bubble-dot,.bubble-node:focus-visible .bubble-dot{box-shadow:inset 0 0 0 3px var(--bubble-color)}
+.bubble-caption{position:absolute;left:50%;transform:translateX(-50%);width:max-content;max-width:var(--caption-width);min-width:min-content;
+  font-size:.8rem;font-weight:600;line-height:1.18;color:var(--ink);text-align:center;pointer-events:none}
+.outside-label .bubble-caption{background:#101b21;border-radius:3px}
+.bubble-count{display:block;width:max-content;margin-inline:auto;color:var(--bubble-color);font-size:.77rem;line-height:1.35;font-variant-numeric:tabular-nums}
+.bubble-dot .bubble-count{position:absolute;inset:50% auto auto 50%;transform:translate(-50%,-50%);font-weight:650}
+.bubble-legend{display:flex;flex-wrap:wrap;gap:.3rem .85rem;margin:.75rem 0 .4rem;padding:0;list-style:none}
+.bubble-legend li{display:flex;gap:.35rem;align-items:center;margin:0;font-size:.79rem}
+.bubble-legend button{min-height:26px;display:inline-flex;align-items:center;gap:.35rem;border:0;border-radius:2px;padding:2px 0;background:none;color:inherit;font:inherit}
+.bubble-legend button:hover,.bubble-legend button[aria-pressed=true]{text-decoration:underline;text-underline-offset:.2em;color:var(--bubble-color)}
+.group-muted .bubble-dot,.bubble-canvas svg .group-muted{opacity:.3}
+.group-muted .bubble-caption{color:var(--dim)}
+.bubble-legend li:not(:has(button))::before,.bubble-legend button::before{content:"";flex:none;width:.65em;height:.65em;border-radius:50%;background:var(--bubble-color)}
+.bubble-key{font-size:.8rem;color:var(--dim)}
+@media(min-width:950px){.layout{grid-template-columns:minmax(0,1.65fr) minmax(20rem,1fr)}}
+@media(forced-colors:active){.bubble-dot{border:1px solid ButtonText}.bubble-canvas svg line:first-of-type{stroke:CanvasText}}
 .word-library{max-width:54rem;padding-bottom:2rem}
 .word-library>.mast,.word-library>#archive-caption{margin-bottom:1rem}
 #live-map{margin-top:1rem}

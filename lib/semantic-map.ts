@@ -1,7 +1,7 @@
 import {tx} from './db';
 import {semanticFormat} from './semantic-index';
 import {parseBriefingCursor} from './briefing-cursor';
-import {termKey} from './semantic-terms';
+import {semanticGroup,termKey} from './semantic-terms';
 
 const documents=`FROM news_semantic_documents d JOIN news_semantic_state s ON s.id=d.item_id
 `;
@@ -75,17 +75,20 @@ export async function semanticMap(source:string|null, search:string, term:string
   const result={ready,updatedAt:state?.updated_at??null,terms:terms.map(({term_aliases,...rest})=>rest)};
   if(!key||!terms.length)return {...result,connections:[],aliases:[],evidence:[]};
   const from=visible+" AND d.terms ? $3";
-  const connections=(await db.query(`WITH links AS (SELECT t.key,t.value,d.terms->$3 AS focus,d.origin,d.copy_key,d.family
+  const linkRows=(await db.query(`WITH links AS (SELECT t.key,t.value,d.terms->$3 AS focus,d.origin,d.copy_key,d.family
      FROM (SELECT d.* ${from}) d CROSS JOIN LATERAL jsonb_each(d.terms) t WHERE t.key<>$3),
    copies AS (SELECT DISTINCT ON(key,copy_key) key,copy_key,origin FROM links
      ORDER BY key,copy_key,(origin LIKE 'agency:%') DESC,origin),
    support AS (SELECT key,count(DISTINCT origin)::int AS origins FROM copies GROUP BY key)
    SELECT l.key,min(coalesce(value->>'label',l.key)) AS label,
+     mode() WITHIN GROUP (ORDER BY value->>'parent') AS parent,
+     mode() WITHIN GROUP (ORDER BY value->>'kind') AS kind,
      CASE WHEN bool_or(lower(focus->>'parent')=l.key) THEN 'broader topic'
           WHEN bool_or(lower(value->>'parent')=$3) THEN 'more specific topic' ELSE 'mentioned together' END AS relation,
      count(*)::int AS reports,count(DISTINCT family)::int AS publishers,s.origins
      FROM links l JOIN support s USING(key) GROUP BY l.key,s.origins
      ORDER BY bool_or(jsonb_typeof(value)='object') DESC,s.origins DESC,publishers DESC,reports DESC,l.key LIMIT 24`,[...base,key])).rows;
+  const connections=linkRows.map(({kind,parent,...row})=>({...row,group:semanticGroup(kind,parent)}));
   if(overview)return {...result,connections:connections.slice(0,6),aliases:[],evidence:[]};
   const cursor=parseBriefingCursor(before);
   const rows=(await db.query(`WITH matched AS MATERIALIZED (

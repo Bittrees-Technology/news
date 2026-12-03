@@ -1,4 +1,5 @@
-import {archiveWordMap,bubbleLabel,drawWordTree} from './semantic.js';
+import {archiveWordMap} from './semantic.js';
+import {bubbleLabel,drawBubbleMap,clearBubbleMap} from './bubble-map.js';
 import {joinBands} from './archive.js';
 (() => {
   'use strict';
@@ -71,31 +72,40 @@ import {joinBands} from './archive.js';
     const choices=found.slice(0,expandedMap?wordLimit:16);
     byId('more-words').hidden=!expandedMap||found.length<=wordLimit;
     if(selected&&terms.has(selected)&&!query&&!choices.some(([t])=>t===selected))choices.unshift([selected,inWindow.length]);
+    function chooseTerm(term){
+      selected=selected===term?'':term;render();if(selected)historical.select(selected);
+    }
     function termButton([term,count]) {
       const button=el('button');button.append(bubbleLabel(term),' ');button.type='button';button.dataset.term=term;
       button.setAttribute('aria-pressed',String(selected===term));
       button.setAttribute('aria-label',term+' · '+count+(count===1?' briefing':' briefings'));
       button.append(el('span',String(count),'strength'));
-      button.onclick=()=>{selected=selected===term?'':term;render();if(selected)historical.select(selected);};return button;
+      button.onclick=()=>chooseTerm(term);return button;
     }
     const root=selected||choices[0]?.[0];
-    const neighbors=new Map();
+    const neighbors=new Map(),groupVotes=new Map();
     for(const story of inWindow.filter(s=>s.terms.includes(root))){
-      for(const term of story.terms)if(term!==root)neighbors.set(term,(neighbors.get(term)||0)+1);
+      for(const term of story.terms){
+        if(term===root)continue;
+        neighbors.set(term,(neighbors.get(term)||0)+1);
+        const votes=groupVotes.get(term)||new Map();
+        const group=Object.hasOwn(story.termGroups||{},term)?story.termGroups[term]:
+          story.termGroups?'Words and phrases':'Related terms';
+        votes.set(group,(votes.get(group)||0)+1);groupVotes.set(term,votes);
+      }
     }
     const pairs=[...neighbors].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).slice(0,expandedMap?8:4);
-    const network=byId('network');network.replaceChildren();network.hidden=!pairs.length||!!query;
+    const network=byId('network');network.hidden=!pairs.length||!!query;
     const mapped=new Set();
-    if(pairs.length&&!query){
-      mapped.add(root);
-      const branches=pairs.map(([term,shared])=>{
-        mapped.add(term);
-        return {node:termButton([term,terms.get(term)]),strength:shared,
-          explore:()=>historical.select(root,term),label:'Explore '+root+' and '+term};
-      });
-      drawWordTree(network,termButton([root,terms.get(root)]),branches);
-      byId('map-caption').textContent=selected?'Terms appearing with '+selected:'Lines connect words found in the same briefing.';
+    function chartTerm(label,count){
+      mapped.add(label);
+      return {label,count,term:label,pressed:selected===label,open:()=>chooseTerm(label)};
     }
+    if(network.hidden)clearBubbleMap(network);
+    else drawBubbleMap(network,chartTerm(root,terms.get(root)),pairs.map(([label,count])=>{
+      const group=[...groupVotes.get(label)].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]))[0][0];
+      return {...chartTerm(label,count),group,openLink:()=>historical.select(root,label)};
+    }));
     byId('map-caption').textContent=query
       ? found.length+' matching words in loaded briefings from the last 72 hours'
       : terms.size+' words across '+inWindow.length+' loaded briefings from the last 72 hours. Lines join words in the same briefing.';
