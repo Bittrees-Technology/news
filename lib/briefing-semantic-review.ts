@@ -7,22 +7,29 @@ import {failureSql,isFeedFailure} from './feed-safeguards';
 import {HttpError} from './model';
 import {queueScoreSql} from './editorial-priority';
 
-// Only explicitly catalogued English sources are exempt. Unknown is not English.
 export const englishSourceIds=allSources.filter(s=>s.language==='en').map(s=>s.id);
+// The server stamps newly saved drafts. Existing drafts and immutable versions
+// retain the publication policy in effect when they were written.
+export const firstDraftPolicy='first-draft-v1';
+export function requiresFullTranslation(document:{publicationPolicy?:string},sourceId:string) {
+ return document.publicationPolicy===firstDraftPolicy && !englishSourceIds.includes(sourceId);
+}
+export const firstDraftSql=(doc:string)=>`coalesce(${doc}->>'publicationPolicy'='${firstDraftPolicy}',false)`;
+export const noBriefingReviewRequiredSql=(source:string,doc:string,englishParameter:string)=>
+ `(${firstDraftSql(doc)} OR coalesce(${source}=ANY(${englishParameter}::text[]),false))`;
 // PostgreSQL hashes the exact stored document and the evidence currently available to the reviewer.
 export const briefingFingerprintSql=(item:string,doc:string)=>`encode(sha256(convert_to(jsonb_build_array(${item}.id,${doc},${item}.title,coalesce(nullif(${item}.source_context,''),${item}.excerpt,''))::text,'UTF8')),'hex')`;
-// An existing editorial decision takes precedence over the source's current
-// catalog language. A changed document or changed evidence needs a new decision.
-export const briefingApprovedSql=(item:string,doc:string,englishParameter:string)=>`coalesce((
+// An explicit hold or an obsolete approval takes precedence over either policy.
+export const briefingApprovedSql=(item:string,doc:string,englishParameter:string,allowFirstDraft=false)=>`coalesce((
   SELECT coalesce(qr.category='briefing_approved' AND left(qr.note,64)=${briefingFingerprintSql(item,doc)},false)
   FROM quality_reviews qr WHERE qr.task='briefing_semantics' AND qr.artifact_id=${item}.id
-),coalesce(${item}.source_id=ANY(${englishParameter}::text[]),false))`;
+),${allowFirstDraft?noBriefingReviewRequiredSql(item+'.source_id',doc,englishParameter):`coalesce(${item}.source_id=ANY(${englishParameter}::text[]),false)`})`;
 
-export async function reviewedBriefingItems<T extends {id:string;document?:any;source_id?:string;title?:string;source_context?:string|null;excerpt?:string|null}>(items:T[],db?:Pick<import('pg').Pool,'query'>) {
+export async function reviewedBriefingItems<T extends {id:string;document?:any;source_id?:string;title?:string;source_context?:string|null;excerpt?:string|null}>(items:T[],db?:Pick<import('pg').Pool,'query'>,allowFirstDraft=true) {
  const inputs=items.filter(i=>i.document).map(({id,source_id,document,title,source_context,excerpt})=>({id,source_id,document,title,source_context,excerpt}));
  if(!inputs.length)return items.map(i=>({...i,briefing_semantic_approved:true}));
  const results=(await (db??pool()).query(`
-   SELECT x.id,${briefingApprovedSql('x','x.document','$2')} AS approved
+   SELECT x.id,${briefingApprovedSql('x','x.document','$2',allowFirstDraft)} AS approved
    FROM jsonb_to_recordset($1::jsonb) AS x(id text,source_id text,document jsonb,title text,source_context text,excerpt text)
  `,[JSON.stringify(inputs),englishSourceIds])).rows;
  const approvals=new Map(results.map(r=>[r.id,r.approved===true]));

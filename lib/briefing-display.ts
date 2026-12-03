@@ -1,6 +1,6 @@
 import {completeReaderBriefing} from './story-documents';
 import {englishReaderItem} from './english-reader';
-import {reviewedBriefingItems} from './briefing-semantic-review';
+import {requiresFullTranslation,reviewedBriefingItems} from './briefing-semantic-review';
 import {failedEvidence,cleanFailureText} from './feed-safeguards';
 import {prostStoryId,briefingSearchNote,correctProstDisplay} from './briefing-search-review';
 import {sourceIsEnglish,translationNumbersSupported,translationKey,translationStatus} from './translation';
@@ -19,6 +19,7 @@ export async function inspectBriefingEntries(items:any[],db?:Pick<import('pg').P
    const evidence=raw.document.evidence;
    return cleanFailureText(correctProstDisplay({
     ...display,...(raw.cid?archivedBriefingDisplay(raw):{}),evidence,evidence_label:evidenceLabel(evidence.kind),
+    requires_full_translation:requiresFullTranslation(raw.document,raw.source_id),
    }));
   });
  const keys=new Map(prepared.filter(i=>!sourceIsEnglish(i)).map(i=>[i.id as string,translationKey(i)]));
