@@ -8,6 +8,7 @@ export type Source = {
   maxItems?: number;
   publication?: string;
   feedDescriptionOnly?: boolean;
+  articlePathPrefix?: string;
   requiresByline?: boolean;
   license?: {name: string; url: string};
   publisherFamily?: string;
