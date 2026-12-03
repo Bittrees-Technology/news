@@ -1,23 +1,31 @@
 import {Pool} from 'pg';
 import assert from 'node:assert/strict';
 import {sourceEvidence} from '../../lib/source-evidence';
-import {publicFeedBatch} from '../../lib/public-feed';
+import {saveStory} from '../../lib/story-documents';
+import {feedDisplay,publicFeedBatch} from '../../lib/public-feed';
 import {briefingBatch} from '../../lib/briefing-feed';
-import {translationKey} from '../../lib/translation';
+import {translationKey,translationStatus} from '../../lib/translation';
+import {completedBriefings} from '../../lib/completed-briefings';
+import {englishDigestItems} from '../../lib/digest-language';
+import {watchRss,watchStories} from '../../lib/watch-desk';
 import {translationFingerprint} from '../../lib/translation-review';
-import {briefingFingerprintSql} from '../../lib/briefing-semantic-review';
+import {briefingApprovedSql,briefingFingerprintSql,englishSourceIds,firstDraftPolicy} from '../../lib/briefing-semantic-review';
 import {publisherFamily} from '../../lib/diversity-shadow';
 
 if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable local PostgreSQL database');
 const p=new Pool({connectionString:process.env.DATABASE_URL}),d=await p.connect();
-(globalThis as any).newsPool={query:d.query.bind(d)};
+const savepoints:Record<string,string>={BEGIN:'SAVEPOINT save_draft',COMMIT:'RELEASE SAVEPOINT save_draft',ROLLBACK:'ROLLBACK TO SAVEPOINT save_draft'};
+(globalThis as any).newsPool={query:d.query.bind(d),connect:async()=>({query:(sql:string,args?:any[])=>d.query(savepoints[sql]||sql,args),release:()=>{}})};
 try{
  await d.query('BEGIN');
  await d.query(`CREATE TEMP TABLE items(id text PRIMARY KEY,source_id text,authors text[],topic text,tags text[],kind text,title text,url text,excerpt text,summary text,summary_kind text,published_at timestamptz,fetched_at timestamptz,observation_period text,source_context text,owner_id uuid)`);
  await d.query(`CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE briefing_versions(item_id text,document jsonb,cid text,created_at timestamptz)`);
- await d.query(`CREATE TEMP TABLE translations(key text,payload jsonb,result jsonb,status text)`);
+ await d.query(`CREATE TEMP TABLE translations(key text,payload jsonb,result jsonb,status text,completed_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text,reviewed_at timestamptz)`);
+ await d.query('ALTER TABLE story_documents ADD COLUMN error text,ADD COLUMN claimed_at timestamptz,ADD COLUMN lease uuid,ADD COLUMN attempts int,ADD COLUMN available_at timestamptz');
+ await d.query('CREATE TEMP TABLE public_job_claims(lease uuid PRIMARY KEY)');
+ await d.query('CREATE TEMP TABLE public_job_events(lease uuid,event text,PRIMARY KEY(lease,event))');
  const snapshot='2026-11-27T12:00:00Z';
  const briefing={overview:'A complete briefing describing the facts reported by the publisher.',points:['The original source provides the reported details.'],context:'The source provides the available background.',limitations:'Further independent details were not available.'};
  for(let n=1;n<=45;n++){
@@ -40,6 +48,51 @@ try{
  assert.ok(!(await publicFeedBatch(snapshot)).items.some(i=>i.id===id));
  await d.query("INSERT INTO quality_reviews VALUES('translation',$1,'translation_approved',$2)",[key,JSON.stringify({fingerprint:translationFingerprint(key,payload,result)})]);
  assert.ok((await publicFeedBatch(snapshot,(30).toString(16).padStart(64,'0'))).items.some(i=>i.id===id));
+ // A cleared translation alone does not release a draft written under the old policy.
+ await d.query("DELETE FROM quality_reviews WHERE task='briefing_semantics' AND artifact_id=$1",[id]);
+ assert.equal((await briefingBatch(null,id,snapshot)).entries.length,0);
+ const lease='00000000-0000-4000-8000-000000000001';
+ await d.query('UPDATE story_documents SET lease=$2,claimed_at=now() WHERE item_id=$1',[id,lease]);
+ const request={id,lease,model:'fixture',briefing};
+ assert.deepEqual(await saveStory(request),ptDoc,'retry preserves the original publication policy');
+ await d.query('UPDATE story_documents SET document=NULL WHERE item_id=$1',[id]);
+ assert.equal((await saveStory(request)).publicationPolicy,firstDraftPolicy);
+ const archive=await d.query(`SELECT ${briefingApprovedSql('i','s.document','$2')} AS allowed FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1`,[id,englishSourceIds]);
+ assert.equal(archive.rows[0].allowed,false,'a first draft does not grant archival approval');
+ const release='2026-11-27T11:58:00.000000Z';
+ await d.query("UPDATE translations SET completed_at='2026-11-27T11:57:00Z' WHERE key=$1",[key]);
+ await d.query('UPDATE quality_reviews SET reviewed_at=$2 WHERE artifact_id=$1',[key,release]);
+ const row=(await d.query('SELECT * FROM items WHERE id=$1',[id])).rows[0];
+ async function checkPublication(visible:boolean){
+  const expected=visible?[result.title]:[];
+  const website=await feedDisplay([row]);
+  const reader=(await briefingBatch(null,id,snapshot)).entries.filter(i=>i.id===id);
+  const wire=(await briefingBatch(null,null,snapshot,'watch','eco')).entries;
+  const [receipt]=await translationStatus([key]);
+  const candidates=await completedBriefings([row]);
+  const email=englishDigestItems(candidates.map(i=>({...i,translation_key:key,translation:receipt?.result,translation_status:receipt?.status,translation_reviewed:receipt?.status==='done'})));
+  for(const rows of [website,reader,wire,email])assert.deepEqual(rows.map(i=>i.title),expected);
+  const rss=watchRss(watchStories(wire,Date.parse(snapshot)));
+  assert.equal(rss.includes('tbn:'+id),visible);
+  if(visible){assert.equal(reader[0].briefing_published_at,release);assert.equal(wire[0].briefing_published_at,release);}
+ }
+ await checkPublication(true);
+ assert.equal((await briefingBatch(null,id,'2026-11-27T11:57:59Z')).entries.length,0);
+ async function setTranslation(value:object,approve:boolean){
+  await d.query('UPDATE translations SET result=$2 WHERE key=$1',[key,JSON.stringify(value)]);
+  await d.query("UPDATE quality_reviews SET category=$2,note=$3 WHERE task='translation' AND artifact_id=$1",[key,approve?'translation_approved':'translation_rejected',JSON.stringify({fingerprint:translationFingerprint(key,payload,value)})]);
+ }
+ await setTranslation({language:'en',model:'fixture'},true);await checkPublication(false);
+ await d.query("UPDATE translations SET status='pending' WHERE key=$1",[key]);await checkPublication(false);
+ await d.query("UPDATE translations SET status='done' WHERE key=$1",[key]);
+ await setTranslation({...result,summary:' '},true);await checkPublication(false);
+ await setTranslation(result,false);await checkPublication(false);
+ await setTranslation(result,true);
+ await d.query("UPDATE translations SET result=jsonb_set(result,'{summary}',to_jsonb('Changed after review.'::text)) WHERE key=$1",[key]);
+ await checkPublication(false);
+ await setTranslation(result,true);
+ await d.query("INSERT INTO quality_reviews VALUES('briefing_semantics',$1,'briefing_rejected','editorial hold')",[id]);
+ await checkPublication(false);
  await d.query('DELETE FROM items WHERE id=$1',[id]);await d.query('DELETE FROM story_documents WHERE item_id=$1',[id]);
  const first=await publicFeedBatch(snapshot),second=await publicFeedBatch(snapshot,first.next);
  assert.equal(first.items.length,30);assert.equal(second.items.length,8);assert.equal(second.next,null);
@@ -47,6 +100,11 @@ try{
  assert.ok(first.items.every(i=>i.publication_ready&&i.briefing_preview===briefing.overview));
  const missing=(1).toString(16).padStart(64,'0');assert.equal((await briefingBatch(null,missing,snapshot)).entries.length,0);
  const current=await briefingBatch(null,null,snapshot);assert.equal(current.entries.length,8);assert.ok(current.entries.every(i=>i.document?.briefing?.overview===briefing.overview));
+ const englishId=current.entries[0].id;
+ await d.query('UPDATE story_documents SET document=NULL,lease=$2,claimed_at=now() WHERE item_id=$1',[englishId,lease]);
+ const englishDraft=await saveStory({...request,id:englishId});
+ assert.equal(englishDraft.publicationPolicy,firstDraftPolicy);
+ assert.equal((await briefingBatch(null,englishId,snapshot)).entries[0]?.id,englishId,'a new English first draft can publish immediately');
  const next=await briefingBatch(current.next,null,snapshot);assert.equal(next.entries.length,8);assert.equal(new Set([...current.entries,...next.entries].map(i=>i.id)).size,16);
  // A dense held backlog advances the scan cursor without leaking filler or looping.
  for(let n=0;n<121;n++){

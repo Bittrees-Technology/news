@@ -7,7 +7,7 @@ export function BriefingSemanticReview(){
  const refresh=async()=>setRows(await call('staff/briefing-semantic-reviews'));
  useEffect(()=>{void refresh().catch(e=>setMessage(e.message));},[]);
  return <section className="panel"><h2>Cross-language briefing review</h2>
- <p>Compare the original source with every claim in the English briefing. Check who did what, names, numbers, uncertainty and unsupported claims. Approve only when you understand the source language and the available evidence supports the briefing. Otherwise hold it.</p>
+ <p>New briefings can publish before this review once their English text is ready. Holding a briefing removes it from reader views. Compare each claim with the source, including names, numbers and uncertainty. Approve only when you understand the source language and the evidence supports the briefing.</p>
  {message&&<p role="status">{message}</p>}{!rows.length&&<p>No briefings in this review batch.</p>}
  {rows.map(row=><details key={row.id}><summary>{row.approved?'Approved':row.held?'Held':row.selection||(row.unarchived?'Awaiting archive review':'Needs review')} · {row.title}</summary>
  <h3>Source</h3><p>{row.title}</p><p>{row.source}</p><p><a href={row.url} target="_blank" rel="noreferrer">Read original source</a></p>

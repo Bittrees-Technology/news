@@ -8,8 +8,8 @@ export function englishReaderItem<T extends Item>(item:T):T {
  const translated=item.translation;
  const verified=item.translation_status==='done' && item.translation_reviewed===true &&
   item.translation_key===translationKey(item) && !!translated;
- const originalEnglish=(sourceIsEnglish(item)||(verified&&translated?.language==='en'))&&!looksPortuguese([item.title,item.summary||item.excerpt].join(' '));
- const translatedEnglish=verified && translated?.language!=='en' && !!translated?.title?.trim() &&
+ const originalEnglish=!item.requires_full_translation && (sourceIsEnglish(item)||(verified&&translated?.language==='en'))&&!looksPortuguese([item.title,item.summary||item.excerpt].join(' '));
+ const translatedEnglish=verified && !!translated?.language && translated.language!=='en' && !!translated.title?.trim() &&
   !!translated?.summary?.trim() && !looksPortuguese([translated.title,translated.summary].join(' ')) && translationNumbersSupported({title:item.title,summary:item.summary||item.excerpt},translated);
  const safeCoverage=item.coverage && !looksPortuguese([item.coverage.title,...item.coverage.claims.map(c=>c.text)].join(' ')) ? {...item.coverage,reports:item.coverage.reports.map(r=>({...r,title:'Read the original report'}))} : undefined;
  const {source_context,original_title,...copy}=item;
