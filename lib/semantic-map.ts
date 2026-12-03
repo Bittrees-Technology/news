@@ -7,10 +7,16 @@ const documents=`FROM news_semantic_documents d JOIN news_semantic_state s ON s.
 `;
 const current=` WHERE d.format BETWEEN 1 AND $1 AND d.published_at IS NOT NULL AND d.revision=s.revision
  AND d.translation_revision=s.translation_revision AND ($2::text IS NULL OR d.source_id=$2)`;
-const visible=documents+current;
+export type SemanticWindow = '72h' | 'all';
+function publicationFilter(window:SemanticWindow){
+ return window==='72h'
+  ? current+" AND d.published_at > now() - interval '72 hours' AND d.published_at <= now()"
+  : current;
+}
 // Only aggregate counts and a candidate key are cached. Resolve the candidate
 // against the current publication revisions before returning any names or links.
-export async function semanticCoverage(source:string|null){
+export async function semanticCoverage(source:string|null, window:SemanticWindow='all'){
+ const visible=documents+publicationFilter(window);
  return tx(async db=>{
   await db.query("SET LOCAL statement_timeout='10s'");
   const {rows:[row]}=await db.query(`WITH docs AS MATERIALIZED (SELECT d.terms ${visible}),
@@ -23,7 +29,9 @@ export async function semanticCoverage(source:string|null){
   return row as {briefings:number;words:number;focus:string|null;counted_at:string};
  });
 }
-export async function semanticMap(source:string|null, search:string, term:string, related:string, after='', before='', recent=false, overview=false){
+export async function semanticMap(source:string|null, search:string, term:string, related:string, after='', before='', recent=false, overview=false, window:SemanticWindow='all'){
+ const filter=publicationFilter(window), visible=documents+filter;
+ const baselineDays=window==='72h'?2:7;
  return tx(async db=>{
   await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
   await db.query("SET LOCAL statement_timeout='5s'");
@@ -38,23 +46,23 @@ export async function semanticMap(source:string|null, search:string, term:string
   // supporting reports are calculated only after a reader selects one term.
   if(!key && (!recent||query)){
     const rows=(await db.query(`SELECT t.key,min(coalesce(t.value->>'label',t.key)) AS label
-      ${documents} CROSS JOIN LATERAL jsonb_each(d.terms) t ${current}
+      ${documents} CROSS JOIN LATERAL jsonb_each(d.terms) t ${filter}
       AND ($3='' OR jsonb_to_tsvector('simple'::regconfig,d.terms,'["string"]'::jsonb) @@ to_tsquery('simple',$4))
       AND t.key COLLATE "C">$5 AND ($3='' OR strpos(t.key,$3)>0 OR strpos(lower(t.value->>'phrase'),$3)>0)
         GROUP BY t.key ORDER BY t.key COLLATE "C" LIMIT 33`,[...base,query,prefix,after])).rows;
     const terms=rows.slice(0,32);
     return {ready,updatedAt:state?.updated_at??null,terms,nextTerm:rows.length>32?terms[31].key:null,connections:[],aliases:[],evidence:[]};
   }
-  const selection=key?visible+' AND d.terms ? $3':documents+' CROSS JOIN LATERAL jsonb_each(d.terms) t '+current+
+  const selection=key?visible+' AND d.terms ? $3':documents+' CROSS JOIN LATERAL jsonb_each(d.terms) t '+filter+
     " AND d.published_at>now()-interval '8 days' AND jsonb_typeof(t.value)='object'";
   const terms=(await db.query(`WITH hits AS (
      SELECT ${key?'$3::text AS key,d.terms->$3 AS value':'t.key,t.value'},d.family,d.origin,d.copy_key,d.published_at,
        floor(extract(epoch FROM (now()-d.published_at))/86400)::int AS day ${selection}),
    copies AS (SELECT DISTINCT ON(key,day,copy_key) key,day,origin FROM hits
      ORDER BY key,day,copy_key,(origin LIKE 'agency:%') DESC,origin),
-   daily AS (SELECT key,day,count(DISTINCT origin)::int AS origins FROM copies WHERE day BETWEEN 0 AND 7 GROUP BY key,day),
+   daily AS (SELECT key,day,count(DISTINCT origin)::int AS origins FROM copies WHERE day BETWEEN 0 AND ${baselineDays} GROUP BY key,day),
    trends AS (SELECT key,coalesce(max(origins) FILTER(WHERE day=0),0)::int AS recent,
-      round(coalesce(sum(origins) FILTER(WHERE day BETWEEN 1 AND 7),0)/7.0,2)::float8 AS baseline FROM daily GROUP BY key),
+      round(coalesce(sum(origins) FILTER(WHERE day BETWEEN 1 AND ${baselineDays}),0)/${baselineDays}.0,2)::float8 AS baseline FROM daily GROUP BY key),
    counts AS (SELECT key,min(coalesce(value->>'label',key)) AS label,min(published_at) AS first_seen,max(published_at) AS last_seen,
       count(*)::int AS reports,count(DISTINCT family)::int AS publishers,
       (array_agg(DISTINCT value->>'phrase' ORDER BY value->>'phrase') FILTER(WHERE value->>'alias'='true'))[1:12] AS term_aliases

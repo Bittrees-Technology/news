@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Word Map Library | The Bittrees News</title>
+  <meta name="description" content="Explore words and topics across the full archive of published English briefings. Follow a connection to read the briefings that support it.">
+  <link rel="canonical" href="https://feed.bittrees.org/word-map-library">
+  <meta property="og:title" content="Word Map Library | The Bittrees News">
+  <meta property="og:url" content="https://feed.bittrees.org/word-map-library">
+  <link rel="alternate" type="application/rss+xml" title="TBN Watch Desk" href="/rss.xml">
+  <link rel="stylesheet" href="/desk.css"><script type="module" src="/semantic.js"></script>
+</head>
+<body>
+  <header><nav aria-label="Main"><a class="brand" href="https://news.bittrees.org">TBN</a><a href="/" data-map-navigation>Watch desk</a><a href="/how-feed-works">How Feed works</a><a class="rss" href="/rss.xml">Subscribe via RSS ↗</a></nav></header>
+  <main class="word-library">
+    <div class="mast"><h1>Word map library</h1></div>
+    <p><a href="/#map-heading" data-map-navigation>← Last 72 hours on the Watch Desk</a></p>
+    <p id="library-source" hidden></p>
+    <p id="archive-caption" role="status">Loading the full archive…</p>
+    <div id="archive-network" role="group" aria-label="Word connections across the full archive"></div>
+    <label for="archive-word">Search words across the full briefing archive</label>
+    <input id="archive-word" type="search" maxlength="76" autocomplete="off">
+    <details id="semantic-map" data-word-library><summary>Browse archive vocabulary</summary>
+      <p role="status" aria-live="polite"></p><div data-results></div>
+    </details>
+  </main>
+  <footer><a href="https://news.bittrees.org">The Bittrees News</a><a href="https://news.bittrees.org/privacy">Privacy</a><span>All times UTC</span></footer>
+  <noscript><p>Enable JavaScript to explore word connections or <a href="https://news.bittrees.org/briefings">read the briefings</a>.</p></noscript>
+  <script async src="https://insights.bittrees.org/consent.js" data-insights-site="bittrees-feed"></script>
+</body></html>

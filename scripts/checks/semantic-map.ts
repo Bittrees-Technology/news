@@ -60,6 +60,22 @@ try{
  assert.deepEqual((await semanticMap(null,'','European Union','')).aliases,['EU']);
  assert.equal((await semanticMap('france24','','settler attacks','churches')).evidence.length,1);
  assert.equal((await semanticMap(null,'','fuel prices','')).terms[0].reports,1);
+ // The same scope must govern counts, links, search, paged evidence and trend baselines.
+ const rolling=()=>semanticMap(null,'','settler attacks','churches','','',false,false,'72h');
+ await db.query("UPDATE news_semantic_documents SET published_at=now()-interval '72 hours'+interval '1 minute' WHERE item_id=$1",[id(3)]);
+ const inside=await rolling();
+ assert.equal(inside.terms[0].reports,3);assert.equal(inside.terms[0].baseline,.5);
+ assert.equal(inside.connections.find(c=>c.key==='churches').reports,3);
+ assert.deepEqual(new Set(inside.evidence.map(e=>e.id)),new Set([id(1),id(2),id(3)]));
+ assert.equal((await semanticCoverage(null,'72h')).briefings,3);
+ assert.equal((await semanticCoverage('france24','72h')).briefings,1);
+ assert.equal((await semanticMap(null,'fuel','','','','',false,false,'72h')).terms.length,0);
+ assert.equal((await semanticMap(null,'','fuel prices','','','',false,false,'72h')).terms.length,0);
+ assert.equal((await semanticMap(null,'','settler attacks','churches','',new Date(Date.now()-3*period).toISOString().replace('Z','000Z')+'~'+id(4),false,false,'72h')).evidence.length,0);
+ await db.query("UPDATE news_semantic_documents SET published_at=now()+interval '1 minute' WHERE item_id=$1",[id(3)]);
+ assert.equal((await rolling()).terms[0].reports,2);
+ await db.query("UPDATE news_semantic_documents SET published_at=now()-interval '1 minute' WHERE item_id=$1",[id(3)]);
+ assert.equal((await semanticMap(null,'','settler attacks','churches')).terms[0].reports,4);
  // A held translation has a dependency key but contributes no terms.
  assert.equal((await semanticMap('observador','','solar power','')).terms.length,0);
  const key=translationKey(foreign as any),payload={title:foreign.title,summary:foreign.excerpt};

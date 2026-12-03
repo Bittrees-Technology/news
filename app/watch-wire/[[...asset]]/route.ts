@@ -10,7 +10,8 @@ import {watchRss} from '@/lib/watch-desk';
 import {servedFeedProbe} from '@/lib/served-feed-probe';
 export const dynamic='force-dynamic';
 
-const archiveCoverage=unstable_cache(semanticCoverage,['watch-archive-word-coverage-v2'],{revalidate:300});
+const archiveCoverage=unstable_cache(semanticCoverage,['watch-word-coverage-all-v3'],{revalidate:300});
+const recentCoverage=unstable_cache(semanticCoverage,['watch-word-coverage-72h-v1'],{revalidate:60});
 
 export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}>}) {
   const path=(await params).asset?.join('/');
@@ -25,17 +26,19 @@ export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}
     const sourceId=params.get('source');
     if(sourceId!==null&&!allSources.some(s=>s.id===sourceId))return new Response('Unknown source',{status:404,headers:{'Cache-Control':'no-store'}});
     if(path==='semantic.json'){
+      const window=params.get('window')??'all';
+      if(window!=='72h'&&window!=='all')return new Response('Unknown word map period',{status:400});
       if(params.get('view')==='map'){
-        const {focus,...coverage}=await archiveCoverage(sourceId);
-        const data=focus?await semanticMap(sourceId,'',focus,'','','',false,true):null;
-        return Response.json({coverage,focus:data?.terms[0]??null,connections:data?.connections??[],ready:data?.ready??false},
+        const {focus,...coverage}=await (window==='72h'?recentCoverage:archiveCoverage)(sourceId,window);
+        const data=focus?await semanticMap(sourceId,'',focus,'','','',false,true,window):null;
+        return Response.json({window,coverage,focus:data?.terms[0]??null,connections:data?.connections??[],ready:data?.ready??false},
           {headers:{'Cache-Control':'no-store'}});
       }
       const [search,term,related,after,before]=['q','term','related','after','before'].map(k=>(params.get(k)||'').trim());
       if([search,term,related,after].some(v=>v.length>80||/[\x00-\x1f]/.test(v))||(related&&!term)||(term&&(search||after))||(before&&(!term||!parseBriefingCursor(before)))){
         return new Response('Invalid word selection',{status:400,headers:{'Cache-Control':'no-store'}});
       }
-      return Response.json(await semanticMap(sourceId,search,term,related,after,before,params.get('view')!=='vocabulary'),{headers:{'Cache-Control':'no-store'}});
+      return Response.json(await semanticMap(sourceId,search,term,related,after,before,params.get('view')!=='vocabulary',false,window),{headers:{'Cache-Control':'no-store'}});
     }
     let page;
     if(path==='history.json'){
