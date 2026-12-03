@@ -9,7 +9,8 @@ import { createHash } from "node:crypto";
 import {collectionMinutes,retryMinutes,nextSourcePoll} from "./collection-policy";
 import {withTranslations} from "./translation";
 import { safeFetchResponse,type FetchValidators,SourceFetchError } from "./safe-fetch";
-import { sources, type Source } from "./catalog";
+import { isLiveReportKind, sources, type Source } from "./catalog";
+import { liveReports } from "./live-reports";
 import { pool, tx } from "./db";
 import type { Item } from "./model";
 const parser = feedParser;
@@ -71,7 +72,12 @@ export async function fetchSourceSnapshot(s: Source, owner?: string, previousHas
   if(hash===previousHash)return {...response,hash};
   const now = new Date().toISOString();
   const list: (Item | null)[] = [];
-  if (s.kind === "hfpapers") {
+  if (catalogued && isLiveReportKind(catalogued.kind)) {
+    for (const r of liveReports(catalogued,body,Date.parse(now))) {
+      const row = item(s,r.title,r.url,r.evidence,new Date(r.occurred).toISOString());
+      if (row) list.push({...row, released_at:new Date(r.updated).toISOString(), retrieved_at:now, date_basis:'provider_revision'});
+    }
+  } else if (s.kind === "hfpapers") {
     const data = JSON.parse(body);
     for (const d of data.slice(0, 15))
       list.push(
@@ -132,7 +138,7 @@ export async function fetchSourceSnapshot(s: Source, owner?: string, previousHas
     .filter((i): i is Item => !!i)
     .filter(
       (i) =>
-        new Date(i.published_at).getTime() >
+        new Date(i.date_basis === 'provider_revision' ? i.released_at! : i.published_at).getTime() >
           Date.now() - (s.type === "podcast" ? 30 : 14) * 86400000 ||
         s.type === "data",
     )};
@@ -206,7 +212,13 @@ export async function storeItems(items: Item[]) {
     for (const i of [...items].sort((a,b) => a.id.localeCompare(b.id))) {
       const tags = articleTags(i);
       const stored = await db.query<Item>(
-        `INSERT INTO items(id,source_id,topic,kind,title,url,excerpt,published_at,owner_id,tags,authors,publication,source_context,observation_period,released_at,retrieved_at,date_basis) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT(id) DO UPDATE SET observation_period=EXCLUDED.observation_period,released_at=EXCLUDED.released_at,retrieved_at=EXCLUDED.retrieved_at,date_basis=EXCLUDED.date_basis,published_at=CASE WHEN EXCLUDED.date_basis='observation' THEN EXCLUDED.published_at ELSE items.published_at END,fetched_at=CASE WHEN (items.title,items.excerpt,items.source_context) IS DISTINCT FROM (EXCLUDED.title,EXCLUDED.excerpt,EXCLUDED.source_context) THEN now() ELSE items.fetched_at END,summary=CASE WHEN (items.title,items.excerpt) IS DISTINCT FROM (EXCLUDED.title,EXCLUDED.excerpt) THEN NULL ELSE items.summary END,excerpt=EXCLUDED.excerpt,title=EXCLUDED.title,tags=EXCLUDED.tags,topic=EXCLUDED.topic,authors=CASE WHEN items.attribution IS NOT NULL THEN items.authors ELSE EXCLUDED.authors END,publication=EXCLUDED.publication,source_context=EXCLUDED.source_context RETURNING ${rankingColumns}`,
+        `INSERT INTO items(id,source_id,topic,kind,title,url,excerpt,published_at,owner_id,tags,authors,publication,source_context,observation_period,released_at,retrieved_at,date_basis) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT(id) DO UPDATE SET observation_period=EXCLUDED.observation_period,released_at=EXCLUDED.released_at,retrieved_at=EXCLUDED.retrieved_at,date_basis=EXCLUDED.date_basis,published_at=CASE
+           WHEN EXCLUDED.date_basis='observation' OR (EXCLUDED.date_basis='provider_revision' AND EXCLUDED.source_id='usgs-significant-earthquakes') THEN EXCLUDED.published_at
+           ELSE items.published_at END,fetched_at=CASE WHEN (items.title,items.excerpt,items.source_context) IS DISTINCT FROM (EXCLUDED.title,EXCLUDED.excerpt,EXCLUDED.source_context) THEN now() ELSE items.fetched_at END,summary=CASE WHEN (items.title,items.excerpt) IS DISTINCT FROM (EXCLUDED.title,EXCLUDED.excerpt) THEN NULL ELSE items.summary END,excerpt=EXCLUDED.excerpt,title=EXCLUDED.title,tags=EXCLUDED.tags,topic=EXCLUDED.topic,authors=CASE WHEN items.attribution IS NOT NULL THEN items.authors ELSE EXCLUDED.authors END,publication=EXCLUDED.publication,source_context=EXCLUDED.source_context
+         WHERE (items.date_basis <> 'provider_revision' AND EXCLUDED.date_basis <> 'provider_revision')
+            OR (items.source_id = EXCLUDED.source_id AND EXCLUDED.date_basis = 'provider_revision'
+                AND (items.released_at IS NULL OR EXCLUDED.released_at > items.released_at))
+         RETURNING ${rankingColumns}`,
         [
           i.id,
           i.source_id,
@@ -221,6 +233,7 @@ export async function storeItems(items: Item[]) {
         ],
       );
       const original = stored.rows[0];
+      if (!original) continue; // An older or identical provider revision lost the upsert.
       if (process.env.NEWS_SHADOW_ANNOTATIONS==='1' && !original.owner_id && original.kind==='article')
         annotations.set(original.id,{...original,source_context:i.source_context||i.excerpt});
       if (!original.owner_id) priorities.set(original.id,editorialBase(original));

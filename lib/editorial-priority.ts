@@ -77,6 +77,21 @@ const uncertainWatchReport = /\b(?:unconfirmed|alleged(?:ly)?|suspected|reported
 const disputedWatchLead = /\b(?:no evidence|no indication|no confirmation|unconfirmed|rumou?rs?|did not (?:occur|happen)|(?:denies|denied) (?:the |a |any )?(?:breach|attack|reports?|incident))\b/;
 
 export function eventReason(item:Item, scope:'editorial'|'watch'='editorial') {
+  if (item.date_basis === 'provider_revision') {
+    if (item.source_id === 'usgs-significant-earthquakes') {
+      const magnitude = /^Magnitude (\d+(?:\.\d+)?) earthquake: /.exec(item.title)?.[1];
+      return magnitude && Number(magnitude) >= 6 &&
+        item.excerpt.startsWith(`USGS recorded a magnitude ${magnitude} earthquake at `) &&
+        item.excerpt.endsWith('The agency classified this estimate as reviewed.')
+        ? 'USGS reviewed a significant earthquake of magnitude 6 or higher' : null;
+    }
+    const provider = item.source_id === 'github-incidents' ? 'GitHub' : item.source_id === 'cloudflare-incidents' ? 'Cloudflare' : null;
+    if (provider && item.excerpt.startsWith(provider + ' marked this incident as ') &&
+        /^(GitHub|Cloudflare) marked this incident as (investigating|identified) with (major|critical) impact\./.test(item.excerpt)) {
+      return provider + ' reports a major or critical service incident';
+    }
+    return null;
+  }
   const title = normalize(item.title), lead = normalize(item.excerpt).slice(0,480);
   const conditional = /\b(?:no plans|no evidence|has not|does not|did not|not yet|may|might|could|rumou?r|denies|denied|planned|proposed|drill|anniversary|simulation|simulacro|exercicio|proposta|poderia|nega|nao)\b/;
   if (/[?？]/.test(title) || conditional.test(title) || /\b(?:sponsored|giveaway|patrocinado|paid promotion)\b/.test(title+' '+lead)) return null;
