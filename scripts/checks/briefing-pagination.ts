@@ -16,6 +16,8 @@ try{
  await db.query('CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)');
  await db.query('CREATE TEMP TABLE briefing_versions(item_id text,cid text,document jsonb,created_at timestamptz)');
  await db.query('CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text,reviewed_at timestamptz)');
+ await db.query('ALTER TABLE items ADD COLUMN summary text');
+ await db.query('CREATE TEMP TABLE translations(key text,status text,completed_at timestamptz,payload jsonb,result jsonb)');
  const item={source_id:'bbc-world',title:'Reported news',kind:'article',excerpt:'Original source evidence.'};
  const doc={...item,source:{url:'https://example.org/story'},evidence:sourceEvidence(item),briefing:{
   overview:'The publisher reports a new development in the original source.',points:['The source provided a description of the event.'],
@@ -35,6 +37,9 @@ try{
  const first=await briefingBatch(null,null,snapshot);
  assert.deepEqual(first.entries.map(i=>i.id),[2,16,15,14,13,12,11,10].map(id));
  assert.ok(first.next?.startsWith('2026-11-19T00:00:00.000010Z~'));
+ const watch=await briefingBatch(null,null,snapshot,'watch');
+ assert.equal(watch.entries[0].id,id(16));
+ assert.equal(watch.entries.find(i=>i.id===id(2))?.briefing_published_at,'2026-11-19T00:00:00.000002Z');
  // Withdrawing the cursor item between requests must not break a previously issued link.
  await db.query('DELETE FROM story_documents WHERE item_id=$1',[id(10)]);
  const second=await briefingBatch(first.next,null,snapshot);
