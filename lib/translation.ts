@@ -57,10 +57,10 @@ export function translatedResult(
     model: b.model,
   };
 }
-export async function translationStatus(keys: string[]) {
+export async function translationStatus(keys: string[],db?:Pick<import('pg').Pool,'query'>) {
   if (!keys.length) return [];
   return (
-    await pool().query(
+    await (db??pool()).query(
       `SELECT t.key,t.status,t.payload,t.result,q.category AS review_category,q.note AS review_note
        FROM translations t LEFT JOIN quality_reviews q ON q.task='translation' AND q.artifact_id=t.key
        WHERE t.key=ANY($1::text[])`,

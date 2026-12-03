@@ -6,7 +6,10 @@ import {prostStoryId,briefingSearchNote,correctProstDisplay} from './briefing-se
 import {sourceIsEnglish,translationNumbersSupported,translationKey,translationStatus} from './translation';
 import {sourceEvidence,evidenceLabel} from './source-evidence';
 export async function publishedBriefingEntries(items:any[]){
- const checked=await reviewedBriefingItems(items);
+ return (await inspectBriefingEntries(items)).entries;
+}
+export async function inspectBriefingEntries(items:any[],db?:Pick<import('pg').Pool,'query'>){
+ const checked=await reviewedBriefingItems(items,db);
  const prepared=checked.filter(raw=>raw.briefing_semantic_approved && raw.document &&
   !briefingSearchNote(raw.cid) && !failedEvidence(raw) &&
   raw.document.evidence?.revision===sourceEvidence(raw).revision &&
@@ -18,14 +21,16 @@ export async function publishedBriefingEntries(items:any[]){
     ...display,...(raw.cid?archivedBriefingDisplay(raw):{}),evidence,evidence_label:evidenceLabel(evidence.kind),
    }));
   });
- const translations=new Map((await translationStatus(prepared.filter(i=>!sourceIsEnglish(i)).map(translationKey))).map(row=>[row.key,row]));
- return prepared.map(i=>{
+ const keys=new Map(prepared.filter(i=>!sourceIsEnglish(i)).map(i=>[i.id as string,translationKey(i)]));
+ const translations=new Map((await translationStatus([...keys.values()],db)).map(row=>[row.key,row]));
+ const entries=prepared.map(i=>{
   const row=translations.get(translationKey(i));
   const translation=row?.status==='done' && row.result && i.id!==prostStoryId &&
    !sourceIsEnglish(i) && translationNumbersSupported({title:i.title,summary:i.summary||i.excerpt},row.result)
    ? row.result : undefined;
   return englishReaderItem({...i,translation_key:translationKey(i),translation_reviewed:row?.status==='done'&&!!row.result,translation,translation_status:row?.status});
  }).filter(i=>i.publication_ready&&i.document&&!i.quality_issue);
+ return {entries,keys};
 }
 
 function archivedBriefingDisplay(row:any){

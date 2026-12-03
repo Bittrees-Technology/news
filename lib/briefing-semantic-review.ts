@@ -17,10 +17,10 @@ export const briefingApprovedSql=(item:string,doc:string,englishParameter:string
   FROM quality_reviews qr WHERE qr.task='briefing_semantics' AND qr.artifact_id=${item}.id
 ),coalesce(${item}.source_id=ANY(${englishParameter}::text[]),false))`;
 
-export async function reviewedBriefingItems<T extends {id:string;document?:any;source_id?:string;title?:string;source_context?:string|null;excerpt?:string|null}>(items:T[]) {
+export async function reviewedBriefingItems<T extends {id:string;document?:any;source_id?:string;title?:string;source_context?:string|null;excerpt?:string|null}>(items:T[],db?:Pick<import('pg').Pool,'query'>) {
  const inputs=items.filter(i=>i.document).map(({id,source_id,document,title,source_context,excerpt})=>({id,source_id,document,title,source_context,excerpt}));
  if(!inputs.length)return items.map(i=>({...i,briefing_semantic_approved:true}));
- const results=(await pool().query(`
+ const results=(await (db??pool()).query(`
    SELECT x.id,${briefingApprovedSql('x','x.document','$2')} AS approved
    FROM jsonb_to_recordset($1::jsonb) AS x(id text,source_id text,document jsonb,title text,source_context text,excerpt text)
  `,[JSON.stringify(inputs),englishSourceIds])).rows;

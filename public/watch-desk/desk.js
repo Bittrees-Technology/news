@@ -1,3 +1,4 @@
+import {archiveWordMap} from './semantic.js';
 import {joinBands} from './archive.js';
 (() => {
   'use strict';
@@ -14,6 +15,7 @@ import {joinBands} from './archive.js';
   let breakingOnly=false, expandedMap=false, wordLimit=40, heldIds=new Set();
   const cachedCards=new Map();
   const sourceId=new URLSearchParams(location.search).get('source');
+  const historical=archiveWordMap(byId('semantic-map'),sourceId);
   function feedUrl(path, before){
     const query=new URLSearchParams();if(sourceId)query.set('source',sourceId);if(before)query.set('before',before);
     return path+(query.size?'?'+query:'');
@@ -90,6 +92,9 @@ import {joinBands} from './archive.js';
       for(const [[term,shared],[x,y]] of pairs.map((pair,n)=>[pair,points[n]])){
         const line=document.createElementNS(ns,'line');
         for(const [attr,value] of Object.entries({x1:50,y1:50,x2:x,y2:y,'stroke-width':Math.min(4,1+Math.log2(shared))}))line.setAttribute(attr,String(value));
+        line.classList.add('explore-link');
+        const edgeTitle=document.createElementNS(ns,'title');edgeTitle.textContent='Explore '+root+' and '+term;
+        line.append(edgeTitle);line.onclick=()=>historical.select(root,term);
         svg.append(line);node(term,terms.get(term),x,y);
       }
       byId('map-caption').textContent=selected?'Terms appearing with '+selected:'Lines connect words found in the same briefing.';
@@ -245,7 +250,7 @@ import {joinBands} from './archive.js';
           loaded=true;etag=nextTag||'';render(true);
         }
       }
-      failures=0;
+      failures=0;void historical.refresh();
     } catch {failures++;if(!loaded)byId('wire').textContent='Briefings could not be loaded. Reconnecting…';}
     finally{busy=false;showStatus();schedule();}
   }

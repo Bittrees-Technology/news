@@ -1,3 +1,4 @@
+import {semanticSchema} from './semantic-schema';
 import {coverageSchema} from './coverage-schema';
 import { Pool, type PoolClient } from "pg";
 const globalDb = globalThis as unknown as { newsPool?: Pool };
@@ -135,4 +136,5 @@ ALTER TABLE newspapers ADD COLUMN IF NOT EXISTS draft jsonb;
 ALTER TABLE newspapers ADD COLUMN IF NOT EXISTS draft_revision int NOT NULL DEFAULT 0;
 ALTER TABLE mcp_tokens ADD COLUMN IF NOT EXISTS validated_at timestamptz;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
+${semanticSchema}
 `;

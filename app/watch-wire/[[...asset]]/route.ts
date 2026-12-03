@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {allSources} from '@/lib/catalog';
 import {parseBriefingCursor} from '@/lib/briefing-cursor';
 import {watchPage,watchSnapshot} from '@/lib/watch-snapshot';
+import {semanticMap} from '@/lib/semantic-map';
 import {watchRss} from '@/lib/watch-desk';
 export const dynamic='force-dynamic';
 
@@ -9,11 +10,18 @@ export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}
   const path=(await params).asset?.join('/');
   if(path==='robots.txt') return new Response('User-agent: *\nAllow: /\n',{headers:{'Content-Type':'text/plain'}});
   if(path==='sources.json')return Response.json(allSources.map(({id,name,retired})=>({id,name,retired:!!retired})),{headers:{'Cache-Control':'public, max-age=300'}});
-  if(path!=='wire.json'&&path!=='rss.xml'&&path!=='history.json') return new Response('Not found',{status:404,headers:{'Cache-Control':'no-store'}});
+  if(path!=='wire.json'&&path!=='rss.xml'&&path!=='history.json'&&path!=='semantic.json') return new Response('Not found',{status:404,headers:{'Cache-Control':'no-store'}});
   try {
     const params=new URL(req.url).searchParams;
     const sourceId=params.get('source');
     if(sourceId!==null&&!allSources.some(s=>s.id===sourceId))return new Response('Unknown source',{status:404,headers:{'Cache-Control':'no-store'}});
+    if(path==='semantic.json'){
+      const [search,term,related]=['q','term','related'].map(k=>(params.get(k)||'').trim());
+      if([search,term,related].some(v=>v.length>80||/[\x00-\x1f]/.test(v))||(related&&!term)||(term&&search)){
+        return new Response('Invalid word selection',{status:400,headers:{'Cache-Control':'no-store'}});
+      }
+      return Response.json(await semanticMap(sourceId,search,term,related),{headers:{'Cache-Control':'no-store'}});
+    }
     let page;
     if(path==='history.json'){
       const before=params.get('before');
