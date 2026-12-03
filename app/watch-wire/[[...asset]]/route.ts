@@ -6,10 +6,14 @@ import {parseBriefingCursor} from '@/lib/briefing-cursor';
 import {watchPage,watchSnapshot} from '@/lib/watch-snapshot';
 import {semanticMap} from '@/lib/semantic-map';
 import {watchRss} from '@/lib/watch-desk';
+import {servedFeedProbe} from '@/lib/served-feed-probe';
 export const dynamic='force-dynamic';
 
 export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}>}) {
   const path=(await params).asset?.join('/');
+  if(path==='observed-72h-wire.json'||path==='observed-72h-rss.json') {
+    return servedFeedProbe.read(path==='observed-72h-wire.json'?'wire':'rss',req.headers.get('authorization'),Date.now());
+  }
   if(path==='robots.txt') return new Response('User-agent: *\nAllow: /\nSitemap: https://feed.bittrees.org/sitemap.xml\n',{headers:{'Content-Type':'text/plain'}});
   if(path==='sources.json')return Response.json(allSources.map(({id,name,retired})=>({id,name,retired:!!retired})),{headers:{'Cache-Control':'public, max-age=300'}});
   if(path!=='wire.json'&&path!=='rss.xml'&&path!=='history.json'&&path!=='semantic.json') return new Response('Not found',{status:404,headers:{'Cache-Control':'no-store'}});
@@ -39,6 +43,9 @@ export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}
     if(path==='wire.json'||path==='rss.xml'){
       const at=Date.now(), releases=page.appearances;
       after(()=>recordBriefingAppearances(releases,at));
+      if(req.method==='GET' && req.headers.get('host')==='feed.bittrees.org' && sourceId===null) {
+        servedFeedProbe.remember(path==='wire.json'?'wire':'rss',body,etag,at);
+      }
     }
     return response;
   } catch {
