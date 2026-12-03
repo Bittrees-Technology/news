@@ -19,6 +19,13 @@ export default function Page() {
         codes. Analytics records are retained for 90 days; you can change your
         choice through the analytics controls.
       </p>
+      <p>
+        On the Watch Desk, you can choose Bittrees Insights and Google Analytics
+        separately. With your permission, Google Analytics measures visits to
+        the public pages. The Google tag sends the canonical page address and
+        referrer origin with advertising features disabled. You can update either
+        choice in <a href="https://insights.bittrees.org/analytics-preferences.html">Analytics preferences</a>.
+      </p>
       <h2>Account data</h2>
       <p>
         We store your verified email addresses or wallet addresses, personal

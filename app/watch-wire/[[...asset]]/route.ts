@@ -8,7 +8,7 @@ export const dynamic='force-dynamic';
 
 export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}>}) {
   const path=(await params).asset?.join('/');
-  if(path==='robots.txt') return new Response('User-agent: *\nAllow: /\n',{headers:{'Content-Type':'text/plain'}});
+  if(path==='robots.txt') return new Response('User-agent: *\nAllow: /\nSitemap: https://feed.bittrees.org/sitemap.xml\n',{headers:{'Content-Type':'text/plain'}});
   if(path==='sources.json')return Response.json(allSources.map(({id,name,retired})=>({id,name,retired:!!retired})),{headers:{'Cache-Control':'public, max-age=300'}});
   if(path!=='wire.json'&&path!=='rss.xml'&&path!=='history.json'&&path!=='semantic.json') return new Response('Not found',{status:404,headers:{'Cache-Control':'no-store'}});
   try {
