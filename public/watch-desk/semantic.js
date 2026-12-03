@@ -9,6 +9,9 @@ export function archiveWordMap(container, source, period) {
   const search = document.getElementById('archive-word');
   const results = container.querySelector('[data-results]');
   const status = container.querySelector('[role=status]');
+  const summary=container.querySelector('summary');
+  const suggestions=document.getElementById('library-connections');
+  let browseState=null;
   let term='', related='', after='', before='', recent=false, timer, controller, lastRead=0;
   const stamp = new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'short',timeZone:'UTC'});
   const node=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n;};
@@ -36,10 +39,24 @@ export function archiveWordMap(container, source, period) {
       const response=await fetch('/semantic.json?'+params,{credentials:'omit',signal:AbortSignal.timeout(20000)});
       if(!response.ok)throw Error('Unavailable');
       const data=await response.json();overview=data;
-      caption.textContent=data.coverage.words.toLocaleString()+' words and terms across '+
-        data.coverage.briefings.toLocaleString()+' indexed public briefings in '+scope+(source?' from this source':'')+'.'+
-        ' Counted '+stamp.format(new Date(data.coverage.counted_at))+' UTC.'+(data.focus&&!data.ready?' Indexing is in progress.':'');
+      const counted=node('small','Counted '+stamp.format(new Date(data.coverage.counted_at))+' UTC.'+
+        (data.focus&&!data.ready?' Indexing is in progress.':''));
+      caption.replaceChildren(document.createTextNode(data.coverage.words.toLocaleString()+' terms across '+
+        data.coverage.briefings.toLocaleString()+' indexed briefings'+(source?' from this source':'')+'.'),counted);
       if(!chosen)drawGraph(data.focus,data.connections);
+      if(suggestions){
+        suggestions.hidden=!data.focus||!data.connections.length;
+        if(!suggestions.hidden){
+          const list=node('ul','');list.className='connection-index';
+          for(const link of data.connections.slice(0,3)){
+            const open=button('',()=>select(data.focus.key,link.key));
+            open.append(node('span',data.focus.label+' and '+link.label),node('small',link.reports.toLocaleString()+' shared '+(link.reports===1?'briefing':'briefings')));
+            const li=node('li','');li.append(open);list.append(li);
+          }
+          suggestions.replaceChildren(node('h3','Explore a connection'),list);
+        }
+      }
+      if(!data.focus&&!data.coverage.briefings)caption.append(node('span',' No published briefings in this selection.'));
     }catch{caption.replaceChildren(node('span','Map totals unavailable. '),button('Retry',loadOverview));}
     finally{overviewBusy=false;}
   }
@@ -54,50 +71,67 @@ export function archiveWordMap(container, source, period) {
       }));
       for(const row of data.terms){
         const rising=data.ready&&row.recent>=2&&row.recent>row.baseline;
-        parts.push(button(row.label+(rising?' · rising':''),()=>select(row.key)));
+        parts.push(button(row.label+(rising?' · rising':''),()=>{
+          browseState={query:search.value,after,recent};
+          select(row.key);
+        }));
       }
       if(data.nextTerm)parts.push(button('Next words',()=>{after=data.nextTerm;void refresh(true);}));
       if(after)parts.push(button('First words',()=>{after='';void refresh(true);}));
     }else if(data.terms.length){
       const row=data.terms[0];chosen=true;drawGraph(row,data.connections);
-      parts.push(button('All terms',()=>select('')),node('h3',row.label));
-      parts.push(node('p',row.reports+' briefings from '+row.publishers+' publisher '+(row.publishers===1?'family':'families')+
-        '. Earliest mention in '+scope+' · '+stamp.format(new Date(row.first_seen))+' UTC.'));
-      parts.push(node('p',row.recent+' reporting origins in the last 24 hours. Previous '+(recentWindow?'two':'seven')+' days averaged '+row.baseline+' per day.'));
-      if(data.aliases.length)parts.push(node('p','Also reported as '+data.aliases.join(', ')+'.'));
-      if(data.connections.length){
-        const links=node('ul','');links.className='archive-connections';
-        links.setAttribute('aria-label','Archive connections for '+row.label);
-        for(const link of data.connections){
-          const b=button(link.label+' · '+link.relation,()=>select(term,related===link.key?'':link.key));
-          b.setAttribute('aria-pressed',String(related===link.key));
-          const li=node('li','');li.append(b);links.append(li);
-        }
-        parts.push(links);
-      }
-      parts.push(node('h4',related?'Briefings supporting this connection':'Briefings mentioning this term'));
-      if(related)parts.push(button('Explore '+related,()=>select(related)));
+      const actions=node('div','');actions.className='result-actions';
+      actions.append(button('Back to map',backToMap),button(browseState?.query?'Back to search results':'Browse words',backToWords));
+      const connection=data.connections.find(link=>link.key===related);
+      const neighbor=connection?.label||related;
+      const title=node('h3',neighbor?row.label+' and '+neighbor:row.label);
+      parts.push(actions,title);
+      const shared=connection?connection.reports.toLocaleString()+' shared '+(connection.reports===1?'briefing':'briefings'):'Shared briefings';
+      const context=node('p',neighbor?shared:row.reports.toLocaleString()+' '+(row.reports===1?'briefing':'briefings')+
+        ' from '+row.publishers+' publisher '+(row.publishers===1?'family':'families'));
+      context.className='evidence-context';parts.push(context);
       const list=node('ul','');
+      list.className='evidence-list';
       for(const item of data.evidence){
         if(!/^\/(?:briefings|story)\/[a-z0-9]+$/i.test(item.url))continue;
         const li=node('li',''),a=node('a',item.title);
         a.href=new URL(item.url,'https://news.bittrees.org').href;
         const quotes=[...new Set([item.term,item.related].filter(e=>e?.phrase).map(e=>e.field==='tag'?'Topic tag: '+e.phrase:'“'+e.phrase+'”'))].join(' · ');
-        li.append(a,node('small',item.publisher+' · '+stamp.format(new Date(item.published_at))+' UTC'),node('small',quotes));
+        li.append(node('small',item.publisher+' · '+stamp.format(new Date(item.published_at))+' UTC'),a);
+        if(quotes)li.append(node('small',quotes));
         list.append(li);
       }
       if(list.children.length)parts.push(list);
       else parts.push(node('p','No current evidence for this connection.'));
       if(data.nextEvidence)parts.push(button('Older matching briefings',()=>{before=data.nextEvidence;void refresh(true);}));
       if(before)parts.push(button('Newest matching briefings',()=>{before='';void refresh(true);}));
+      if(related)parts.push(button('Explore '+neighbor,()=>select(related)));
+      if(data.connections.length){
+        const more=node('details','');more.className='other-connections';
+        more.open=Boolean(results.querySelector('.other-connections[open]'));
+        more.append(node('summary','Related words ('+data.connections.length+')'));
+        const links=node('ul','');links.className='archive-connections';
+        for(const link of data.connections){
+          const b=button(link.label+' · '+link.relation,()=>select(term,related===link.key?'':link.key));
+          b.setAttribute('aria-pressed',String(related===link.key));
+          const li=node('li','');li.append(b);links.append(li);
+        }
+        more.append(links);parts.push(more);
+      }
+      const metrics=node('details','');metrics.className='term-metrics';
+      metrics.open=Boolean(results.querySelector('.term-metrics[open]'));
+      metrics.append(node('summary','Term history'),node('p','Earliest mention in '+scope+' · '+stamp.format(new Date(row.first_seen))+
+        ' UTC. '+row.recent+' reporting origins in the last 24 hours. Previous '+(recentWindow?'two':'seven')+' days averaged '+row.baseline+' per day.'));
+      if(data.aliases.length)metrics.append(node('p','Also reported as '+data.aliases.join(', ')+'.'));
+      parts.push(metrics);
     }else{
       chosen=false;drawGraph(overview?.focus,overview?.connections||[]);
-      parts.push(button('All terms',()=>select('')));
+      parts.push(button('Back to map',backToMap),button('Browse words',backToWords));
     }
     results.replaceChildren(...parts);
-    if(focus)[...results.querySelectorAll('button,a')].find(n=>n.textContent===focus)?.focus({preventScroll:true});
-    status.textContent=(!data.terms.length?'No matching indexed terms. ':'')+
-      (!data.ready?'The archive index is catching up. Counts may grow.':data.updatedAt?'Index checked '+stamp.format(new Date(data.updatedAt))+' UTC.':'');
+    if(focus)[...results.querySelectorAll('button,a,summary')].find(n=>n.textContent===focus)?.focus({preventScroll:true});
+    status.textContent=(!data.terms.length?'No matching indexed words. ':'')+
+      (!data.ready?'The index is catching up. Counts may grow.':'');
   }
   async function refresh(force=false){
     if(document.hidden)return;
@@ -120,13 +154,32 @@ export function archiveWordMap(container, source, period) {
       results.replaceChildren(button('Retry',()=>refresh(true)));status.textContent='Word connections are temporarily unavailable.';
     }}finally{if(controller===active)controller=null;}
   }
+  function reveal(target){
+    if(!target)return;
+    target.focus({preventScroll:true});
+    const box=target.getBoundingClientRect();
+    if(box.top<60||box.bottom>innerHeight-100)target.scrollIntoView({block:'start'});
+  }
+  function backToMap(){
+    container.open=false;summary.textContent='Browse words';
+    term='';related='';after='';before='';recent=false;browseState=null;search.value='';
+    requestAnimationFrame(()=>reveal(graph.querySelector('.map-root')||search));
+  }
+  function backToWords(){
+    const saved=browseState;browseState=null;
+    term='';related='';before='';after=saved?.after||'';recent=saved?.recent||false;search.value=saved?.query||'';
+    chosen=false;if(overview)drawGraph(overview.focus,overview.connections);
+    summary.textContent='Browse words';results.replaceChildren();reveal(search);void refresh(true);
+  }
   function select(key,neighbor=''){
     chosen=!!key;
     if(!key&&overview)drawGraph(overview.focus,overview.connections);
     clearTimeout(timer);timer=null;term=key;related=neighbor;after='';before='';recent=false;search.value='';container.open=true;
-    results.replaceChildren();status.textContent='Loading evidence…';void refresh(true);
+    summary.textContent=key?'Briefing details':'Browse words';reveal(summary);
+    results.replaceChildren();status.textContent='Loading…';void refresh(true);
   }
   search.oninput=()=>{
+    browseState=null;summary.textContent='Browse words';
     chosen=false;if(overview)drawGraph(overview.focus,overview.connections);
     controller?.abort();controller=null;term='';related='';after='';before='';recent=false;container.open=true;results.replaceChildren();status.textContent='Searching…';
     clearTimeout(timer);timer=null;
@@ -137,7 +190,7 @@ export function archiveWordMap(container, source, period) {
     if(container.open){if(!controller&&!timer&&search.value.trim().length!==1)void refresh(true);}
     else{
       clearTimeout(timer);timer=null;controller?.abort();controller=null;results.replaceChildren();
-      chosen=false;if(overview)drawGraph(overview.focus,overview.connections);
+      chosen=false;
     }
   };
   return {refresh,select};
@@ -149,7 +202,11 @@ if(library){
   if(source){
     const filter=document.getElementById('library-source');
     const reset=document.createElement('a');reset.href='/word-map-library';reset.textContent='Show all sources';
-    filter.append('Source: '+source+' · ',reset);filter.hidden=false;
+    const name=document.createElement('span');name.textContent=source;
+    filter.append('Source: ',name,' · ',reset);filter.hidden=false;
+    void fetch('/sources.json',{credentials:'omit'}).then(async response=>{
+      if(response.ok)name.textContent=(await response.json()).find(item=>item.id===source)?.name||source;
+    }).catch(()=>{});
   }
   archiveWordMap(library,source,'all');
 }

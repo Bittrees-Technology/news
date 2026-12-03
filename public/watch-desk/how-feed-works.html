@@ -29,7 +29,6 @@
   </script>
   <link rel="stylesheet" href="/desk.css">
   <style>
-    .guide-header nav { flex-wrap: wrap; column-gap: clamp(.85rem, 3vw, 2rem); row-gap: .35rem; }
     .guide { padding-bottom: 3rem; }
     .guide-intro { padding: clamp(2.5rem, 7vw, 5.25rem) 0 clamp(2rem, 5vw, 3.5rem); border-bottom: 2px solid var(--ink); }
     .guide-intro h1 { font-size: clamp(2.8rem, 6vw, 4.8rem); line-height: 1.02; text-wrap: balance; }
@@ -61,15 +60,13 @@
   </style>
 </head>
 <body>
-  <header class="guide-header">
-    <nav aria-label="Main">
-      <a class="brand" href="https://news.bittrees.org" aria-label="The Bittrees News">TBN</a>
-      <a href="/">Watch desk</a>
-      <a href="https://news.bittrees.org/briefings">Briefings</a>
-      <a class="rss" href="/rss.xml" aria-label="Subscribe via RSS">RSS</a>
-    </nav>
-  </header>
-  <main class="guide">
+  <a class="skip-link" href="#content">Skip to content</a>
+<header><nav class="site-nav" aria-label="Main"><a class="brand" href="https://news.bittrees.org" aria-label="The Bittrees News">TBN</a>
+<a href="/" data-map-navigation>Watch Desk</a>
+<a href="/word-map-library" data-map-navigation>Word library</a>
+<a href="/how-feed-works" aria-current="page">Guide</a>
+<a class="rss" href="/rss.xml" aria-label="Subscribe via RSS">RSS</a></nav></header>
+  <main id="content" tabindex="-1" class="guide">
     <div class="guide-intro">
       <h1>How the Watch Desk works</h1>
       <p>The <a href="/">live wire</a> shows completed English briefings from The Bittrees News, newest publication first. Open a headline to read the briefing, or the publisher’s name to read the original report.</p>
@@ -88,7 +85,7 @@
       <div class="chapters">
         <section id="live-wire" aria-labelledby="wire-title">
           <h2 id="wire-title">Following the wire</h2>
-          <p>News draws on publisher feeds and primary sources such as agency notices, earthquake bulletins and service-status reports. Briefings that need translation review stay off the wire until the English version is cleared. Choose a publisher in <strong>Source</strong> to see its coverage.</p>
+          <p>News draws on publisher feeds and primary sources such as agency notices, earthquake bulletins and service-status reports. Briefings that need translation review stay off the wire until the English version is cleared. Choose a publisher in <strong>Source</strong> to see its coverage. On a phone, switch between the live wire and the 72-hour word map at the top of the desk.</p>
           <p>While the tab is visible, the desk normally checks for changes about every four seconds. <strong>Pause updates</strong> holds new arrivals while you read. Resume to catch up, or scroll down and choose <strong>Load older briefings</strong> to continue into the archive.</p>
         </section>
         <section id="timelines" aria-labelledby="timeline-title">
@@ -115,7 +112,7 @@
         <section id="word-map" aria-labelledby="map-title">
           <h2 id="map-title">Reading the word maps</h2>
           <p>The <a href="/#map-heading">Watch Desk word map</a> covers the last 72 hours by News publication time. The <a href="/word-map-library">word map library</a> covers the full indexed archive. Both include words and topics from headlines, excerpts and completed English briefings.</p>
-          <p>The center bubble counts briefings mentioning the focus term. Each connected bubble counts briefings mentioning both words. Bubble area scales with that count. Colors and nearby positions group related terms by their indexed topic or type. Choose a bubble to explore a word, or choose a line to read the shared briefings. You can also search by word or alias. The loaded-wire map shows a smaller selection from the recent briefings already on your screen.</p>
+          <p>The center bubble counts briefings mentioning the focus term. Each connected bubble counts briefings mentioning both words. Bubble area scales with that count. Colors and nearby positions group related terms by their indexed topic or type. Choose a bubble to explore a word, or choose a line to read the shared briefings. You can also search by word or alias. After opening a connection, use <strong>Back to map</strong> to return to the chart. The loaded-wire map shows a smaller selection from the recent briefings already on your screen.</p>
           <p>A <strong>rising</strong> term has at least two credited reporting origins in the last 24 hours and more than its daily average over the previous seven days. The desk shows this label when the archive index is current.</p>
         </section>
         <section id="rss" aria-labelledby="rss-title">
@@ -125,10 +122,7 @@
       </div>
     </div>
   </main>
-  <footer>
-    <a href="/">Back to the watch desk</a>
-    <a href="https://news.bittrees.org/privacy">Privacy</a>
-  </footer>
+  <footer><a href="https://news.bittrees.org/briefings">All News briefings</a><a href="https://news.bittrees.org/privacy">Privacy</a><span>All times UTC</span></footer>
   <script async src="https://insights.bittrees.org/consent.js" data-insights-site="bittrees-feed"></script>
 </body>
 </html>
