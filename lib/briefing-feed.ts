@@ -24,7 +24,7 @@ const historyQuery=(watch:boolean,byIds=false)=>`WITH documents AS (
    SELECT 1 FROM story_documents s WHERE s.item_id=v.item_id AND s.document IS NOT NULL)
  ORDER BY v.item_id,v.created_at DESC,v.cid DESC)
 ), history AS (
- SELECT i.*,d.document,d.cid,${watch?watchTime:'coalesce(d.published,greatest(d.generated_at,q.reviewed_at),i.published_at)'} AS publication_time
+ SELECT i.*,d.document,d.cid,${watch?`to_char(d.generated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS briefing_drafted_at,`:''}${watch?watchTime:'coalesce(d.published,greatest(d.generated_at,q.reviewed_at),i.published_at)'} AS publication_time
  FROM documents d JOIN items i ON i.id=d.item_id
  LEFT JOIN quality_reviews q ON ${watch?'':'d.published IS NULL AND '}q.task='briefing_semantics'
    AND q.artifact_id=i.id AND q.category='briefing_approved'

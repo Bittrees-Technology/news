@@ -1,3 +1,4 @@
+import {observeReaderResponse} from '@/lib/briefing-reader-appearance';
 import {briefingPath} from '@/lib/briefing-links';
 import {BriefingReader} from '@/components/briefing-reader';
 import {briefingBatch} from '@/lib/briefing-feed';
@@ -13,5 +14,6 @@ export async function generateMetadata({params}:{params:Promise<{id:string}>}){
 export default async function Page({params}:{params:Promise<{id:string}>}){
  const {id}=await params;const batch=await story(id);const item=batch?.entries.find(i=>i.id===id);
  if(!batch||!item)notFound();const schema=briefingSchema(item,briefingPath(item));
+ observeReaderResponse([item]);
  return <>{schema&&<script type="application/ld+json" dangerouslySetInnerHTML={{__html:schemaJson(schema)}}/>}<BriefingReader key={id} initial={{...batch,selectedId:id}}/></>;
 }

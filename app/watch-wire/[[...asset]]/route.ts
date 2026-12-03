@@ -1,13 +1,19 @@
 import {createHash} from 'node:crypto';
+import {after} from 'next/server';
+import {recordBriefingAppearances} from '@/lib/briefing-appearance';
 import {allSources} from '@/lib/catalog';
 import {parseBriefingCursor} from '@/lib/briefing-cursor';
 import {watchPage,watchSnapshot} from '@/lib/watch-snapshot';
 import {semanticMap} from '@/lib/semantic-map';
 import {watchRss} from '@/lib/watch-desk';
+import {servedFeedProbe} from '@/lib/served-feed-probe';
 export const dynamic='force-dynamic';
 
 export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}>}) {
   const path=(await params).asset?.join('/');
+  if(path==='observed-72h-wire.json'||path==='observed-72h-rss.json') {
+    return servedFeedProbe.read(path==='observed-72h-wire.json'?'wire':'rss',req.headers.get('authorization'),Date.now());
+  }
   if(path==='robots.txt') return new Response('User-agent: *\nAllow: /\nSitemap: https://feed.bittrees.org/sitemap.xml\n',{headers:{'Content-Type':'text/plain'}});
   if(path==='sources.json')return Response.json(allSources.map(({id,name,retired})=>({id,name,retired:!!retired})),{headers:{'Cache-Control':'public, max-age=300'}});
   if(path!=='wire.json'&&path!=='rss.xml'&&path!=='history.json'&&path!=='semantic.json') return new Response('Not found',{status:404,headers:{'Cache-Control':'no-store'}});
@@ -28,12 +34,20 @@ export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}
       if(!before||!parseBriefingCursor(before))return new Response('Invalid archive position',{status:400,headers:{'Cache-Control':'no-store'}});
       page=await watchPage(before,sourceId||undefined);
     } else page=await watchSnapshot(sourceId);
-    const body=path==='rss.xml'?watchRss(page.stories):JSON.stringify(page);
+    const body=path==='rss.xml'?watchRss(page.stories):JSON.stringify({stories:page.stories,next:page.next});
     const etag='"'+createHash('sha256').update(body).digest('hex')+'"';
     const headers={'Content-Type':path==='rss.xml'?'application/rss+xml; charset=utf-8':'application/json; charset=utf-8',
       'Cache-Control':'public, max-age=0, must-revalidate','Vercel-CDN-Cache-Control':'public, s-maxage=2, must-revalidate','ETag':etag};
     if(req.headers.get('if-none-match')?.split(',').some(t=>t.trim().replace(/^W\//,'')===etag))return new Response(null,{status:304,headers});
-    return new Response(body,{headers});
+    const response=new Response(body,{headers});
+    if(path==='wire.json'||path==='rss.xml'){
+      const at=Date.now(), releases=page.appearances;
+      after(()=>recordBriefingAppearances(releases,at));
+      if(req.method==='GET' && req.headers.get('host')==='feed.bittrees.org' && sourceId===null) {
+        servedFeedProbe.remember(path==='wire.json'?'wire':'rss',body,etag,at);
+      }
+    }
+    return response;
   } catch {
     return new Response('The watch desk is temporarily unavailable',{status:503,headers:{'Cache-Control':'no-store','Retry-After':'10'}});
   }

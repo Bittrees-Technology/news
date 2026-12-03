@@ -5,6 +5,7 @@ import {allSources} from './catalog';
 import {pool,tx} from './db';
 import {failureSql,isFeedFailure} from './feed-safeguards';
 import {HttpError} from './model';
+import {queueScoreSql} from './editorial-priority';
 
 // Only explicitly catalogued English sources are exempt. Unknown is not English.
 export const englishSourceIds=allSources.filter(s=>s.language==='en').map(s=>s.id);
@@ -30,19 +31,33 @@ export async function reviewedBriefingItems<T extends {id:string;document?:any;s
 export async function briefingSemanticReviewQueue() {
  const fingerprint=briefingFingerprintSql('i','s.document');
  const rows=(await pool().query(`
+   WITH candidates AS MATERIALIZED (
+     SELECT i.id,i.first_collected_at,s.generated_at,${queueScoreSql('briefing')} AS priority,
+       CASE WHEN q.artifact_id IS NULL OR left(q.note,64) IS DISTINCT FROM ${fingerprint} THEN
+         CASE WHEN s.cid IS NULL AND NOT ${failureSql("coalesce(nullif(i.source_context,''),i.excerpt)")} THEN 0 ELSE 1 END
+       ELSE 2 END AS review_class
+     FROM story_documents s JOIN items i ON i.id=s.item_id
+     LEFT JOIN quality_reviews q ON q.task='briefing_semantics' AND q.artifact_id=i.id
+     WHERE i.owner_id IS NULL AND s.document IS NOT NULL AND (NOT (coalesce(i.source_id,'')=ANY($1::text[])) OR q.artifact_id IS NOT NULL)
+       AND (q.artifact_id IS NULL OR left(q.note,64) IS DISTINCT FROM ${fingerprint} OR q.category IN ('briefing_approved','briefing_rejected'))
+   ), recent AS (
+     SELECT id,priority FROM candidates
+     WHERE review_class=0 AND first_collected_at BETWEEN now()-interval '24 hours' AND now()
+     ORDER BY priority DESC,generated_at,id LIMIT 18
+   ), batch AS (
+     SELECT c.*,r.id IS NOT NULL AS priority_pick FROM candidates c LEFT JOIN recent r USING(id)
+     ORDER BY priority_pick DESC,c.review_class,CASE WHEN r.id IS NOT NULL THEN r.priority END DESC,
+       c.generated_at,c.id LIMIT 20
+   )
    SELECT i.id,i.title,i.source_context,i.excerpt,i.url,s.document,s.cid IS NULL AS unarchived,
-          ${fingerprint} AS fingerprint,q.category,q.note
-   FROM story_documents s JOIN items i ON i.id=s.item_id
-   LEFT JOIN quality_reviews q ON q.task='briefing_semantics' AND q.artifact_id=i.id
-   WHERE i.owner_id IS NULL AND s.document IS NOT NULL AND (NOT (coalesce(i.source_id,'')=ANY($1::text[])) OR q.artifact_id IS NOT NULL)
-     AND (q.artifact_id IS NULL OR left(q.note,64)<>${fingerprint} OR q.category IN ('briefing_approved','briefing_rejected'))
-   ORDER BY CASE WHEN q.artifact_id IS NULL OR left(q.note,64) IS DISTINCT FROM ${fingerprint} THEN
-       CASE WHEN s.cid IS NULL AND NOT ${failureSql("coalesce(nullif(i.source_context,''),i.excerpt)")} THEN 0 ELSE 1 END
-     ELSE 2 END, s.generated_at ASC, i.id
-   LIMIT 20`,[englishSourceIds])).rows;
+          ${fingerprint} AS fingerprint,q.category,q.note,b.priority_pick,b.review_class
+   FROM batch b JOIN items i ON i.id=b.id JOIN story_documents s ON s.item_id=b.id
+   LEFT JOIN quality_reviews q ON q.task='briefing_semantics' AND q.artifact_id=b.id
+   ORDER BY b.priority_pick DESC,b.review_class,CASE WHEN b.priority_pick THEN b.priority END DESC,b.generated_at,b.id`,[englishSourceIds])).rows;
  return rows.map(r=>({id:r.id,title:r.title,source:r.source_context?.trim()||r.excerpt,url:r.url,briefing:r.document.briefing,fingerprint:r.fingerprint,unarchived:r.unarchived,
    approved:r.category==='briefing_approved'&&r.note?.slice(0,64)===r.fingerprint,
-   held:r.category==='briefing_rejected'&&r.note?.slice(0,64)===r.fingerprint,
+   selection:r.priority_pick?'Editorial priority':r.review_class===0?'Waiting longest':null,
+   held:r.category==='briefing_rejected'&&r.note?.slice(0,64)===r.fingerprint&&r.note?.slice(0,64)===r.fingerprint,
    failed:isFeedFailure(r.source_context?.trim()||r.excerpt)}));
 }
 export async function reviewBriefingSemantics(actor:string,input:unknown) {
