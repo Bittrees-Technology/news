@@ -10,6 +10,13 @@ type TermInput = Pick<Item,'title'|'excerpt'> & {document?:{briefing?:BriefingTe
 type Field = 'title'|'excerpt'|'tag'|keyof BriefingText;
 type Evidence = {label:string; phrase:string; field:Field; kind:'subject'|'name'|'place'|'phrase'|'category'|'word'; parent?:string; alias?:boolean};
 export type SemanticTerms = Record<string,Evidence>;
+export function semanticGroup(kind:string|null, parent?:string|null){
+  if(parent)return parent;
+  if(kind==='place')return 'Places';
+  if(kind==='name')return 'Names';
+  if(kind==='subject'||kind==='category')return 'Topics';
+  return 'Words and phrases';
+}
 export const termKey=(value:string)=>value.normalize('NFKC').replace(/[’‘]/g,"'").replace(/\s+/g,' ').trim().toLowerCase();
 const concepts: [label:string,parent:string,forms:RegExp,aliases?:boolean][]=[
   ['United States','Places',/\b(?:US|USA|United States(?: of America)?)\b/u,true],

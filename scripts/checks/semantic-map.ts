@@ -55,6 +55,7 @@ try{
  assert.equal(map.terms[0].reports,4);assert.equal(map.terms[0].recent,2);assert.equal(map.terms[0].publishers,3);
  assert.equal(map.terms[0].baseline,.14);assert.equal(map.evidence.length,4);assert.ok(map.ready);
  assert.equal(map.connections.find(x=>x.key==='churches').relation,'mentioned together');
+ assert.equal(map.connections.find(x=>x.key==='churches').group,'Religion');
  assert.equal(map.connections.find(x=>x.key==='public safety').relation,'broader topic');
  assert.equal((await semanticMap(null,'eu','','')).terms.some(x=>x.key==='european union'),true);
  assert.deepEqual((await semanticMap(null,'','European Union','')).aliases,['EU']);

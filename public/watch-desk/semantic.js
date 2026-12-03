@@ -1,30 +1,4 @@
-// Break only between tokens, including when a label contains a hyphen or a number.
-export function bubbleLabel(text){
-  const label=document.createElement('span');
-  for(const token of text.trim().split(/[ \t\n]+/)){
-    if(label.childNodes.length)label.append(' ');
-    const word=document.createElement('span');word.className='map-token';word.textContent=token;
-    label.append(word);
-  }
-  return label;
-}
-
-// The branches take their height from their labels so zoom and wrapping cannot overlap nodes.
-export function drawWordTree(container,root,branches){
-  const tree=document.createElement('div');tree.className='word-tree';
-  root.classList.add('map-root');tree.append(root);
-  for(const {node,explore,label,strength} of branches){
-    const row=document.createElement('div');row.className='word-branch';
-    const edge=document.createElement(explore?'button':'span');edge.className='map-edge';
-    if(explore){
-      edge.type='button';edge.title=label;edge.setAttribute('aria-label',label);
-      edge.onclick=explore;
-    }else edge.setAttribute('aria-hidden','true');
-    if(strength)edge.style.setProperty('--weight',Math.min(4,1+Math.log2(strength))+'px');
-    row.append(edge,node);tree.append(row);
-  }
-  container.replaceChildren(tree);
-}
+import {clearBubbleMap,drawBubbleMap} from './bubble-map.js';
 
 export function archiveWordMap(container, source, period) {
   const recentWindow=period==='72h';
@@ -45,19 +19,14 @@ export function archiveWordMap(container, source, period) {
   const caption=document.getElementById('archive-caption');
   let chosen=false, overviewBusy=false, overviewAt=0, graphSignature='', overview;
   function drawGraph(root,connections){
-    const signature=JSON.stringify([root?.key,root?.label,connections.map(e=>[e.key,e.label,e.reports])]);
+    const nearby=connections.slice(0,6);
+    const signature=JSON.stringify([root?.key,root?.label,root?.reports,nearby.map(e=>[e.key,e.label,e.reports,e.group])]);
     if(signature===graphSignature)return;
     graphSignature=signature;
-    if(!root){graph.replaceChildren();return;}
-    const center=button(root.label,()=>select(root.key));center.replaceChildren(bubbleLabel(root.label));
-    const branches=connections.slice(0,6).map(entry=>{
-      const edge=button('',()=>select(root.key,entry.key));
-      const count=node('span',entry.reports.toLocaleString());count.className='strength';
-      edge.append(bubbleLabel(entry.label),document.createTextNode(' '),count);
-      edge.title=entry.reports+' briefings connecting '+root.label+' and '+entry.label;
-      return {node:edge};
-    });
-    drawWordTree(graph,center,branches);
+    if(!root){clearBubbleMap(graph);return;}
+    drawBubbleMap(graph,{label:root.label,count:root.reports,open:()=>select(root.key)},
+      nearby.map(entry=>({label:entry.label,count:entry.reports,group:entry.group||'Related terms',
+        open:()=>select(entry.key),openLink:()=>select(root.key,entry.key)})));
   }
   async function loadOverview(){
     if(overviewBusy)return;

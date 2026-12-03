@@ -24,6 +24,9 @@ test('the wire excludes held, private, incomplete and undatable briefings',()=>{
 test('word associations never supply story identity or break news on their own',()=>{
   assert.ok(watchTerms({...story,title:'EU discusses solar power'}).includes('European Union'));
   assert.ok(!watchTerms({...story,title:'Eu falo',excerpt:''}).includes('European Union'));
+  const [mapped]=watchStories([{...story,title:'EU discusses solar power'}],now);
+  assert.equal(mapped.termGroups['European Union'],'Organizations');
+  assert.equal(mapped.termGroups['Flooding'],'Climate');
   const other={...story,id:'b'.repeat(64)};
   const group:Coverage={id:'reviewed-event',version:1,title:'Regional flooding',
     reports:[story,other].map(r=>({id:r.id,outlet:'Source',title:r.title,url:r.url,publishedAt:r.published_at,authors:[]})),claims:[]};
