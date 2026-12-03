@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {Pool} from 'pg';
 import {schema} from '../../lib/db';
-import {semanticMap} from '../../lib/semantic-map';
-import {refreshSemanticIndex} from '../../lib/semantic-index';
+import {semanticMap,semanticCoverage} from '../../lib/semantic-map';
+import {pendingSemanticIds,refreshSemanticIndex} from '../../lib/semantic-index';
 import {sourceEvidence} from '../../lib/source-evidence';
 import {briefingFingerprintSql} from '../../lib/briefing-semantic-review';
 import {translationFingerprint} from '../../lib/translation-review';
@@ -74,7 +74,33 @@ try{
  await db.query('UPDATE items SET title=$2 WHERE id=$1',[first.id,'A substantially corrected report']);
  await db.query("INSERT INTO quality_reviews(task,artifact_id,category,note) VALUES('briefing_semantics',$1,'briefing_rejected','Withdrawn')",[id(2)]);
  assert.equal((await semanticMap(null,'','settler attacks','churches')).evidence.length,2);
+ // An ordinary word in an old, archive-only briefing can be browsed without loading its wire page.
+ for(let n=10;n<24;n++)await add(n,'bbc-world','Spectrometer assembly','The xenolith sample was measured.',60);
+ await db.query("UPDATE story_documents SET document=jsonb_set(document,'{briefing,overview}',to_jsonb('The spectrograph captured the magnetopause signature from the earlier telescope observation.'::text)) WHERE item_id=$1",[id(10)]);
+ const pending=await pendingSemanticIds();
+ assert.ok(pending.includes(id(10)));
+ assert.equal(await refreshSemanticIndex(pending),pending.length);
+ assert.equal(await refreshSemanticIndex(pending),0);
  await refresh();await refresh();
+ const all=await semanticCoverage(null);
+ assert.ok(all.briefings>=14 && all.words>32);
+ assert.equal((await semanticCoverage('observador')).briefings,0);
+ const bodyOnly=await semanticMap(null,'','magnetopause','');
+ assert.equal(bodyOnly.evidence[0].term.field,'overview');
+ const firstPage=await semanticMap(null,'','xenolith','');
+ assert.equal(firstPage.terms[0].reports,14);
+ assert.equal(firstPage.evidence.length,12);
+ const secondPage=await semanticMap(null,'','xenolith','','',(firstPage as any).nextEvidence);
+ assert.equal(secondPage.evidence.length,2);
+ assert.equal(new Set([...firstPage.evidence,...secondPage.evidence].map(i=>i.id)).size,14);
+ let after='',keys:string[]=[];
+ do{
+   const page=await semanticMap(null,'','','',after);
+   keys.push(...page.terms.map(row=>row.key));
+   after=(page as any).nextTerm||'';
+ }while(after);
+ assert.ok(keys.includes('magnetopause')&&keys.includes('fuel prices'));
+ assert.equal(keys.length,new Set(keys).size);
  assert.equal((await semanticMap(null,'','settler attacks','churches')).evidence.length,2);
  console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
 }finally{

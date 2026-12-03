@@ -1,13 +1,16 @@
 import {createHash} from 'node:crypto';
 import {after} from 'next/server';
+import {unstable_cache} from 'next/cache';
 import {recordBriefingAppearances} from '@/lib/briefing-appearance';
 import {allSources} from '@/lib/catalog';
 import {parseBriefingCursor} from '@/lib/briefing-cursor';
 import {watchPage,watchSnapshot} from '@/lib/watch-snapshot';
-import {semanticMap} from '@/lib/semantic-map';
+import {semanticCoverage,semanticMap} from '@/lib/semantic-map';
 import {watchRss} from '@/lib/watch-desk';
 import {servedFeedProbe} from '@/lib/served-feed-probe';
 export const dynamic='force-dynamic';
+
+const archiveCoverage=unstable_cache(semanticCoverage,['watch-archive-word-coverage-v2'],{revalidate:300});
 
 export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}>}) {
   const path=(await params).asset?.join('/');
@@ -22,11 +25,17 @@ export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}
     const sourceId=params.get('source');
     if(sourceId!==null&&!allSources.some(s=>s.id===sourceId))return new Response('Unknown source',{status:404,headers:{'Cache-Control':'no-store'}});
     if(path==='semantic.json'){
-      const [search,term,related]=['q','term','related'].map(k=>(params.get(k)||'').trim());
-      if([search,term,related].some(v=>v.length>80||/[\x00-\x1f]/.test(v))||(related&&!term)||(term&&search)){
+      if(params.get('view')==='map'){
+        const {focus,...coverage}=await archiveCoverage(sourceId);
+        const data=focus?await semanticMap(sourceId,'',focus,'','','',false,true):null;
+        return Response.json({coverage,focus:data?.terms[0]??null,connections:data?.connections??[],ready:data?.ready??false},
+          {headers:{'Cache-Control':'no-store'}});
+      }
+      const [search,term,related,after,before]=['q','term','related','after','before'].map(k=>(params.get(k)||'').trim());
+      if([search,term,related,after].some(v=>v.length>80||/[\x00-\x1f]/.test(v))||(related&&!term)||(term&&(search||after))||(before&&(!term||!parseBriefingCursor(before)))){
         return new Response('Invalid word selection',{status:400,headers:{'Cache-Control':'no-store'}});
       }
-      return Response.json(await semanticMap(sourceId,search,term,related),{headers:{'Cache-Control':'no-store'}});
+      return Response.json(await semanticMap(sourceId,search,term,related,after,before,params.get('view')!=='vocabulary'),{headers:{'Cache-Control':'no-store'}});
     }
     let page;
     if(path==='history.json'){

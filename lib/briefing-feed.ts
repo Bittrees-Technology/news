@@ -36,8 +36,10 @@ const stampSql=`to_char(publication_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:M
 // Use the reader's document selection and publication clock in the indexing snapshot too.
 export async function semanticSourceRows(db:Pick<import('pg').Pool,'query'>,ids:string[],snapshot:string){
  const sql=historyQuery(true,true);
- return (await db.query(sql+` SELECT *,${stampSql} AS briefing_published_at FROM history WHERE publication_time<=$1`,
-   [snapshot,ids,englishSourceIds])).rows;
+ return (await db.query(sql+` SELECT *,${stampSql} AS briefing_published_at FROM history WHERE publication_time<=$1
+     AND document#>>'{evidence,revision}' IS NOT NULL AND (source_id=ANY($3::text[])
+       OR id IN (SELECT artifact_id FROM quality_reviews WHERE task='briefing_semantics' AND category='briefing_approved'))
+     `,[snapshot,ids,englishSourceIds])).rows;
 }
 
 export async function briefingBatch(before:string|null=null,selected:string|null=null,snapshot=new Date().toISOString(),channel:'reader'|'watch'='reader',sourceId?:string):Promise<{entries:any[];next:string|null;snapshot:string;selectedId?:string}>{

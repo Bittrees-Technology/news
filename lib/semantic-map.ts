@@ -1,11 +1,29 @@
 import {tx} from './db';
 import {semanticFormat} from './semantic-index';
+import {parseBriefingCursor} from './briefing-cursor';
 import {termKey} from './semantic-terms';
 
-const visible=`FROM news_semantic_documents d JOIN news_semantic_state s ON s.id=d.item_id
- WHERE d.format=$1 AND d.published_at IS NOT NULL AND d.revision=s.revision
+const documents=`FROM news_semantic_documents d JOIN news_semantic_state s ON s.id=d.item_id
+`;
+const current=` WHERE d.format BETWEEN 1 AND $1 AND d.published_at IS NOT NULL AND d.revision=s.revision
  AND d.translation_revision=s.translation_revision AND ($2::text IS NULL OR d.source_id=$2)`;
-export async function semanticMap(source:string|null, search:string, term:string, related:string){
+const visible=documents+current;
+// Only aggregate counts and a candidate key are cached. Resolve the candidate
+// against the current publication revisions before returning any names or links.
+export async function semanticCoverage(source:string|null){
+ return tx(async db=>{
+  await db.query("SET LOCAL statement_timeout='10s'");
+  const {rows:[row]}=await db.query(`WITH docs AS MATERIALIZED (SELECT d.terms ${visible}),
+    words AS MATERIALIZED (SELECT t.key,count(*) AS reports,
+      bool_or(t.value->>'kind' IN ('subject','name','place')) AS featured
+      FROM docs CROSS JOIN LATERAL jsonb_each(terms) t GROUP BY t.key)
+    SELECT (SELECT count(*)::int FROM docs) AS briefings,(SELECT count(*)::int FROM words) AS words,
+      (SELECT key FROM words ORDER BY featured DESC NULLS LAST,reports DESC,key LIMIT 1) AS focus,
+      transaction_timestamp() AS counted_at`,[semanticFormat,source]);
+  return row as {briefings:number;words:number;focus:string|null;counted_at:string};
+ });
+}
+export async function semanticMap(source:string|null, search:string, term:string, related:string, after='', before='', recent=false, overview=false){
  return tx(async db=>{
   await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
   await db.query("SET LOCAL statement_timeout='5s'");
@@ -16,27 +34,37 @@ export async function semanticMap(source:string|null, search:string, term:string
   const prefix=words.slice(0,10).map(word=>word+':*').join(' & ');
   const ready=state?.data?.format===semanticFormat && state.data.caughtUp===true && Date.now()-new Date(state.updated_at).valueOf()<10*60_000;
   if(query && (!prefix || query.length<2))return {ready,updatedAt:state?.updated_at??null,terms:[],connections:[],aliases:[],evidence:[]};
-  // One credited origin per reporting family per day. Exact syndicated titles are collapsed first.
-  // Search and selected-term history can reach the entire retained archive; discovery ranks eight days.
-  const terms=(await db.query(`WITH docs AS (SELECT d.* ${visible}
-     AND (CASE WHEN $3<>'' THEN d.terms ? $3 WHEN $4<>'' THEN
-       jsonb_to_tsvector('simple'::regconfig,d.terms,'["string"]'::jsonb) @@ to_tsquery('simple',$5) ELSE d.published_at>now()-interval '8 days' END)),
-   hits AS (SELECT t.key,t.value,d.family,d.origin,d.copy_key,d.published_at,
-     floor(extract(epoch FROM (now()-d.published_at))/86400)::int AS day
-     FROM docs d CROSS JOIN LATERAL jsonb_each(d.terms) t
-     WHERE ($3='' OR t.key=$3) AND ($4='' OR strpos(t.key,$4)>0 OR strpos(lower(t.value->>'phrase'),$4)>0)),
+  // The alphabetic vocabulary spans every current public document. Trends and
+  // supporting reports are calculated only after a reader selects one term.
+  if(!key && (!recent||query)){
+    const rows=(await db.query(`SELECT t.key,min(coalesce(t.value->>'label',t.key)) AS label
+      ${documents} CROSS JOIN LATERAL jsonb_each(d.terms) t ${current}
+      AND ($3='' OR jsonb_to_tsvector('simple'::regconfig,d.terms,'["string"]'::jsonb) @@ to_tsquery('simple',$4))
+      AND t.key COLLATE "C">$5 AND ($3='' OR strpos(t.key,$3)>0 OR strpos(lower(t.value->>'phrase'),$3)>0)
+        GROUP BY t.key ORDER BY t.key COLLATE "C" LIMIT 33`,[...base,query,prefix,after])).rows;
+    const terms=rows.slice(0,32);
+    return {ready,updatedAt:state?.updated_at??null,terms,nextTerm:rows.length>32?terms[31].key:null,connections:[],aliases:[],evidence:[]};
+  }
+  const selection=key?visible+' AND d.terms ? $3':documents+' CROSS JOIN LATERAL jsonb_each(d.terms) t '+current+
+    " AND d.published_at>now()-interval '8 days' AND jsonb_typeof(t.value)='object'";
+  const terms=(await db.query(`WITH hits AS (
+     SELECT ${key?'$3::text AS key,d.terms->$3 AS value':'t.key,t.value'},d.family,d.origin,d.copy_key,d.published_at,
+       floor(extract(epoch FROM (now()-d.published_at))/86400)::int AS day ${selection}),
    copies AS (SELECT DISTINCT ON(key,day,copy_key) key,day,origin FROM hits
      ORDER BY key,day,copy_key,(origin LIKE 'agency:%') DESC,origin),
    daily AS (SELECT key,day,count(DISTINCT origin)::int AS origins FROM copies WHERE day BETWEEN 0 AND 7 GROUP BY key,day),
    trends AS (SELECT key,coalesce(max(origins) FILTER(WHERE day=0),0)::int AS recent,
       round(coalesce(sum(origins) FILTER(WHERE day BETWEEN 1 AND 7),0)/7.0,2)::float8 AS baseline FROM daily GROUP BY key),
-   counts AS (SELECT key,min(value->>'label') AS label,min(published_at) AS first_seen,max(published_at) AS last_seen,
-      count(*)::int AS reports,count(DISTINCT family)::int AS publishers FROM hits GROUP BY key)
+   counts AS (SELECT key,min(coalesce(value->>'label',key)) AS label,min(published_at) AS first_seen,max(published_at) AS last_seen,
+      count(*)::int AS reports,count(DISTINCT family)::int AS publishers,
+      (array_agg(DISTINCT value->>'phrase' ORDER BY value->>'phrase') FILTER(WHERE value->>'alias'='true'))[1:12] AS term_aliases
+      FROM hits GROUP BY key)
    SELECT c.*,coalesce(t.recent,0) AS recent,coalesce(t.baseline,0) AS baseline FROM counts c LEFT JOIN trends t USING(key)
    ORDER BY (coalesce(t.recent,0)>=2 AND t.recent>t.baseline) DESC,
      coalesce(t.recent,0)-coalesce(t.baseline,0) DESC,c.publishers DESC,c.last_seen DESC,c.key LIMIT 32`,
-    [...base,key,query,prefix] )).rows;
-  const result={ready,updatedAt:state?.updated_at??null,terms};
+    key?[...base,key]:base)).rows;
+  const aliases:string[]=terms[0]?.term_aliases??[];
+  const result={ready,updatedAt:state?.updated_at??null,terms:terms.map(({term_aliases,...rest})=>rest)};
   if(!key||!terms.length)return {...result,connections:[],aliases:[],evidence:[]};
   const from=visible+" AND d.terms ? $3";
   const connections=(await db.query(`WITH links AS (SELECT t.key,t.value,d.terms->$3 AS focus,d.origin,d.copy_key,d.family
@@ -44,17 +72,23 @@ export async function semanticMap(source:string|null, search:string, term:string
    copies AS (SELECT DISTINCT ON(key,copy_key) key,copy_key,origin FROM links
      ORDER BY key,copy_key,(origin LIKE 'agency:%') DESC,origin),
    support AS (SELECT key,count(DISTINCT origin)::int AS origins FROM copies GROUP BY key)
-   SELECT l.key,min(value->>'label') AS label,
+   SELECT l.key,min(coalesce(value->>'label',l.key)) AS label,
      CASE WHEN bool_or(lower(focus->>'parent')=l.key) THEN 'broader topic'
           WHEN bool_or(lower(value->>'parent')=$3) THEN 'more specific topic' ELSE 'mentioned together' END AS relation,
      count(*)::int AS reports,count(DISTINCT family)::int AS publishers,s.origins
      FROM links l JOIN support s USING(key) GROUP BY l.key,s.origins
-     ORDER BY s.origins DESC,publishers DESC,reports DESC,l.key LIMIT 24`,[...base,key])).rows;
-  const aliases=(await db.query(`SELECT DISTINCT d.terms->$3->>'phrase' AS phrase ${from}
-     AND d.terms->$3->>'alias'='true' ORDER BY phrase LIMIT 12`,[...base,key])).rows.map(r=>r.phrase);
-  const evidence=(await db.query(`SELECT d.item_id AS id,d.title,d.url,d.published_at,d.publisher,
-     d.terms->$3 AS term,d.terms->$4 AS related ${from} AND ($4='' OR d.terms ? $4)
-     ORDER BY d.published_at DESC,d.item_id LIMIT 12`,[...base,key,other])).rows;
-  return {...result,connections,aliases,evidence};
+     ORDER BY bool_or(jsonb_typeof(value)='object') DESC,s.origins DESC,publishers DESC,reports DESC,l.key LIMIT 24`,[...base,key])).rows;
+  if(overview)return {...result,connections:connections.slice(0,6),aliases:[],evidence:[]};
+  const cursor=parseBriefingCursor(before);
+  const rows=(await db.query(`WITH matched AS MATERIALIZED (
+     SELECT d.item_id,d.title,d.url,d.published_at,d.publisher,d.terms->$3 AS term,d.terms->$4 AS related
+     ${from} AND ($5::timestamptz IS NULL OR (d.published_at,d.item_id)<($5,$6)))
+     SELECT d.item_id AS id,d.title,d.url,d.published_at,d.publisher,
+     to_char(d.published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')||'~'||d.item_id AS cursor,
+     d.term,d.related FROM matched d WHERE ($4='' OR d.related IS NOT NULL)
+     ORDER BY d.published_at DESC,d.item_id DESC LIMIT 13`,[...base,key,other,cursor?.time??null,cursor?.id??null])).rows;
+  const unpack=(value:any)=>Array.isArray(value)?{phrase:value[0],field:value[1],kind:'word'}:value;
+  const evidence=rows.slice(0,12).map(({cursor:_cursor,term,related,...row})=>({...row,term:unpack(term),related:unpack(related)}));
+  return {...result,connections,aliases,evidence,nextEvidence:rows.length>12?rows[11].cursor:null};
  });
 }
