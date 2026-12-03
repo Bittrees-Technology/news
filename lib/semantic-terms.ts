@@ -2,9 +2,13 @@ import {createHash} from 'node:crypto';
 import {subjectEvidence} from './story-subjects';
 import {countries,locationEvidence} from './geography';
 import {publisherFamily} from './diversity-shadow';
+import {articleTags} from './tags';
 import type {Item} from './model';
 
-type Evidence = {label:string; phrase:string; field:'title'|'excerpt'; kind:'subject'|'name'|'place'|'phrase'|'category'; parent?:string; alias?:boolean};
+type BriefingText = {overview?:string; points?:string[]; context?:string; limitations?:string};
+type TermInput = Pick<Item,'title'|'excerpt'> & {document?:{briefing?:BriefingText}};
+type Field = 'title'|'excerpt'|'tag'|keyof BriefingText;
+type Evidence = {label:string; phrase:string; field:Field; kind:'subject'|'name'|'place'|'phrase'|'category'|'word'; parent?:string; alias?:boolean};
 export type SemanticTerms = Record<string,Evidence>;
 export const termKey=(value:string)=>value.normalize('NFKC').replace(/[’‘]/g,"'").replace(/\s+/g,' ').trim().toLowerCase();
 const concepts: [label:string,parent:string,forms:RegExp,aliases?:boolean][]=[
@@ -28,7 +32,7 @@ const concepts: [label:string,parent:string,forms:RegExp,aliases?:boolean][]=[
   ['Supply chains','Trade',/\bsupply chains?\b/iu],
   ['Flooding','Climate',/\b(?:flash floods?|floods?|flooding)\b/iu],
 ];
-const stop=new Set(('a an the this that those these their its our his her amid after against and are as at be been before between by can could did do does during first for from has have how in into is it may more new no not of on or over says said seeks set should some than they to under was were what when where which who why will with would your latest news live update video breaking watch analysis opinion exclusive who').split(' '));
+const stop=new Set(('a an the this that those these their its our his her amid after against and are as at be been before between by can could did do does during first for from has have how in into is it may more new no not of on or over says said seeks set should some than they to under was were what when where which who why will with would your latest news live update video breaking watch analysis opinion exclusive who about above across again all also any because but each had he here hers himself however if itself just many might most much must nor off one other out own same she so such them then there therefore these this through too two up upon us via we well while whom whose within without you according article author available briefing coverage details development further information mentioned original provided published publisher report reported reporting reports source sources unspecified').split(' '));
 // Require an explicit location cue for names also commonly used for people, states or common nouns.
 const ambiguousPlaces=new Set(['Georgia','Jordan','Chad','Turkey','Jersey','Guinea']);
 const countryNames=countries.map(c=>c.name).filter(name=>!ambiguousPlaces.has(name)).sort((a,b)=>b.length-a.length);
@@ -37,17 +41,23 @@ const mentionedPlace=new RegExp('(?<![\\p{L}\\p{N}])(?:'+
 const letters=/[\p{L}\p{M}]+(?:[-’'][\p{L}\p{M}]+)*/gu;
 const boundary=/^[ \t-]+$/;
 const phraseEnd=/^(?:markets?|prices?|crisis|shortages?|polic(?:y|ies)|elections?|networks?|attacks?|treatments?|launch(?:es)?|strikes?|talks|research|protests?|regulations?|technolog(?:y|ies)|batteries|partners?|funding|supply|systems?|reform|deal|agreement|exports?)$/i;
-export function semanticTerms(item: Pick<Item,'title'|'excerpt'>):SemanticTerms {
+export function semanticTerms(item: TermInput):SemanticTerms {
+  const b=item.document?.briefing;
+  const fields: [Field,string][]=[['title',item.title],['excerpt',item.excerpt||''],['overview',b?.overview||''],
+    ...(b?.points||[]).map((text):[Field,string]=>['points',text]),['context',b?.context||''],['limitations',b?.limitations||'']];
+
   const values=new Map<string,Evidence>();
   function add(label:string,phrase:string,field:Evidence['field'],kind:Evidence['kind'],parent?:string,alias=false) {
     const key=termKey(label);
-    if(!key||key.length>76||values.has(key)||values.size>=32||!phrase)return;
+    if(!key||key.length>76||values.has(key)||!phrase)return;
     values.set(key,{label,phrase,field,kind,...(parent?{parent}:{}),...(alias&&termKey(phrase)!==key?{alias:true}:{})});
   }
-  for(const s of subjectEvidence(item))add(s.label,item[s.field].slice(s.start,s.end),s.field,'subject',s.parent);
+  for(const [field,text] of fields){
+    for(const s of subjectEvidence({title:text,excerpt:''}))add(s.label,text.slice(s.start,s.end),field,'subject',s.parent);
+  }
   for(const [label,parent,regex,alias] of concepts){
-    for(const field of ['title','excerpt'] as const){
-      const match=regex.exec(item[field]||'');
+    for(const [field,text] of fields){
+      const match=regex.exec(text);
       if(match){add(label,match[0],field,'subject',parent,alias);break;}
     }
   }
@@ -55,18 +65,19 @@ export function semanticTerms(item: Pick<Item,'title'|'excerpt'>):SemanticTerms 
     const phrase=item.title.slice(loc.start,loc.end);
     add(phrase,phrase,'title','place');
   }
-  for(const field of ['title','excerpt'] as const){
-    for(const match of (item[field]||'').matchAll(mentionedPlace))add(match[0],match[0],field,'place');
+  for(const [field,text] of fields){
+    for(const match of text.matchAll(mentionedPlace))add(match[0],match[0],field,'place');
   }
-  // Prefer spans actually present in a headline. Never infer that adjacent names represent one person.
-  for(const match of item.title.matchAll(/(?<![\p{L}\p{N}])(?:\p{Lu}[\p{Ll}\p{M}’'-]+(?:[ \t]+\p{Lu}[\p{Ll}\p{M}’'-]+){1,2}|[A-Z]{2,8})(?![\p{L}\p{N}])/gu)){
-    const name=match[0];
-    if(stop.has(termKey(name).split(' ')[0])||concepts.some(c=>c[2].exec(name)?.[0]===name))continue;
-    add(name,name,'title','name');
+  for(const [field,text] of fields){
+    for(const match of text.matchAll(/(?<![\p{L}\p{N}])(?:\p{Lu}[\p{Ll}\p{M}’'-]+(?:[ \t]+\p{Lu}[\p{Ll}\p{M}’'-]+){1,2}|[A-Z]{2,8})(?![\p{L}\p{N}])/gu)){
+      const name=match[0];
+      if(stop.has(termKey(name).split(' ')[0])||concepts.some(c=>c[2].exec(name)?.[0]===name))continue;
+      add(name,name,field,'name');
+    }
   }
   // Named phrases can enter the vocabulary verbatim, even without a catalogue entry.
-  for(const field of ['title','excerpt'] as const){
-    for(const match of (item[field]||'').matchAll(/[“"]([\p{L}][\p{L}\p{M}’' -]{3,64})[”"]/gu)){
+  for(const [field,text] of fields){
+    for(const match of text.matchAll(/[“"]([\p{L}][\p{L}\p{M}’' -]{3,64})[”"]/gu)){
       const phrase=match[1].trim(),words=phrase.split(/\s+/);
       if(words.length>=2&&words.length<=5&&!words.some(w=>stop.has(termKey(w))))add(phrase,phrase,field,'phrase');
     }
@@ -82,7 +93,33 @@ export function semanticTerms(item: Pick<Item,'title'|'excerpt'>):SemanticTerms 
   for(const entry of [...values.values()]){
     if(entry.parent&&!values.has(termKey(entry.parent)))values.set(termKey(entry.parent),{label:entry.parent,phrase:entry.phrase,field:entry.field,kind:'category'});
   }
+  // Plain words remain searchable even when a name or concept is outside the editorial vocabulary.
+  // Prefer the first public field that contains the word. Omit URLs, email addresses and boilerplate.
+  for(const [field,text] of fields){
+    const prose=text.replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+\.\w+/giu,' ');
+    for(const match of prose.matchAll(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:[’'-][\p{L}\p{M}\p{N}]+)*/gu)){
+      const phrase=match[0],key=termKey(phrase);
+      if(key.length<2||!/[\p{L}]/u.test(key)||stop.has(key))continue;
+      add(key,phrase,field,'word');
+    }
+  }
   return Object.fromEntries(values);
+}
+
+// The search index already stores the normalized key. Plain words only need the
+// literal spelling and public field for a citation; richer concepts retain their metadata.
+export function storedSemanticTerms(item:TermInput & Partial<Item>){
+  const terms=Object.fromEntries(Object.entries(semanticTerms(item)).map(([key,e])=>
+    [key,e.kind==='word'?[e.phrase,e.field]:e]));
+  if(item.topic && item.source_id){
+    for(const label of articleTags(item as Item)){
+      const key=termKey(label);
+      if(!['general','world'].includes(key) && !Object.hasOwn(terms,key)){
+        terms[key]={label,phrase:label,kind:'category',field:'tag'};
+      }
+    }
+  }
+  return terms;
 }
 export function reportingKeys(item:Pick<Item,'authors'|'title'|'source_id'>){
   const family=publisherFamily(item);

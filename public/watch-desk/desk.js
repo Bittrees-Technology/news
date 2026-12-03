@@ -69,7 +69,7 @@ import {joinBands} from './archive.js';
       button.setAttribute('aria-pressed',String(selected===term));
       button.setAttribute('aria-label',term+' · '+count+(count===1?' briefing':' briefings'));
       button.append(el('span',String(count),'strength'));
-      button.onclick=()=>{selected=selected===term?'':term;render();};return button;
+      button.onclick=()=>{selected=selected===term?'':term;render();if(selected)historical.select(selected);};return button;
     }
     const root=selected||choices[0]?.[0];
     const neighbors=new Map();
@@ -196,7 +196,7 @@ import {joinBands} from './archive.js';
     expandedMap=!expandedMap;wordLimit=40;byId('map-tools').hidden=!expandedMap;
     document.querySelector('aside').classList.toggle('expanded-map',expandedMap);
     byId('expand-map').setAttribute('aria-expanded',String(expandedMap));
-    byId('expand-map').textContent=expandedMap?'Collapse word map':'Expand word map';render();
+    byId('expand-map').textContent=expandedMap?'Collapse live map':'Expand live map';render();
   };
   byId('term-search').oninput=()=>{wordLimit=40;render();};
   byId('more-words').onclick=()=>{wordLimit+=40;render();};

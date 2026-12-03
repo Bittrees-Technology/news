@@ -12,10 +12,10 @@ const hour=3600000;
 export function watchTerms(item:Item) {
   const evidence=Object.values(semanticTerms(item));
   const terms=new Map<string,string>();
-  for(const label of [...evidence.filter(e=>e.kind!=='category').map(e=>e.label),...articleTags(item),...evidence.map(e=>e.parent)]){
+  for(const label of [...evidence.filter(e=>e.kind!=='category' && e.kind!=='word').map(e=>e.label),...articleTags(item),...evidence.map(e=>e.parent),...evidence.filter(e=>e.kind==='word').map(e=>e.label)]){
     if(label && !['General','World'].includes(label) && !terms.has(termKey(label)))terms.set(termKey(label),label);
   }
-  return [...terms.values()].slice(0,24);
+  return [...terms.values()];
 }
 
 type PublishedItem=Item & {briefing_published_at:string;cid?:string;document?:{briefing?:{overview?:string}};quality_issue?:string};
@@ -51,7 +51,7 @@ export function watchRss(stories:WatchStory[]) {
   const items=stories.map(s=>{
     const attribution=`<p><a href="${xml(s.original)}">${xml(s.source)}</a>${s.license?' · <a href="'+xml(s.license)+'">Source license</a>':''}</p>`;
     const description=xml('<p>'+xml(s.summary)+'</p>'+attribution);
-    const categories=[...s.terms,...(s.breaking?['Breaking']:[])].map(t=>'<category>'+xml(t)+'</category>').join('');
+    const categories=[...s.terms.slice(0,24),...(s.breaking?['Breaking']:[])].map(t=>'<category>'+xml(t)+'</category>').join('');
     return `<item><title>${xml(s.title)}</title><link>${xml(s.url)}</link><guid isPermaLink="false">tbn:${xml(s.id)}</guid><pubDate>${new Date(s.published).toUTCString()}</pubDate><description>${description}</description>${categories}</item>`;
   }).join('');
   return `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>TBN Watch Desk</title><link>${deskUrl}/</link><atom:link href="${deskUrl}/rss.xml" rel="self" type="application/rss+xml"/><description>Published English briefings from The Bittrees News, newest first.</description><language>en</language>${items}</channel></rss>`;

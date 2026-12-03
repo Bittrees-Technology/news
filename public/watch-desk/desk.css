@@ -12,4 +12,19 @@ nav{flex-wrap:wrap;row-gap:6px}.history-controls{display:flex;align-items:center
 .source-filter{font-size:.84rem;color:var(--dim)}.source-filter select{max-width:min(220px,70vw);background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:7px}.source-filter select:focus-visible,#term-search:focus-visible{outline:2px solid var(--accent)}
 @media(min-width:701px){.layout:has(.expanded-map){grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)}}
 
-#semantic-map{border-top:1px solid var(--line);padding-top:12px}#semantic-map label,#semantic-map small{display:block;color:var(--dim);font-size:.84rem;margin-top:6px}#semantic-map input{max-width:100%;margin-top:5px}#semantic-map [data-results]>button{margin:2px}#semantic-map ul{padding-left:1.2rem}#network .explore-link{pointer-events:stroke;cursor:pointer}#network .explore-link:hover{stroke:var(--accent)}
+#semantic-map{border-top:1px solid var(--line);padding-top:12px}label[for="archive-word"],#semantic-map small{display:block;color:var(--dim);font-size:.84rem;margin-top:6px}#archive-word{width:100%;max-width:100%;margin:5px 0 10px}#semantic-map [data-results]>button{margin:2px}#semantic-map ul{padding-left:1.2rem}#network .explore-link{pointer-events:stroke;cursor:pointer}#network .explore-link:hover{stroke:var(--accent)}
+
+.archive-connections{list-style:none;border-left:1px solid var(--dim);margin-left:.5rem}
+#semantic-map .archive-connections{padding-left:0}
+.archive-connections li{display:flex;align-items:center;margin:.3rem 0}
+.archive-connections li::before{content:"";width:.8rem;border-top:1px solid var(--dim);flex:none}
+.archive-connections button[aria-pressed=true]{border-color:var(--accent)}
+
+#archive-caption{color:var(--dim);font-size:.86rem}
+#archive-network{position:relative;height:210px;margin:.5rem 0 1rem}
+#archive-network:empty{display:none}
+#archive-network svg{height:100%;width:100%;position:absolute;inset:0;pointer-events:none}
+#archive-network line{stroke:#738f91;vector-effect:non-scaling-stroke}
+#archive-network button{position:absolute;transform:translate(-50%,-50%);max-width:34%;padding:5px;font-size:.8rem;background:var(--paper);overflow-wrap:anywhere;line-height:1.2}
+#archive-network .archive-root{max-width:22%;border-color:var(--accent);z-index:1}
+#live-map{margin-top:1rem}
