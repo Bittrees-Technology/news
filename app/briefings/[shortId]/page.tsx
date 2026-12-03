@@ -1,3 +1,4 @@
+import {observeReaderResponse} from '@/lib/briefing-reader-appearance';
 import {briefingCursor} from '@/lib/briefing-cursor';
 import {notFound} from 'next/navigation';
 import {BriefingReader} from '@/components/briefing-reader';
@@ -16,5 +17,6 @@ export default async function Page({params}:{params:Promise<{shortId:string}>}){
  const {shortId}=await params;const item=await version(shortId);if(!item)notFound();
  const older=await briefingBatch(briefingCursor(item));
  const schema=briefingSchema(item,briefingPath(item));
+ observeReaderResponse([item]);
  return <>{schema&&<script type="application/ld+json" dangerouslySetInnerHTML={{__html:schemaJson(schema)}}/>}<BriefingReader key={shortId} initial={{...older,entries:[item,...older.entries],selectedId:item.id}}/></>;
 }

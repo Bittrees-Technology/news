@@ -1,3 +1,4 @@
+import {observeReaderResponse} from '@/lib/briefing-reader-appearance';
 import {briefingItemId,validBriefingCursor} from '@/lib/briefing-cursor';
 import {briefingPath} from '@/lib/briefing-links';
 import {briefingMetadata} from '@/lib/briefing-seo';
@@ -25,5 +26,6 @@ export default async function Page({searchParams}:{searchParams:Promise<{story?:
  if(snapshot&&(!Number.isFinite(Date.parse(snapshot))||Date.parse(snapshot)>Date.now()))notFound();
  const batch=await batchFor(before||null,story||null,snapshot?new Date(snapshot).toISOString():undefined);
  if(story&&batch.entries[0]?.id!==story)notFound();
+ observeReaderResponse(batch.entries.slice(0,1));
  return <BriefingReader key={story||before||'latest'} initial={batch}/>;
 }
