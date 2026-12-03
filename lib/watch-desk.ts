@@ -5,29 +5,17 @@ import type {Item} from './model';
 import {xml} from './rss';
 import {articleTags} from './tags';
 import {siteUrl} from './seo';
-import {subjectEvidence} from './story-subjects';
+import {semanticTerms,termKey} from './semantic-terms';
 
 const deskUrl='https://feed.bittrees.org';
 const hour=3600000;
-const aliases: [string, RegExp][] = [
-  ['European Union', /\b(?:EU|UE|European Union|União Europeia)\b/u],
-  ['United Nations', /\b(?:UN|ONU|United Nations|Nações Unidas)\b/u],
-  ['NATO', /\b(?:NATO|OTAN)\b/u],
-  ['Climate talks', /\bCOP\s?\d{2}\b|\bclimate (?:talks|summit)\b/iu],
-];
-const stopNames=new Set(['THE','NEW','LIVE','UPDATE','BREAKING','VIDEO','WATCH','FAQ','HOW','WHY','WHAT','WHO IS']);
 export function watchTerms(item:Item) {
-  const title=item.title, text=title+' '+item.excerpt;
-  const terms=new Set(subjectEvidence(item).flatMap(s=>[s.label,s.parent]));
-  for(const [label,pattern] of aliases) if(pattern.test(text))terms.add(label);
-  const names=title.match(/\b(?:[A-Z]{2,6}\b|\p{Lu}[\p{Ll}’'-]+(?:\s+\p{Lu}[\p{Ll}’'-]+){1,2})/gu)||[];
-  for(const name of names) {
-    if(!stopNames.has(name.toUpperCase()) && !aliases.some(([,pattern])=>pattern.test(name)))terms.add(name);
+  const evidence=Object.values(semanticTerms(item));
+  const terms=new Map<string,string>();
+  for(const label of [...evidence.filter(e=>e.kind!=='category').map(e=>e.label),...articleTags(item),...evidence.map(e=>e.parent)]){
+    if(label && !['General','World'].includes(label) && !terms.has(termKey(label)))terms.set(termKey(label),label);
   }
-  for(const tag of articleTags(item)){
-    if(tag && !['General','World'].includes(tag))terms.add(tag);
-  }
-  return [...terms].slice(0,12);
+  return [...terms.values()].slice(0,24);
 }
 
 type PublishedItem=Item & {briefing_published_at:string;cid?:string;document?:{briefing?:{overview?:string}};quality_issue?:string};

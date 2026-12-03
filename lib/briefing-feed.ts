@@ -9,18 +9,18 @@ import {publishedBriefingEntries} from './briefing-display';
 // Adding an IPFS copy to an already readable briefing must not reset that clock.
 const watchTime=`greatest(coalesce(CASE WHEN d.document->>'version'='1' THEN d.published ELSE d.generated_at END,d.published),
   q.reviewed_at,tr.completed_at,tq.reviewed_at)`;
-const translationJoin=`LEFT JOIN translations tr ON q.artifact_id IS NOT NULL AND NOT(i.source_id=ANY($4::text[]))
+const translationJoin=(englishIds:string)=>`LEFT JOIN translations tr ON q.artifact_id IS NOT NULL AND NOT(i.source_id=ANY(${englishIds}::text[]))
   AND tr.status='done' AND tr.key=encode(sha256(convert_to(array_to_json(ARRAY['en-v1',i.id,
     CASE WHEN d.cid IS NOT NULL THEN d.document->>'title' ELSE i.title END,coalesce(nullif(i.summary,''),i.excerpt)])::text,'UTF8')),'hex')
  LEFT JOIN quality_reviews tq ON tq.task='translation' AND tq.artifact_id=tr.key AND tq.category='translation_approved'`;
-const historyQuery=(watch:boolean)=>`WITH documents AS (
+const historyQuery=(watch:boolean,byIds=false)=>`WITH documents AS (
  SELECT s.item_id,s.document,s.cid,
    CASE WHEN s.pinned_at<=$1 THEN s.pinned_at END AS published,s.generated_at
- FROM story_documents s WHERE s.document IS NOT NULL
+ FROM story_documents s WHERE s.document IS NOT NULL ${byIds?'AND s.item_id=ANY($2::text[])':''}
  UNION ALL
  (SELECT DISTINCT ON (v.item_id) v.item_id,v.document,v.cid,v.created_at,NULL::timestamptz
  FROM briefing_versions v
- WHERE v.created_at<=$1 AND NOT EXISTS (
+ WHERE v.created_at<=$1 ${byIds?'AND v.item_id=ANY($2::text[])':''} AND NOT EXISTS (
    SELECT 1 FROM story_documents s WHERE s.item_id=v.item_id AND s.document IS NOT NULL)
  ORDER BY v.item_id,v.created_at DESC,v.cid DESC)
 ), history AS (
@@ -28,10 +28,17 @@ const historyQuery=(watch:boolean)=>`WITH documents AS (
  FROM documents d JOIN items i ON i.id=d.item_id
  LEFT JOIN quality_reviews q ON ${watch?'':'d.published IS NULL AND '}q.task='briefing_semantics'
    AND q.artifact_id=i.id AND q.category='briefing_approved'
- ${watch?translationJoin:''}
+ ${watch?translationJoin(byIds?'$3':'$4'):''}
  WHERE i.owner_id IS NULL AND i.fetched_at<=$1
 )`;
 const stampSql=`to_char(publication_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+
+// Use the reader's document selection and publication clock in the indexing snapshot too.
+export async function semanticSourceRows(db:Pick<import('pg').Pool,'query'>,ids:string[],snapshot:string){
+ const sql=historyQuery(true,true);
+ return (await db.query(sql+` SELECT *,${stampSql} AS briefing_published_at FROM history WHERE publication_time<=$1`,
+   [snapshot,ids,englishSourceIds])).rows;
+}
 
 export async function briefingBatch(before:string|null=null,selected:string|null=null,snapshot=new Date().toISOString(),channel:'reader'|'watch'='reader',sourceId?:string):Promise<{entries:any[];next:string|null;snapshot:string;selectedId?:string}>{
  const watch=channel==='watch';

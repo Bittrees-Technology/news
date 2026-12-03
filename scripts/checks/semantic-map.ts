@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {Pool} from 'pg';
+import {schema} from '../../lib/db';
+import {semanticMap} from '../../lib/semantic-map';
+import {refreshSemanticIndex} from '../../lib/semantic-index';
+import {sourceEvidence} from '../../lib/source-evidence';
+import {briefingFingerprintSql} from '../../lib/briefing-semantic-review';
+import {translationFingerprint} from '../../lib/translation-review';
+import {translationKey} from '../../lib/translation';
+
+const url=new URL(process.env.NEWS_SEMANTIC_TEST_URL||'invalid:');
+const host=url.searchParams.get('host');
+if(url.protocol!=='postgresql:'||!['localhost','127.0.0.1'].includes(url.hostname)||
+    host&&!host.startsWith('/')&&!['localhost','127.0.0.1'].includes(host))
+ throw Error('Provide a disposable local PostgreSQL connection in NEWS_SEMANTIC_TEST_URL');
+const namespace='semantic_test_'+randomUUID().replaceAll('-','');
+const admin=new Pool({connectionString:url.href});
+const db=new Pool({connectionString:url.href,options:'-c search_path='+namespace});
+process.env.DATABASE_URL=url.href;
+(globalThis as any).newsPool=db;
+const id=(n:number)=>n.toString(16).padStart(64,'0');
+const period=86400000;
+async function add(n:number,source:string,title:string,excerpt:string,days:number,credit?:string,archived=false){
+ const at=new Date(Date.now()-days*period-60000).toISOString();
+ const item={id:id(n),source_id:source,title,excerpt,kind:'article',url:'https://example.org/news/'+n,published_at:at};
+ const document={version:2,title,source:{url:item.url,publishedAt:at,authors:credit?[credit]:[]},evidence:sourceEvidence(item),
+   briefing:{overview:'The published source reports a development and gives the circumstances of the announcement.',
+     points:['The publisher provided a description.'],context:'The original statement was available.',limitations:'The long-term effect is unknown.'}};
+ await db.query(`INSERT INTO items(id,source_id,topic,kind,title,url,excerpt,published_at,fetched_at,authors)
+   VALUES($1,$2,'World','article',$3,$4,$5,$6,$6,$7)`,[item.id,source,title,item.url,excerpt,at,credit?[credit]:[]]);
+ if(archived)await db.query('INSERT INTO briefing_versions(short_id,cid,item_id,document,created_at) VALUES($1,$2,$3,$4,$5)',
+    ['a'.repeat(12),'b'+'a'.repeat(32),item.id,document,at]);
+ else await db.query('INSERT INTO story_documents(item_id,document,generated_at) VALUES($1,$2,$3)',[item.id,document,at]);
+ return item;
+}
+async function refresh(){
+ await db.query("UPDATE worker_state SET updated_at=now()-interval '2 minutes' WHERE id='semantic-index'");
+ await refreshSemanticIndex();
+}
+try{
+ await admin.query('CREATE SCHEMA '+namespace);
+ await db.query(schema);
+ const first=await add(1,'bbc-world','Settler attacks on churches','The EU issued its response.',0,'Reuters');
+ await add(2,'france24','Settler attacks on churches','The EU issued its response.',0,'Reuters');
+ await add(3,'al-jazeera','Churches report settler attacks','Local reporting on the statement.',0);
+ await add(4,'bbc-world','Settler attacks near churches','Earlier independent coverage.',3,undefined,true);
+ await add(5,'bbc-world','Officials discuss fuel prices','The report details fuel prices.',12);
+ const foreign=await add(6,'observador','Nova central solar em Lisboa','Uma empresa anunciou hoje o projeto de energia solar.',0);
+ const semanticReview=briefingFingerprintSql('i','s.document');
+ await db.query(`INSERT INTO quality_reviews(task,artifact_id,category,note) SELECT 'briefing_semantics',i.id,'briefing_approved',
+   ${semanticReview} FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1`,[foreign.id]);
+ await refresh();
+ const map=await semanticMap(null,'','settler attacks','churches');
+ assert.equal(map.terms[0].reports,4);assert.equal(map.terms[0].recent,2);assert.equal(map.terms[0].publishers,3);
+ assert.equal(map.terms[0].baseline,.14);assert.equal(map.evidence.length,4);assert.ok(map.ready);
+ assert.equal(map.connections.find(x=>x.key==='churches').relation,'mentioned together');
+ assert.equal(map.connections.find(x=>x.key==='public safety').relation,'broader topic');
+ assert.equal((await semanticMap(null,'eu','','')).terms.some(x=>x.key==='european union'),true);
+ assert.deepEqual((await semanticMap(null,'','European Union','')).aliases,['EU']);
+ assert.equal((await semanticMap('france24','','settler attacks','churches')).evidence.length,1);
+ assert.equal((await semanticMap(null,'','fuel prices','')).terms[0].reports,1);
+ // A held translation has a dependency key but contributes no terms.
+ assert.equal((await semanticMap('observador','','solar power','')).terms.length,0);
+ const key=translationKey(foreign as any),payload={title:foreign.title,summary:foreign.excerpt};
+ const result={language:'pt',title:'Solar power reaches Lisbon',summary:'A company announced a solar power project.'};
+ await db.query("INSERT INTO translations(key,payload,status,result,completed_at) VALUES($1,$2,'done',$3,now())",[key,payload,result]);
+ await db.query("INSERT INTO quality_reviews(task,artifact_id,category,note) VALUES('translation',$1,'translation_approved',$2)",[key,JSON.stringify({fingerprint:translationFingerprint(key,payload,result)})]);
+ await refresh();
+ assert.equal((await semanticMap('observador','','solar power','')).evidence[0].title,result.title);
+ await db.query("UPDATE quality_reviews SET category='translation_rejected' WHERE task='translation' AND artifact_id=$1",[key]);
+ assert.equal((await semanticMap('observador','','solar power','')).evidence.length,0);
+ // A changed source and withdrawn approval disappear even before rebuilding the index.
+ await db.query('UPDATE items SET title=$2 WHERE id=$1',[first.id,'A substantially corrected report']);
+ await db.query("INSERT INTO quality_reviews(task,artifact_id,category,note) VALUES('briefing_semantics',$1,'briefing_rejected','Withdrawn')",[id(2)]);
+ assert.equal((await semanticMap(null,'','settler attacks','churches')).evidence.length,2);
+ await refresh();await refresh();
+ assert.equal((await semanticMap(null,'','settler attacks','churches')).evidence.length,2);
+ console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
+}finally{
+ await db.end();
+ await admin.query('DROP SCHEMA IF EXISTS '+namespace+' CASCADE');
+ await admin.end();
+}
