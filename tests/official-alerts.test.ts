@@ -2,24 +2,29 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {sources} from '../lib/catalog';
 import {officialReports} from '../lib/official-alerts';
-import {faaArchiveDates} from '../lib/faa-archive';
 import {englishSourceIds} from '../lib/briefing-semantic-review';
 import {collectionMinutes} from '../lib/collection-policy';
 
 const now = Date.parse('2026-12-03T10:00:00Z');
 const read = (kind:string, body:string) => officialReports(sources.find(s=>s.kind===kind)!,body,now);
-const airportRow = '<tr><td><a href="/adv/adv_otherdis?adv_date=12032026&amp;advn=44">044</a></td><td>AAA/ZAB</td><td>12/03/26</td><td>CDM GS CNX</td><td>12/03/26 09:00</td></tr>';
-
-test('FAA links dated civilian notices, labels cancellations and catches yesterday once at UTC rollover',async()=>{
-  const header = 'GROUND STOPS GROUND DELAY PROGRAMS SEND TIME';
-  const [notice,...extra] = await read('faa-advisories',header + airportRow.repeat(2) + airportRow.replace('CDM GS CNX','POSSIBLE GROUND STOP') + airportRow.replace('12032026','12042026'));
-  assert.equal(extra.length,0);
-  assert.match(notice.title,/cancellation/);
+test('FAA retains original advisory IDs, dated closure exceptions and daily validity windows',async()=>{
+  const id='6e28194b-394d-4cfd-8129-7ea45ea0db96';
+  const event={id,airportId:'AAA',updatedAt:'2026-12-03T08:30:00Z',issuedDate:'2026-12-03T08:00:00Z',
+    startTime:'2026-12-03T09:00:00Z',endTime:'2026-12-05T11:00:00Z',
+    simpleText:'!AAA 12/001 AAA AD AP CLSD DLY 0900-1100 2612030900-2612051100'};
+  const airport={airportId:'AAA',airportLongName:'Example',groundStop:null,groundDelay:null,airportClosure:event};
+  const parse=(rows:unknown[])=>read('faa-advisories',JSON.stringify(rows));
+  const [closure]=await parse([airport]);
+  assert.match(closure.url,new RegExp(id+'$'));
+  assert.match(closure.evidence,/daily from 0900 to 1100 UTC/);
+  assert.deepEqual(await parse([{...airport,airportClosure:{...event,simpleText:event.simpleText.replace('DLY','EXC DLY')}}]),[]);
+  assert.deepEqual(await parse([{...airport,airportClosure:{...event,endTime:'2026-12-03T09:30:00Z'}}]),[]);
+  const program={...event,advisoryUrl:'https://www.fly.faa.gov/adv/adv_otherdis.jsp?advn=44&adv_date=12032026'};
+  const [notice]=await parse([{...airport,groundStop:program,airportClosure:null}]);
   assert.equal(notice.url,'https://www.fly.faa.gov/adv/adv_otherdis?adv_date=12032026&advn=44');
-  assert.equal(notice.updated,now-3600000);
-  assert.deepEqual(faaArchiveDates(new Date(now),'2026-12-02T23:59:00Z'),['2026-12-03','2026-12-02']);
-  assert.deepEqual(faaArchiveDates(new Date(now),new Date(now-300000)),['2026-12-03']);
-  await assert.rejects(read('faa-advisories','maintenance page'));
+  assert.match(notice.evidence,/scheduled end/);
+  assert.deepEqual(await parse([]),[]);
+  await assert.rejects(parse([{airportId:'AAA'}]));
 });
 
 test('public consular messages preserve the mission, Japan time and reviewed-language boundary',async()=>{

@@ -1662,9 +1662,10 @@
   },
   {
     "id": "faa-traffic-advisories",
-    "name": "FAA Air Traffic Control System Command Center",
-    "url": "https://www.fly.faa.gov/adv/adv_list?whichAdvisories=ATCSCC&advisoryCategory=NotAll&gStop=true&gDelay=true",
-    "homepage": "https://www.fly.faa.gov/adv/advAdvisoryForm.jsp",
+    "name": "FAA National Airspace Status",
+    "url": "https://nasstatus.faa.gov/api/airport-events",
+    "endpointChangedAt": "2026-12-03T10:10:00Z",
+    "homepage": "https://nasstatus.faa.gov/",
     "topic": "World",
     "language": "en",
     "kind": "faa-advisories",
