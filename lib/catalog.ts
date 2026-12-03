@@ -22,6 +22,8 @@ export type Source = {
 };
 export const allSources: Source[] = raw.map(s=>({...s,topic:normalizeTopic(s.topic)}));
 export const sources = allSources.filter(s => !s.retired);
+export const isLiveReportKind = (kind: string) => ['usgs-events','status-incidents','fsa-alerts'].includes(kind);
+export const liveReportSourceIds = new Set(sources.filter(s => isLiveReportKind(s.kind)).map(s => s.id));
 export const topics = [...new Set([...sources.map((s) => s.topic),...addedTopics])].sort();
 export const sourceName = (id: string) =>
   allSources.find((s) => s.id === id)?.name || "Personal source";

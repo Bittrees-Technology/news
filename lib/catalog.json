@@ -1603,5 +1603,61 @@
       "url": "https://journals.plos.org/plosone/s/help-using-this-site"
     },
     "requiresByline": true
+  },
+  {
+    "id": "usgs-significant-earthquakes",
+    "name": "USGS Earthquake Hazards Program",
+    "url": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/significant_week.geojson",
+    "homepage": "https://earthquake.usgs.gov/",
+    "topic": "Science",
+    "language": "en",
+    "kind": "usgs-events",
+    "type": "article",
+    "maxResponseBytes": 262144,
+    "maxItems": 50,
+    "pollMinutes": 5
+  },
+  {
+    "id": "github-incidents",
+    "name": "GitHub Status",
+    "url": "https://www.githubstatus.com/api/v2/incidents.json",
+    "homepage": "https://www.githubstatus.com/",
+    "topic": "Tech",
+    "language": "en",
+    "kind": "status-incidents",
+    "type": "article",
+    "maxResponseBytes": 1048576,
+    "maxItems": 50,
+    "pollMinutes": 5
+  },
+  {
+    "id": "cloudflare-incidents",
+    "name": "Cloudflare Status",
+    "url": "https://www.cloudflarestatus.com/api/v2/incidents.json",
+    "homepage": "https://www.cloudflarestatus.com/",
+    "topic": "Tech",
+    "language": "en",
+    "kind": "status-incidents",
+    "type": "article",
+    "maxResponseBytes": 1048576,
+    "maxItems": 50,
+    "pollMinutes": 5
+  },
+  {
+    "id": "uk-fsa-food-alerts",
+    "name": "Food Standards Agency",
+    "url": "https://data.food.gov.uk/food-alerts/id.json?_limit=50&_sort=-modified",
+    "homepage": "https://data.food.gov.uk/food-alerts/",
+    "topic": "Health",
+    "language": "en",
+    "kind": "fsa-alerts",
+    "type": "article",
+    "maxResponseBytes": 524288,
+    "maxItems": 50,
+    "pollMinutes": 15,
+    "license": {
+      "name": "Open Government Licence v3.0",
+      "url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/"
+    }
   }
 ]

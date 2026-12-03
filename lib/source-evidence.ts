@@ -1,9 +1,10 @@
 import {createHash} from 'node:crypto';
+import {liveReportSourceIds} from './catalog';
 type EvidenceSource={title:string;kind:string;source_id:string;source_context?:string|null;excerpt?:string|null;fetched_at?:string|Date|null};
 /** Feed size never establishes full-text rights or completeness. */
 export function sourceEvidence(i:EvidenceSource){
  const body=i.source_context?.trim()||i.excerpt?.trim()||'';
- const structured=i.kind==='data'&&['world-bank-gdp','defillama-protocols'].includes(i.source_id);
+ const structured=liveReportSourceIds.has(i.source_id)||(i.kind==='data'&&['world-bank-gdp','defillama-protocols'].includes(i.source_id));
  const retrieved=i.fetched_at?new Date(i.fetched_at):null;
  return {
   version:1,
