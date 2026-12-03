@@ -33,8 +33,7 @@ export async function semanticMap(source:string|null, search:string, term:string
  const filter=publicationFilter(window), visible=documents+filter;
  const baselineDays=window==='72h'?2:7;
  return tx(async db=>{
-  await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
-  await db.query("SET LOCAL statement_timeout='5s'");
+  await db.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout='5s'");
   const base=[semanticFormat,source], key=termKey(term), other=termKey(related);
   const state=(await db.query("SELECT updated_at,data FROM worker_state WHERE id='semantic-index'")).rows[0];
   const query=termKey(search);
@@ -75,28 +74,36 @@ export async function semanticMap(source:string|null, search:string, term:string
   const result={ready,updatedAt:state?.updated_at??null,terms:terms.map(({term_aliases,...rest})=>rest)};
   if(!key||!terms.length)return {...result,connections:[],aliases:[],evidence:[]};
   const from=visible+" AND d.terms ? $3";
-  const linkRows=(await db.query(`WITH links AS (SELECT t.key,t.value,d.terms->$3 AS focus,d.origin,d.copy_key,d.family
-     FROM (SELECT d.* ${from}) d CROSS JOIN LATERAL jsonb_each(d.terms) t WHERE t.key<>$3),
+  // Structured terms rank ahead of plain words. When they fill the result,
+  // count only those keys, including every plain-word mention of the same key.
+  const limit=overview?6:24;
+  const linkRows=(await db.query(`WITH matched AS MATERIALIZED (
+     SELECT d.terms,lower(d.terms->$3->>'parent') AS focus_parent,d.origin,d.copy_key,d.family ${from}),
+   structured AS MATERIALIZED (SELECT DISTINCT t.key FROM matched m CROSS JOIN LATERAL jsonb_each(m.terms) t
+     WHERE t.key<>$3 AND jsonb_typeof(t.value)='object'),
+   links AS (SELECT t.key,t.value,m.focus_parent,m.origin,m.copy_key,m.family
+     FROM matched m CROSS JOIN LATERAL jsonb_each(m.terms) t
+     WHERE t.key<>$3 AND ((SELECT count(*) FROM structured)<$4 OR t.key IN (SELECT key FROM structured))),
    copies AS (SELECT DISTINCT ON(key,copy_key) key,copy_key,origin FROM links
      ORDER BY key,copy_key,(origin LIKE 'agency:%') DESC,origin),
    support AS (SELECT key,count(DISTINCT origin)::int AS origins FROM copies GROUP BY key)
    SELECT l.key,min(coalesce(value->>'label',l.key)) AS label,
      mode() WITHIN GROUP (ORDER BY value->>'parent') AS parent,
      mode() WITHIN GROUP (ORDER BY value->>'kind') AS kind,
-     CASE WHEN bool_or(lower(focus->>'parent')=l.key) THEN 'broader topic'
+     CASE WHEN bool_or(focus_parent=l.key) THEN 'broader topic'
           WHEN bool_or(lower(value->>'parent')=$3) THEN 'more specific topic' ELSE 'mentioned together' END AS relation,
      count(*)::int AS reports,count(DISTINCT family)::int AS publishers,s.origins
      FROM links l JOIN support s USING(key) GROUP BY l.key,s.origins
-     ORDER BY bool_or(jsonb_typeof(value)='object') DESC,s.origins DESC,publishers DESC,reports DESC,l.key LIMIT 24`,[...base,key])).rows;
+     ORDER BY bool_or(jsonb_typeof(value)='object') DESC,s.origins DESC,publishers DESC,reports DESC,l.key LIMIT $4`,[...base,key,limit])).rows;
   const connections=linkRows.map(({kind,parent,...row})=>({...row,group:semanticGroup(kind,parent)}));
-  if(overview)return {...result,connections:connections.slice(0,6),aliases:[],evidence:[]};
+  if(overview)return {...result,connections,aliases:[],evidence:[]};
   const cursor=parseBriefingCursor(before);
   const rows=(await db.query(`WITH matched AS MATERIALIZED (
      SELECT d.item_id,d.title,d.url,d.published_at,d.publisher,d.terms->$3 AS term,d.terms->$4 AS related
-     ${from} AND ($5::timestamptz IS NULL OR (d.published_at,d.item_id)<($5,$6)))
+     ${from} AND ($4='' OR d.terms ? $4) AND ($5::timestamptz IS NULL OR (d.published_at,d.item_id)<($5,$6)))
      SELECT d.item_id AS id,d.title,d.url,d.published_at,d.publisher,
      to_char(d.published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')||'~'||d.item_id AS cursor,
-     d.term,d.related FROM matched d WHERE ($4='' OR d.related IS NOT NULL)
+     d.term,d.related FROM matched d
      ORDER BY d.published_at DESC,d.item_id DESC LIMIT 13`,[...base,key,other,cursor?.time??null,cursor?.id??null])).rows;
   const unpack=(value:any)=>Array.isArray(value)?{phrase:value[0],field:value[1],kind:'word'}:value;
   const evidence=rows.slice(0,12).map(({cursor:_cursor,term,related,...row})=>({...row,term:unpack(term),related:unpack(related)}));

@@ -2,7 +2,9 @@ import {archiveWordMap} from './semantic.js';
 import {bubbleLabel,drawBubbleMap,clearBubbleMap} from './bubble-map.js';
 import {joinBands} from './archive.js';
 (() => {
-  'use strict';
+  const sourceId=new URLSearchParams(location.search).get('source');
+  let firstWire=window.firstWatchWire;
+  delete window.firstWatchWire;
   const byId = id => document.getElementById(id);
   const el = (type, text, cls) => {
     const n = document.createElement(type);
@@ -15,8 +17,8 @@ import {joinBands} from './archive.js';
   let bands=[], browsed=false, requestCursor=null, failedCursor=null, scrollIntent=false;
   let breakingOnly=false, expandedMap=false, wordLimit=40, heldIds=new Set();
   const cachedCards=new Map();
-  const sourceId=new URLSearchParams(location.search).get('source');
-  const historical=archiveWordMap(byId('semantic-map'),sourceId,'72h');
+  const phone=matchMedia('(max-width:850px)');
+  let historical;
   const viewLinks=document.querySelectorAll('.desk-switch a');
   function markView(){
     const view=location.hash==='#map-heading'?'#map-heading':'#wire-heading';
@@ -25,8 +27,14 @@ import {joinBands} from './archive.js';
       else link.removeAttribute('aria-current');
     }
     scrollIntent=false;
+    if(!document.hidden && (!phone.matches || view==='#map-heading')){
+      if(!historical)historical=archiveWordMap(byId('semantic-map'),sourceId,'72h');
+      else void historical.refresh();
+      if(byId('live-map').open)drawMap(matchingStories());
+    }
   }
-  markView();window.addEventListener('hashchange',markView);
+  window.addEventListener('hashchange',markView);
+  phone.addEventListener('change',markView);
   function feedUrl(path, before){
     const query=new URLSearchParams();if(sourceId)query.set('source',sourceId);if(before)query.set('before',before);
     return path+(query.size?'?'+query:'');
@@ -67,9 +75,14 @@ import {joinBands} from './archive.js';
     byId('catchup').hidden=!n;byId('catchup').textContent=n+' new '+(n===1?'briefing':'briefings');
   }
   let nextMapExpiry=Infinity;
-  function drawMap() {
+  function matchingStories(){
+    return visible.filter(s=>(!selected||s.terms.includes(selected))&&(!breakingOnly||s.breaking));
+  }
+  function liveMapVisible(){
+    return byId('live-map').open && (!phone.matches || location.hash==='#map-heading');
+  }
+  function drawMap(matching) {
     const terms=new Map();
-    const matching=visible.filter(s=>(!selected||s.terms.includes(selected))&&(!breakingOnly||s.breaking));
     const now=Date.now();
     const inWindow=matching.filter(story=>{
       const at=Date.parse(story.published);
@@ -126,8 +139,6 @@ import {joinBands} from './archive.js';
       : terms.size+' words across '+inWindow.length+' loaded briefings from the last 72 hours. Lines join words in the same briefing.';
     byId('terms').replaceChildren(...choices.filter(([t])=>!mapped.has(t)).map(termButton));
     byId('clear').hidden=!selected;
-    byId('selection').parentElement.hidden=!selected;byId('selection').textContent=selected+' · '+matching.length+' matching briefings';
-    return matching;
   }
   function archiveButton(cursor){
     const b=el('button',failedCursor===cursor?'Retry loading briefings':'Load intervening briefings','archive-gap');
@@ -157,7 +168,9 @@ import {joinBands} from './archive.js';
     }});
     const focused=document.activeElement;
     const focusKey=focused?.dataset.focus,termKey=focused?.dataset.term;
-    const list=drawMap(), groups=new Map(), first=new Map();
+    const list=matchingStories(), groups=new Map(), first=new Map();
+    byId('selection').parentElement.hidden=!selected;byId('selection').textContent=selected+' · '+list.length+' matching briefings';
+    if(liveMapVisible())drawMap(list);
     for(const s of list) if(!first.has(s.thread)){first.set(s.thread,s);groups.set(s.thread,[]);}
     for(const s of visible)groups.get(s.thread)?.push(s);
     const cards=[],newCache=new Map();
@@ -183,16 +196,23 @@ import {joinBands} from './archive.js';
       if(rows.length>1)meta.append(el('span',String(rows.length)+' approved reports'));
       const timeline=el('details');timeline.open=expanded.has(id);
       const summary=el('summary','Story timeline');summary.dataset.focus='timeline-'+id;
-      timeline.ontoggle=()=>{if(!timeline.isConnected)return;if(timeline.open)expanded.add(id);else expanded.delete(id);};
-      const events=[];
-      for(const row of rows){
-        events.push([row.sourceAt,'Source published · '+row.source,row.original],[row.published,'News published · '+row.title,row.url]);
+      function populateTimeline(){
+        if(timeline.childElementCount>1)return;
+        const events=[];
+        for(const row of rows){
+          events.push([row.sourceAt,'Source published · '+row.source,row.original],[row.published,'News published · '+row.title,row.url]);
+        }
+        const history=el('ol');
+        for(const [ts,label,url] of events.sort((a,b)=>Date.parse(b[0])-Date.parse(a[0]))){
+          const li=el('li');li.append(clock(ts),link(label,url));history.append(li);
+        }
+        timeline.append(history);
       }
-      const history=el('ol');
-      for(const [ts,label,url] of events.sort((a,b)=>Date.parse(b[0])-Date.parse(a[0]))){
-        const li=el('li');li.append(clock(ts),link(label,url));history.append(li);
-      }
-      timeline.append(summary,history);card.append(stamp,h,el('p',s.summary));
+      timeline.append(summary);
+      summary.addEventListener('click',populateTimeline,{once:true});
+      if(timeline.open)populateTimeline();
+      timeline.ontoggle=()=>{if(!timeline.isConnected)return;if(timeline.open){expanded.add(id);populateTimeline();}else expanded.delete(id);};
+      card.append(stamp,h,el('p',s.summary));
       if(meta.childElementCount)card.append(meta);
       card.append(timeline);cards.push(card);
     }
@@ -236,6 +256,7 @@ import {joinBands} from './archive.js';
   };
   byId('term-search').oninput=()=>{wordLimit=40;render();};
   byId('more-words').onclick=()=>{wordLimit+=40;render();};
+  byId('live-map').ontoggle=()=>{if(liveMapVisible())drawMap(matchingStories());};
   async function loadOlder(cursor){
     if(!cursor||requestCursor||!bands.some(b=>b.next===cursor))return;
     browsed=true;scrollIntent=false;requestCursor=cursor;failedCursor=null;render(true);
@@ -274,7 +295,10 @@ import {joinBands} from './archive.js';
     if(busy||document.hidden)return;
     busy=true;
     try{
-      const response=await fetch(feedUrl('/wire.json'),{credentials:'omit',cache:'no-cache',headers:etag?{'If-None-Match':etag}:{},signal:AbortSignal.timeout(12000)});
+      const request=firstWire||fetch(feedUrl('/wire.json'),{credentials:'omit',cache:'no-cache',headers:etag?{'If-None-Match':etag}:{},signal:AbortSignal.timeout(12000)});
+      firstWire=null;
+      const response=await request;
+      if(!response)throw Error('Unavailable');
       if(response.status!==304){
         if(!response.ok)throw Error('Unavailable');
         const nextTag=response.headers.get('etag');
@@ -286,12 +310,14 @@ import {joinBands} from './archive.js';
           loaded=true;etag=nextTag||'';render(true);
         }
       }
-      if(Date.now()>=nextMapExpiry)drawMap();
-      failures=0;void historical.refresh();
+      if(liveMapVisible()&&Date.now()>=nextMapExpiry)drawMap(matchingStories());
+      failures=0;
+      if(!phone.matches||location.hash==='#map-heading')void historical?.refresh();
     } catch {failures++;if(!loaded){byId('wire').textContent='Briefings could not be loaded. Reconnecting…';byId('wire').setAttribute('aria-busy','false');}}
     finally{busy=false;showStatus();schedule();}
   }
   byId('breaking-filter').onclick=()=>{breakingOnly=!breakingOnly;byId('breaking-filter').setAttribute('aria-pressed',String(breakingOnly));render();};
-  document.addEventListener('visibilitychange',()=>{clearTimeout(timeout);if(!document.hidden)refresh();});
+  document.addEventListener('visibilitychange',()=>{clearTimeout(timeout);if(!document.hidden){markView();refresh();}});
+  markView();
   refresh();
 })();
