@@ -1507,5 +1507,101 @@
       "name": "Publisher linking terms",
       "url": "https://www.timesofisrael.com/contact/"
     }
+  },
+  {
+    "id": "nist-news",
+    "name": "National Institute of Standards and Technology",
+    "url": "https://www.nist.gov/news-events/news/rss.xml",
+    "homepage": "https://www.nist.gov/",
+    "topic": "Science",
+    "license": {
+      "name": "NIST original material",
+      "url": "https://www.nist.gov/nist-research-library/library-faqs"
+    },
+    "kind": "rss",
+    "type": "article",
+    "language": "en",
+    "maxResponseBytes": 262144,
+    "maxItems": 4,
+    "feedDescriptionOnly": true,
+    "pollMinutes": 360,
+    "articlePathPrefix": "/news-events/news/"
+  },
+  {
+    "id": "uk-cma-news",
+    "name": "Competition and Markets Authority",
+    "url": "https://www.gov.uk/search/news-and-communications.atom?organisations%5B%5D=competition-and-markets-authority",
+    "homepage": "https://www.gov.uk/",
+    "topic": "Economics",
+    "license": {
+      "name": "Open Government Licence v3.0",
+      "url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/"
+    },
+    "kind": "rss",
+    "type": "article",
+    "language": "en",
+    "maxResponseBytes": 262144,
+    "maxItems": 4,
+    "feedDescriptionOnly": true,
+    "pollMinutes": 360,
+    "articlePathPrefix": "/government/news/"
+  },
+  {
+    "id": "sec-press",
+    "name": "U.S. Securities and Exchange Commission",
+    "url": "https://www.sec.gov/news/pressreleases.rss",
+    "homepage": "https://www.sec.gov/",
+    "topic": "Economics",
+    "language": "en",
+    "kind": "rss",
+    "type": "article",
+    "maxResponseBytes": 262144,
+    "maxItems": 8,
+    "pollMinutes": 60,
+    "feedDescriptionOnly": true,
+    "articlePathPrefix": "/newsroom/press-releases/",
+    "license": {
+      "name": "SEC website dissemination policy",
+      "url": "https://www.sec.gov/about/privacy-information"
+    }
+  },
+  {
+    "id": "ftc-press",
+    "name": "Federal Trade Commission",
+    "url": "https://www.ftc.gov/feeds/press-release.xml",
+    "homepage": "https://www.ftc.gov/",
+    "topic": "Economics",
+    "language": "en",
+    "kind": "rss",
+    "type": "article",
+    "maxResponseBytes": 262144,
+    "maxItems": 8,
+    "pollMinutes": 120,
+    "feedDescriptionOnly": true,
+    "articlePathPrefix": "/news-events/news/press-releases/",
+    "license": {
+      "name": "FTC original government material",
+      "url": "https://www.ftc.gov/policy-notices/website-policy"
+    }
+  },
+  {
+    "id": "plos-one",
+    "name": "PLOS ONE",
+    "url": "https://journals.plos.org/plosone/feed/atom",
+    "homepage": "https://journals.plos.org/plosone/",
+    "topic": "Science",
+    "language": "en",
+    "kind": "rss",
+    "type": "article",
+    "maxResponseBytes": 262144,
+    "maxItems": 30,
+    "pollMinutes": 240,
+    "feedDescriptionOnly": true,
+    "articlePathPrefix": "/plosone/article",
+    "license": {
+      "name": "PLOS RSS syndication and attribution",
+      "url": "https://journals.plos.org/plosone/s/help-using-this-site"
+    },
+    "requiresByline": true
   }
 ]

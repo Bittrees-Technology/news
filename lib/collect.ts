@@ -154,17 +154,26 @@ function linkingSubheadline(description: unknown) {
 export async function rssItems(s: Source, body: string, now: string, owner?: string, catalogued?: Source) {
   const feed = await parser.parseString(body);
   const items: Item[] = [];
-  for (const entry of (feed.items || []).slice(0, 15)) {
+  const scanLimit = Math.max(15, catalogued?.maxItems ?? 0);
+  for (const entry of (feed.items || []).slice(0, scanLimit)) {
     if (!entry.link || !entry.title) continue;
     const date = entry.isoDate || entry.pubDate;
-    const syndicated = catalogued?.id === 'times-of-israel'
+    let syndicated = catalogued?.id === 'times-of-israel'
       ? linkingSubheadline(entry.tbnDescription)
       : entry.tbnDescription ? entry.contentSnippet : entry.summary;
+    // PLOS places the syndicated abstract after a byline in Atom content.
+    // A byline alone is common on correction notices.
+    if (catalogued?.id === 'plos-one') {
+      syndicated = entry.content?.replace(/^\s*<p>\s*by\s+[\s\S]*?<\/p>/i, '');
+    }
     const evidence = catalogued?.feedDescriptionOnly
       ? clean(syndicated || "", 1200)
       : entry["content:encodedSnippet"] || entry.contentSnippet || entry.summary || entry.content || "";
     const row = item(s, entry.title, entry.link, evidence, date || now, owner);
     if (!row || isFeedFailure(row.excerpt)) continue;
+    if (catalogued?.articlePathPrefix && entry.tbnUpdated && !entry.tbnPublished) {
+      row.date_basis = 'source_update';
+    }
     row.authors = feedAuthors(entry);
     if (catalogued?.feedDescriptionOnly && !row.excerpt) continue;
     if (catalogued?.requiresByline && !row.authors.length) continue;
@@ -175,6 +184,9 @@ export async function rssItems(s: Source, body: string, now: string, owner?: str
       const age = Date.parse(now) - Date.parse(row.published_at);
       if (!date || age < 0 || age >= 14 * 86400000 || !row.excerpt ||
         link.username || link.password || link.origin !== new URL(catalogued.homepage).origin) continue;
+      if (catalogued.articlePathPrefix && !link.pathname.startsWith(catalogued.articlePathPrefix)) continue;
+      if (catalogued.id === 'plos-one' && (link.pathname !== '/plosone/article' ||
+        !/^10\.1371\/journal\.pone\.\d+$/.test(link.searchParams.get('id') || ''))) continue;
       if (catalogued.id === 'agencia-brasil-education' && !isBrazilEducationReport(link, row.authors)) continue;
       if (catalogued.id === 'factly' && (entry.categories || []).some(c => /^videos?$/i.test(String(c)))) continue;
       if (catalogued.id === 'techdirt' && /^(?:daily deals?|sponsored(?: post)?):/i.test(row.title)) continue;
