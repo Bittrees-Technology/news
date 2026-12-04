@@ -107,3 +107,25 @@ test('new watch categories use the source clock and apply only to publishable st
     assert.equal(eventReason(recent),null);
   }
 });
+
+test('only a current source-confirmed FAA ground stop gets a Breaking label',()=>{
+  const place='Example International (AAA)';
+  const updated='2026-12-03T08:03:00.000Z';
+  const ends='2026-12-03T09:00:00.000Z';
+  const begins='2026-12-03T08:20:00.000Z';
+  const lead='In its '+updated+' airport status update, the FAA listed ground stop for '+place+'. The FAA listed '+ends+' as the scheduled end.';
+  const bulletin={...story,title:'FAA ground stop for '+place,source_id:'faa-traffic-advisories',
+    published_at:updated,released_at:updated,date_basis:'provider_revision' as const,excerpt:lead};
+  const reason='FAA issued a ground stop advisory';
+  assert.equal(watchStories([bulletin],now)[0].breaking,reason);
+  assert.match(watchRss(watchStories([bulletin],now)),/<category>Breaking<\/category>/);
+  const withStart={...bulletin,excerpt:lead+' The FAA listed '+begins+' as the scheduled start.'};
+  assert.equal(watchStories([withStart],Date.parse(begins)-1)[0].breaking,null);
+  assert.equal(watchStories([withStart],Date.parse(begins))[0].breaking,reason);
+  assert.equal(watchStories([withStart],Date.parse(ends))[0].breaking,null);
+  for(const other of [{...bulletin,title:'FAA ground delay program for '+place},{...bulletin,source_id:'another-outlet'},
+    {...bulletin,excerpt:lead.replace(place,'Elsewhere')},{...bulletin,excerpt:lead+' The FAA cancelled this advisory.'}]){
+    assert.equal(watchStories([other],now)[0].breaking,null);
+  }
+  assert.equal(watchStories([{...bulletin,publication_ready:false}],now).length,0);
+});

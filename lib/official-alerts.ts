@@ -191,6 +191,9 @@ function faaReports(body:string, now:number):Report[] {
         if (match[4]) detail += ' The closure applies daily from '+match[4]+' to '+match[5]+' UTC during that period.';
       } else if (event.endTime) {
         detail = ' The FAA listed '+new Date(event.endTime).toISOString()+' as the scheduled end.';
+        if (field === 'groundStop' && event.startTime != null) {
+          detail += ' The FAA listed '+new Date(event.startTime).toISOString()+' as the scheduled start.';
+        }
       }
       const updated = event.updatedAt;
       result.push({url:faaRecordLink(event.id,event.advisoryUrl),title:'FAA '+label+' for '+location,

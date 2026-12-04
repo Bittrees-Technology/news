@@ -37,7 +37,7 @@ export function watchStories(rows:PublishedItem[], now:number) {
     const released=new Date(i.briefing_published_at).toISOString();
     const sourceAt=new Date(i.published_at).toISOString();
     const age=now-Date.parse(sourceAt);
-    const reason=age>=0 && age<=2*hour ? eventReason(i,'watch') : null;
+    const reason=age>=0 && age<=2*hour ? eventReason(i,'watch',now) : null;
     // Membership comes exclusively from current, reviewed coverage. Never export hidden reports.
     const group=i.coverage && i.coverage.reports.every(r=>ids.has(r.id)) ? i.coverage : undefined;
     const indexed=semanticTerms(i);
