@@ -76,8 +76,24 @@ const watchEvents = [
 const uncertainWatchReport = /\b(?:unconfirmed|alleged(?:ly)?|suspected|reportedly|no longer|never|not|doesn['’]t|didn['’]t|expects?|predictions?|speculation|risk of|forecast(?:s)?|predict(?:s|ed)?|(?<!as )expected|set to|plans? to|prepares? to|poised to|if|would|rumou?rs?|exercise|simulation|rehearsal|warns? against|what happens when|last year|years? ago)\b/;
 const disputedWatchLead = /\b(?:no evidence|no indication|no confirmation|unconfirmed|rumou?rs?|did not (?:occur|happen)|(?:denies|denied) (?:the |a |any )?(?:breach|attack|reports?|incident))\b/;
 
-export function eventReason(item:Item, scope:'editorial'|'watch'='editorial') {
+function faaGroundStop(item:Item, now:number) {
+  const update = Date.parse(item.released_at ?? '');
+  const issued = Date.parse(item.published_at);
+  const titlePrefix = 'FAA ground stop for ';
+  if (!item.title.startsWith(titlePrefix) || !Number.isFinite(update) || !Number.isFinite(issued) ||
+      issued > update || update > now || now - issued > 2 * 3600000) return null;
+  const place = item.title.slice(titlePrefix.length);
+  if (!place) return null;
+  const prefix = 'In its '+new Date(update).toISOString()+' airport status update, the FAA listed ground stop for '+place+'. The FAA listed ';
+  const evidence = item.source_context || item.excerpt;
+  if (!evidence.startsWith(prefix)) return null;
+  const period = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) as the scheduled end\.(?: The FAA listed (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) as the scheduled start\.)?$/.exec(evidence.slice(prefix.length));
+  if (!period || !(Date.parse(period[1]) > now) || (period[2] && !(Date.parse(period[2]) <= now))) return null;
+  return 'FAA issued a ground stop advisory';
+}
+export function eventReason(item:Item, scope:'editorial'|'watch'='editorial', now=Date.now()) {
   if (item.date_basis === 'provider_revision') {
+    if (scope === 'watch' && item.source_id === 'faa-traffic-advisories') return faaGroundStop(item,now);
     if (item.source_id === 'usgs-significant-earthquakes') {
       const magnitude = /^Magnitude (\d+(?:\.\d+)?) earthquake: /.exec(item.title)?.[1];
       return magnitude && Number(magnitude) >= 6 &&

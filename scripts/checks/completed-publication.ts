@@ -1,5 +1,7 @@
 import {Pool} from 'pg';
 import assert from 'node:assert/strict';
+import {officialReports} from '../../lib/official-alerts';
+import {sources as catalogue} from '../../lib/catalog';
 import {sourceEvidence} from '../../lib/source-evidence';
 import {saveStory} from '../../lib/story-documents';
 import {feedDisplay,publicFeedBatch} from '../../lib/public-feed';
@@ -18,7 +20,7 @@ const savepoints:Record<string,string>={BEGIN:'SAVEPOINT save_draft',COMMIT:'REL
 (globalThis as any).newsPool={query:d.query.bind(d),connect:async()=>({query:(sql:string,args?:any[])=>d.query(savepoints[sql]||sql,args),release:()=>{}})};
 try{
  await d.query('BEGIN');
- await d.query(`CREATE TEMP TABLE items(id text PRIMARY KEY,source_id text,authors text[],topic text,tags text[],kind text,title text,url text,excerpt text,summary text,summary_kind text,published_at timestamptz,fetched_at timestamptz,observation_period text,source_context text,owner_id uuid)`);
+ await d.query(`CREATE TEMP TABLE items(id text PRIMARY KEY,source_id text,authors text[],topic text,tags text[],kind text,title text,url text,excerpt text,summary text,summary_kind text,published_at timestamptz,fetched_at timestamptz,released_at timestamptz,date_basis text,observation_period text,source_context text,owner_id uuid)`);
  await d.query(`CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE briefing_versions(item_id text,document jsonb,cid text,created_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE translations(key text,payload jsonb,result jsonb,status text,completed_at timestamptz)`);
@@ -137,5 +139,23 @@ try{
  const familyCount=new Set(full.items.map(publisherFamily)).size;
  assert.equal(full.items.length,sources.length*3);assert.equal(balanced.items.length,familyCount*2);
  for(const family of new Set(balanced.items.map(publisherFamily)))assert.equal(balanced.items.filter(i=>publisherFamily(i)===family).length,2);
+ // Exercise the same provider revision, source excerpt and approval path used by the public desk.
+ const airportSource=catalogue.find(s=>s.id==='faa-traffic-advisories')!;
+ const issued='2026-11-27T11:00:00Z', updated='2026-11-27T11:30:00Z';
+ const event={id:'d635db1f-d5dd-4b56-9051-6ba27bbdf9cb',airportId:'AAA',issuedDate:issued,updatedAt:updated,
+  startTime:updated,endTime:'2026-11-27T12:15:00Z'};
+ const [stop]=await officialReports(airportSource,JSON.stringify([{airportId:'AAA',groundDelay:null,groundStop:event}]),Date.parse(snapshot));
+ const airportId='a'.repeat(64), airportItem={title:stop.title,kind:airportSource.type,source_id:airportSource.id,excerpt:stop.evidence};
+ await d.query(`INSERT INTO items(id,source_id,topic,kind,title,url,excerpt,summary_kind,published_at,released_at,date_basis,fetched_at)
+  VALUES($1,$2,'World',$3,$4,$5,$6,'excerpt',$7,$8,'provider_revision',$8)`,
+  [airportId,airportSource.id,airportItem.kind,stop.title,stop.url,stop.evidence,new Date(stop.occurred),new Date(stop.updated)]);
+ const airportDoc={title:stop.title,kind:airportItem.kind,source:{url:stop.url,authors:[]},evidence:sourceEvidence(airportItem),briefing};
+ await d.query('INSERT INTO story_documents(item_id,document,generated_at) VALUES($1,$2,$3)',[airportId,airportDoc,snapshot]);
+ const publishedStop=(await briefingBatch(null,null,snapshot,'watch',airportSource.id)).entries;
+ const stopStories=watchStories(publishedStop,Date.parse(snapshot));
+ assert.equal(stopStories.length,1);
+ assert.equal(stopStories[0].breaking,'FAA issued a ground stop advisory');
+ assert.match(watchRss(stopStories),/<category>Breaking<\/category>/);
+ assert.equal(watchStories(publishedStop,Date.parse(event.endTime))[0].breaking,null);
  console.log('PASS: completed publication, bounded pagination, dense held backlog, snapshot and privacy, category and publisher balance.');
 }finally{await d.query('ROLLBACK');d.release();await p.end();delete (globalThis as any).newsPool;}

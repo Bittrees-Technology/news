@@ -23,6 +23,7 @@ test('FAA retains original advisory IDs, dated closure exceptions and daily vali
   const [notice]=await parse([{...airport,groundStop:program,airportClosure:null}]);
   assert.equal(notice.url,'https://www.fly.faa.gov/adv/adv_otherdis?adv_date=12032026&advn=44');
   assert.match(notice.evidence,/scheduled end/);
+  assert.match(notice.evidence,/2026-12-03T09:00:00\.000Z as the scheduled start/);
   assert.deepEqual(await parse([]),[]);
   await assert.rejects(parse([{airportId:'AAA'}]));
 });
