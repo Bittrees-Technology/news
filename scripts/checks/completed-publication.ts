@@ -20,7 +20,7 @@ const savepoints:Record<string,string>={'BEGIN ISOLATION LEVEL REPEATABLE READ R
 (globalThis as any).newsPool={query:d.query.bind(d),connect:async()=>({query:(sql:string,args?:any[])=>d.query(savepoints[sql]||sql,args),release:()=>{}})};
 try{
  await d.query('BEGIN');
- await d.query(`CREATE TEMP TABLE items(id text PRIMARY KEY,source_id text,authors text[],topic text,tags text[],kind text,title text,url text,excerpt text,summary text,summary_kind text,published_at timestamptz,fetched_at timestamptz,released_at timestamptz,date_basis text,observation_period text,source_context text,owner_id uuid)`);
+ await d.query(`CREATE TEMP TABLE items(id text PRIMARY KEY,source_id text,authors text[],topic text,tags text[],kind text,title text,url text,excerpt text,summary text,summary_kind text,published_at timestamptz,fetched_at timestamptz,released_at timestamptz,date_basis text,observation_period text,source_context text,owner_id uuid,publication text)`);
  await d.query(`CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE briefing_versions(item_id text,document jsonb,cid text,created_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE translations(key text,payload jsonb,result jsonb,status text,completed_at timestamptz)`);

@@ -15,7 +15,7 @@ try{
  await db.query('CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)');
  await db.query('CREATE TEMP TABLE briefing_versions(item_id text,cid text,document jsonb,created_at timestamptz)');
  await db.query('CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text,reviewed_at timestamptz)');
- await db.query('ALTER TABLE items ADD COLUMN summary text');
+ await db.query('ALTER TABLE items ADD COLUMN summary text,ADD COLUMN topic text,ADD COLUMN tags text[],ADD COLUMN authors text[],ADD COLUMN publication text,ADD COLUMN date_basis text,ADD COLUMN released_at timestamptz');
  await db.query('CREATE TEMP TABLE translations(key text,status text,completed_at timestamptz,payload jsonb,result jsonb)');
  const item={source_id:'bbc-world',title:'Reported news',kind:'article',excerpt:'Original source evidence.'};
  const doc={...item,source:{url:'https://example.org/story'},evidence:sourceEvidence(item),briefing:{
