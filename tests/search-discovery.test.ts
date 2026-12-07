@@ -18,7 +18,7 @@ test('story, archived and legacy query metadata agree with the sitemap canonical
  const state=globalThis as any,previous=state.newsPool,old=process.env.DATABASE_URL;
  process.env.DATABASE_URL='postgresql://unused';
  let served:any=item;
- state.newsPool={query:async(sql:string,params:unknown[]=[])=>{
+ state.newsPool={connect:async()=>({query:state.newsPool.query,release:()=>{}}),query:async(sql:string,params:unknown[]=[])=>{
   if(sql.includes('jsonb_to_recordset'))return {rows:[{id,approved:true}]};
   if(sql.includes('FROM history') && Array.isArray(params[1]) && params[1].includes(id))return {rows:[{...served,briefing_published_at:'2026-10-21T00:00:00.000000Z'}]};
   if(sql.includes('FROM history'))return {rows:[]};
@@ -55,7 +55,7 @@ test('private source ownership is enforced for story, archive and legacy discove
  const privateId='f'.repeat(64),privateCid='b'+'e'.repeat(45);
  const privateItem={...item,id:privateId,cid:privateCid,owner_id:'private-owner',title:'Private briefing fixture'};
  // A private row exists. A query lacking the public-owner condition would return it.
- state.newsPool={query:async(sql:string)=>({rows:sql.includes('i.owner_id IS NULL')?[]:sql.includes('WHERE i.id=$1')||sql.includes('FROM briefing_versions')?[privateItem]:[]})};
+ state.newsPool={connect:async()=>({query:state.newsPool.query,release:()=>{}}),query:async(sql:string)=>({rows:sql.includes('i.owner_id IS NULL')?[]:sql.includes('WHERE i.id=$1')||sql.includes('FROM briefing_versions')?[privateItem]:[]})};
  try{
   const params=Promise.resolve({id:privateId}),searchParams=Promise.resolve({story:privateId}),versionParams=Promise.resolve({shortId:'e'.repeat(12)});
   const results=[await storyMetadata({params}),await queryMetadata({searchParams}),await versionMetadata({params:versionParams})];

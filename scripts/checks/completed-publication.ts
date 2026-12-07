@@ -16,7 +16,7 @@ import {publisherFamily} from '../../lib/diversity-shadow';
 
 if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable local PostgreSQL database');
 const p=new Pool({connectionString:process.env.DATABASE_URL}),d=await p.connect();
-const savepoints:Record<string,string>={BEGIN:'SAVEPOINT save_draft',COMMIT:'RELEASE SAVEPOINT save_draft',ROLLBACK:'ROLLBACK TO SAVEPOINT save_draft'};
+const savepoints:Record<string,string>={'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY':'SAVEPOINT save_draft',BEGIN:'SAVEPOINT save_draft',COMMIT:'RELEASE SAVEPOINT save_draft',ROLLBACK:'ROLLBACK TO SAVEPOINT save_draft'};
 (globalThis as any).newsPool={query:d.query.bind(d),connect:async()=>({query:(sql:string,args?:any[])=>d.query(savepoints[sql]||sql,args),release:()=>{}})};
 try{
  await d.query('BEGIN');

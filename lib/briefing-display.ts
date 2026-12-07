@@ -5,8 +5,8 @@ import {failedEvidence,cleanFailureText} from './feed-safeguards';
 import {prostStoryId,briefingSearchNote,correctProstDisplay} from './briefing-search-review';
 import {sourceIsEnglish,translationNumbersSupported,translationKey,translationStatus} from './translation';
 import {sourceEvidence,evidenceLabel} from './source-evidence';
-export async function publishedBriefingEntries(items:any[]){
- return (await inspectBriefingEntries(items)).entries;
+export async function publishedBriefingEntries(items:any[],db?:Pick<import('pg').Pool,'query'>){
+ return (await inspectBriefingEntries(items,db)).entries;
 }
 export async function inspectBriefingEntries(items:any[],db?:Pick<import('pg').Pool,'query'>){
  const checked=await reviewedBriefingItems(items,db);

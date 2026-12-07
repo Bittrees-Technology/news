@@ -9,11 +9,11 @@ import {BriefingLinks} from './briefing-links';
 import {StoryContent} from './story-content';
 import {loadReading,writeReading,watchReading,type ReadingState} from '@/lib/reading-sync';
 type Batch={entries:any[];next:string|null;snapshot:string;selectedId?:string};
-export function BriefingReader({initial}:{initial:Batch}){
+export function BriefingReader({initial,archiveBefore}:{initial:Batch;archiveBefore?:string}){
  const [reviewAllowed,setReviewAllowed]=useState(false);
  const [flagNote,setFlagNote]=useState('');const flagDialog=useRef<HTMLDialogElement>(null);
  const [flagged,setFlagged]=useState(false),[flagReady,setFlagReady]=useState(false),[flagBusy,setFlagBusy]=useState(false);
- const [items,setItems]=useState(initial.entries),[next,setNext]=useState(initial.next);
+ const [items,setItems]=useState(initial.entries),[next,setNext]=useState(archiveBefore??initial.next);
  const [reading,setReading]=useState<ReadingState>({}),[signed,setSigned]=useState(false),[ready,setReady]=useState(false),[busy,setBusy]=useState<string|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[loadError,setLoadError]=useState('');
  const fetching=useRef<Promise<boolean>|null>(null),heading=useRef<HTMLHeadingElement>(null);
 
@@ -33,16 +33,21 @@ export function BriefingReader({initial}:{initial:Batch}){
     const response=await fetch('/api/briefings?'+params,{cache:'no-store'});
     if(!response.ok)throw Error();
     const batch:Batch=await response.json();
-    if(batch.next===next)throw Error();
-    setItems(old=>[...new Map([...old,...batch.entries].map(i=>[i.id,i])).values()]);
+    if(batch.next===next||batch.snapshot!==initial.snapshot||!Array.isArray(batch.entries)||
+       (batch.next!==null&&typeof batch.next!=='string'))throw Error();
+    // An older archive and the feed can refer to different versions of the same story.
+    // Keep the opened CID on screen until there is a distinct, eligible story to advance to.
+    const incoming=archiveBefore?batch.entries.filter(row=>row.id!==initial.selectedId):batch.entries;
+    if(!incoming.length&&batch.next)throw Error();
+    setItems(old=>[...new Map([...old,...incoming].map(i=>[i.id,i])).values()]);
     setNext(batch.next);
-    return batch.entries.length>0;
+    return incoming.length>0;
    }catch{setLoadError('Could not load older briefings. Try again.');return false;}
    finally{fetching.current=null;setLoading(false);}
   })();
   fetching.current=request;
   return request;
- },[next,initial.snapshot]);
+ },[next,initial.snapshot,archiveBefore,initial.selectedId]);
  const current=items[0];
  const hasOlder=items.length>1||!!next;
  const flagTarget=useRef<string|undefined>(undefined);flagTarget.current=current?.cid||current?.id;
@@ -62,8 +67,8 @@ export function BriefingReader({initial}:{initial:Batch}){
  },[current?.id,current?.cid]);
  // Fetch older batches only as the reader approaches the end; never poll for new posts.
  useEffect(()=>{
-  if(shouldPrefetchBriefings({loading,next,error:loadError,visible:items.length}))void loadMore();
- },[loading,loadError,next,items.length,loadMore]);
+  if(!archiveBefore&&shouldPrefetchBriefings({loading,next,error:loadError,visible:items.length}))void loadMore();
+ },[loading,loadError,next,items.length,loadMore,archiveBefore]);
  async function advance(id:string,mark:boolean){
   if(busy)return;setBusy(id);setError('');
   try{
@@ -119,10 +124,10 @@ export function BriefingReader({initial}:{initial:Batch}){
    </div>}
    {current&&!hasOlder&&<p>You’ve reached the oldest available briefing.</p>}
    {!current&&!next&&!loading&&<p>No published briefings are available.</p>}
-   {!current&&loading&&<p role="status">Loading older briefings…</p>}
+   {(!current||archiveBefore)&&loading&&<p role="status">Loading older briefings…</p>}
    {next&&!loading&&!loadError&&!current&&<button onClick={()=>void loadMore()}>Load older briefings</button>}
    {loadError&&<p role="alert">{loadError}</p>}
-   {loadError&&next&&<button disabled={loading} onClick={()=>void loadMore()}>Retry loading older briefings</button>}
+   {loadError&&next&&<button disabled={loading} onClick={()=>archiveBefore&&current?void advance(current.id,false):void loadMore()}>Retry loading older briefings</button>}
   </>
   <BriefingLinks entries={items} next={next} snapshot={initial.snapshot} currentId={current?.id}/>
  </section>;

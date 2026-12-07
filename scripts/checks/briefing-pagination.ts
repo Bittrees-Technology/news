@@ -7,11 +7,10 @@ import {sourceEvidence} from '../../lib/source-evidence';
 if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable PostgreSQL database');
 const pool=new Pool({connectionString:process.env.DATABASE_URL});
 const db=await pool.connect();
-(globalThis as any).newsPool={query:db.query.bind(db)};
+(globalThis as any).newsPool={query:db.query.bind(db),connect:async()=>({query:db.query.bind(db),release:()=>{}})};
 const id=(n:number)=>n.toString(16).padStart(64,'0');
 const snapshot='2026-11-20T12:00:00Z';
 try{
- await db.query('BEGIN');
  await db.query('CREATE TEMP TABLE items(id text PRIMARY KEY,source_id text,kind text,title text,excerpt text,url text,source_context text,published_at timestamptz,fetched_at timestamptz,owner_id uuid)');
  await db.query('CREATE TEMP TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz)');
  await db.query('CREATE TEMP TABLE briefing_versions(item_id text,cid text,document jsonb,created_at timestamptz)');
@@ -68,4 +67,4 @@ try{
  await db.query('UPDATE briefing_versions SET document=$2 WHERE item_id=$1',[id(1),JSON.stringify({...legacy,evidence:{revision:'obsolete'}})]);
  assert.equal((await briefingBatch(null,id(1),snapshot)).entries.length,0);
  console.log('PASS: dense review gaps, publication times, sub-millisecond cursors, private stories, archived-only posts, legacy links and terminal page.');
-}finally{await db.query('ROLLBACK');db.release();await pool.end();delete (globalThis as any).newsPool;}
+}finally{db.release(true);await pool.end();delete (globalThis as any).newsPool;}

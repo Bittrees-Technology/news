@@ -1,5 +1,6 @@
 import {briefingCursor,briefingItemId,parseBriefingCursor} from './briefing-cursor';
 import {pool} from './db';
+import {publicReaderSnapshot,type ReaderDb} from './public-reader-snapshot';
 import {englishSourceIds,firstDraftSql,noBriefingReviewRequiredSql} from './briefing-semantic-review';
 import {eligibleForWatch} from './watch-desk';
 import {publishedBriefingEntries} from './briefing-display';
@@ -55,6 +56,11 @@ export async function semanticSourceRows(db:Pick<import('pg').Pool,'query'>,ids:
 }
 
 export async function briefingBatch(before:string|null=null,selected:string|null=null,snapshot=new Date().toISOString(),channel:'reader'|'watch'='reader',sourceId?:string):Promise<{entries:any[];next:string|null;snapshot:string;selectedId?:string}>{
+ const read=(db:ReaderDb)=>readBatch(db,before,selected,snapshot,channel,sourceId);
+ // The Watch Desk has a separate publication contract. Keep its query path unchanged.
+ return channel==='reader'?publicReaderSnapshot(read):read(pool());
+}
+async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string){
  const watch=channel==='watch';
  const historySql=historyQuery(watch);
  const pageSize=watch?48:8;
@@ -65,11 +71,11 @@ export async function briefingBatch(before:string|null=null,selected:string|null
  if(!watch && (selected||(before&&!position))){
   const id=selected||before!;
   if(!briefingItemId(id))return empty;
-  const row=(await pool().query(historyQuery(false,true)+` SELECT *,${stampSql} AS briefing_published_at
+  const row=(await db.query(historyQuery(false,true)+` SELECT *,${stampSql} AS briefing_published_at
     FROM history WHERE translation_ready AND publication_time<=$1`,[snapshot,[id],englishSourceIds])).rows[0];
   if(!row)return empty;
   if(selected){
-   entries=await publishedBriefingEntries([row]);
+   entries=await publishedBriefingEntries([row],db);
    if(!entries.length)return empty;
   }
   position={time:row.briefing_published_at,id:row.id};
@@ -78,14 +84,14 @@ export async function briefingBatch(before:string|null=null,selected:string|null
  // Continue past any remaining malformed, rejected or untranslated documents until a real next post or EOF.
  const scanSize=64;
  while(entries.length<=pageSize){
-  const rows=(await pool().query(historySql+` SELECT *,${stampSql} AS briefing_published_at FROM history
+  const rows=(await db.query(historySql+` SELECT *,${stampSql} AS briefing_published_at FROM history
    WHERE translation_ready AND publication_time<=$1 AND ($2::timestamptz IS NULL OR (publication_time,id)<($2,$3::text))
     ${sourceId?'AND source_id=$6':''}
     AND document#>>'{evidence,revision}' IS NOT NULL
     AND (${noBriefingReviewRequiredSql('source_id','document','$4')} OR id IN (SELECT artifact_id FROM quality_reviews
       WHERE task='briefing_semantics' AND category='briefing_approved'))
    ORDER BY publication_time DESC,id DESC LIMIT $5`,[snapshot,position?.time??null,position?.id??null,englishSourceIds,scanSize,...(sourceId?[sourceId]:[])])).rows;
-  const published=await publishedBriefingEntries(rows);
+  const published=await publishedBriefingEntries(rows,db);
   entries.push(...(watch?published.filter(eligibleForWatch):published));
   if(rows.length<scanSize)break;
   const last=rows[rows.length-1];
