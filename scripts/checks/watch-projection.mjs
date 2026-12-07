@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';import {build} from 'esbuild';
 import {withLocalReaderDatabase} from './local-reader-database.mjs';
+import {wireMeter,emptyBytes,addBytes} from './local-pg-bytes.mjs';
+import {watchRoute} from './local-watch-route.mjs';
 import {schema} from '../../lib/db.ts';import {sourceEvidence} from '../../lib/source-evidence.ts';
 import {watchRss,watchStories} from '../../lib/watch-desk.ts';
 import {briefingBatch} from '../../lib/briefing-feed.ts';
@@ -32,28 +34,51 @@ await withLocalReaderDatabase(async({db,url})=>{
    await db.query("INSERT INTO quality_reviews(task,artifact_id,category,actor,note,reviewed_at) VALUES('translation',$1,'translation_approved',$2,$3,$4)",[key,actor,JSON.stringify({fingerprint:translationFingerprint(key,payload,result)}),t]);
   }
  }
- const totals={},plans={};let variant,sample;
+ const totals={},plans={},wireTotals={},routeTotals={};let variant,sample,wirePhase;
+ const client=await db.connect(),meter=wireMeter(client);
+ // 4 UTF-8 bytes for the emoji, two fields including one SQL NULL.
+ const calibration=(await meter.query("SELECT '🌱'::text AS test, NULL::text AS nil")).bytes;
+ assert.deepEqual([calibration.rows,calibration.fieldBytes,calibration.dataRowBytes],[1,4,19]);
+
  globalThis.newsPool={query:async(sql,params)=>{
   if(sql.includes('ORDER BY publication_time DESC,id DESC LIMIT')&&!plans[variant])plans[variant]=[sql,params];
-  const rows=await db.query(sql,params);sample.queries++;sample.returned+=Buffer.byteLength(JSON.stringify(rows.rows));sample.sent+=Buffer.byteLength(JSON.stringify(params));return rows;
+  const {result:rows,bytes}=await meter.query(sql,params);addBytes(wirePhase,bytes);sample.queries++;sample.returned+=Buffer.byteLength(JSON.stringify(rows.rows));sample.sent+=Buffer.byteLength(JSON.stringify(params));return rows;
  }};
- async function run(name,fn){variant=name;sample={queries:0,returned:0,sent:0};const batches=[];
+ async function run(name,fn){variant=name;wirePhase=emptyBytes();sample={queries:0,returned:0,sent:0};const batches=[];
   for(const source of [undefined,'eco']){let next=null;
    do{const page=await fn(next,null,at,'watch',source),s=watchStories(page.entries,Date.parse(at));batches.push([page,JSON.stringify({stories:s,next:page.next}),watchRss(s)]);next=page.next;}while(next);
   }
-  totals[name]=sample;return batches;
+  totals[name]=sample;wireTotals[name]=wirePhase;return batches;
  }
  try{
  const a=await run('before',m.exports.briefingBatch),b=await run('after',briefingBatch);
  const observed=p=>p.map(([page,wire,rss])=>({wire,rss,next:page.next,appearances:page.entries.map(i=>[i.id,i.briefing_drafted_at,i.briefing_published_at])}));
  assert.deepEqual(observed(b),observed(a));assert.equal(b[0][0].entries.length,48);assert.ok(b.some(([page])=>page.entries.some(i=>i.title==='Garden opened')));
  assert.equal(totals.before.queries,totals.after.queries);assert.ok(totals.after.returned<totals.before.returned&&totals.after.sent<totals.before.sent);
+ const outputs={};
+ for(const [name,commit] of [['before',base],['after',null]]){
+  await db.query('TRUNCATE news_briefing_appearances');
+  const route=await watchRoute(commit);variant=name;routeTotals[name]={};outputs[name]={};
+  for(const name of ['coldWire200','warmWire304','coldWire304','warmRss200','warmRss304','coldRss304']){
+   if(name.startsWith('cold'))route.clear();
+   const asset=name.includes('Wire')?'wire.json':'rss.xml',tag=name.endsWith('304')?outputs[variant][asset].tag:null;
+   const responseBytes=wirePhase=emptyBytes(),r=await route.get(asset,tag);
+   const body=await r.text(),afterBytes=wirePhase=emptyBytes(),callbacks=await route.drain();
+   assert.equal(r.status,tag?304:200);
+   if(!tag)outputs[variant][asset]={tag:r.headers.get('etag'),body};else{assert.equal(body,'');assert.equal(callbacks,0);}
+   routeTotals[variant][name]={response:responseBytes,after:afterBytes,callbacks};
+  }
+ }
+ assert.deepEqual(outputs.before,outputs.after);
+ for(const k of ['coldWire200','coldWire304','coldRss304'])assert.ok(routeTotals.after[k].response.dataRowBytes<routeTotals.before[k].response.dataRowBytes);
+ for(const k of ['warmWire304','warmRss304'])assert.equal(routeTotals.after[k].response.queries,0);
+ assert.ok(wireTotals.after.dataRowBytes<wireTotals.before.dataRowBytes);
  const work={before:[],after:[]};
  for(let i=0;i<8;i++)for(const v of i%2?['after','before']:['before','after']){
   const [s,p]=plans[v],j=(await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) '+s,p)).rows[0]['QUERY PLAN'][0];
   if(i)work[v].push({ms:j['Execution Time'],hits:j.Plan['Shared Hit Blocks'],reads:j.Plan['Shared Read Blocks']});
  }
  const median=a=>a.sort((x,y)=>x-y)[3],warm=Object.fromEntries(Object.entries(work).map(([v,s])=>[v,{medianMs:median(s.map(x=>x.ms)),medianSharedHits:median(s.map(x=>x.hits)),medianSharedReads:median(s.map(x=>x.reads))}]));
- console.log(JSON.stringify({firstPageWarmPgSevenSamples:warm,queriesAndApproximateJsonBytes:totals,pages:a.length,unfilteredRows:a.slice(0,-1).reduce((n,[p])=>n+p.entries.length,0),wireRssAndAppearanceInputsEqual:true}));
- }finally{delete globalThis.newsPool;}
+ console.log(JSON.stringify({exactPgWire:wireTotals,routeCacheFixture:routeTotals,firstPageWarmPgSevenSamples:warm,queriesAndApproximateJsonBytes:totals,pages:a.length,unfilteredRows:a.slice(0,-1).reduce((n,[p])=>n+p.entries.length,0),wireRssAndAppearanceInputsEqual:true}));
+ }finally{meter.close();client.release();delete globalThis.newsPool;}
 });
