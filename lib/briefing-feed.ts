@@ -93,7 +93,12 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  // Continue past any remaining malformed, rejected or untranslated documents until a real next post or EOF.
  const scanSize=64;
  while(entries.length<=pageSize){
-  const pick=` SELECT ${watch?'*':'id,cid,publication_time,translation_ready'},${stampSql} AS briefing_published_at FROM history
+  // Watch uses these fields for visibility, attribution, terms, Breaking and appearance
+  // timestamps. Drop the redundant context only when C collation proves exact equality.
+  const watchFields=`id,source_id,owner_id,kind,title,url,topic,tags,authors,publication,
+   excerpt,summary,CASE WHEN source_context COLLATE "C"=excerpt COLLATE "C" THEN NULL ELSE source_context END AS source_context,
+   published_at,fetched_at,date_basis,released_at,document,cid,briefing_drafted_at,publication_time,translation_ready`;
+  const pick=` SELECT ${watch?watchFields:'id,cid,publication_time,translation_ready'},${stampSql} AS briefing_published_at FROM history
    WHERE translation_ready AND publication_time<=$1 AND ($2::timestamptz IS NULL OR (publication_time,id)<($2,$3::text))
     ${sourceId?'AND source_id=$6':''}
     AND document#>>'{evidence,revision}' IS NOT NULL
