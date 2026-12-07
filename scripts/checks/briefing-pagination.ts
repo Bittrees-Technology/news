@@ -42,6 +42,19 @@ try{
  assert.deepEqual((await briefingBatch(null,null,snapshot,'watch','un-news')).entries,[]);
  assert.deepEqual((await briefingBatch(null,null,snapshot,'watch','bbc-world')).entries.map(row=>row.id),watch.entries.map(row=>row.id));
  assert.equal(watch.entries.find(i=>i.id===id(2))?.briefing_published_at,'2026-11-19T00:00:00.000002Z');
+ // A current hold must shadow an older archived revision. Equal evidence columns may
+ // be carried once, but distinct context must still participate in the exact review fingerprint.
+ await db.query("INSERT INTO briefing_versions VALUES($1,'past',$2,'2026-10-20')",[id(16),JSON.stringify(doc)]);
+ await db.query('UPDATE items SET source_context=excerpt WHERE id=$1',[id(16)]);
+ await db.query(`INSERT INTO quality_reviews SELECT 'briefing_semantics',i.id,'briefing_approved',${briefingFingerprintSql('i','s.document')},'2026-11-19'
+   FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1`,[id(16)]);
+ assert.ok((await briefingBatch(null,null,snapshot)).entries.some(r=>r.id===id(16)));
+ await db.query("UPDATE items SET source_context='New evidence' WHERE id=$1",[id(16)]);
+ assert.ok(!(await briefingBatch(null,null,snapshot)).entries.some(r=>r.id===id(16)));
+ await db.query('UPDATE items SET source_context=excerpt WHERE id=$1',[id(16)]);
+ await db.query("UPDATE quality_reviews SET category='briefing_rejected' WHERE artifact_id=$1",[id(16)]);
+ assert.ok(!(await briefingBatch(null,null,snapshot)).entries.some(r=>r.id===id(16)));
+ await db.query('DELETE FROM quality_reviews WHERE artifact_id=$1',[id(16)]);
  // Withdrawing the cursor item between requests must not break a previously issued link.
  await db.query('DELETE FROM story_documents WHERE item_id=$1',[id(10)]);
  const second=await briefingBatch(first.next,null,snapshot);
