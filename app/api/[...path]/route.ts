@@ -1,17 +1,18 @@
 import {after} from 'next/server';
 import {refreshSemanticIndex} from '@/lib/semantic-index';
 import {revalidateTag} from 'next/cache';
-import {api} from '@/lib/api';
+import {api,apiWithReviewReceipt} from '@/lib/api';
 export const dynamic='force-dynamic';
 export const maxDuration=300;
 const publicationChanges=new Set([
   '/api/editor/story/result','/api/editor/story/pinned','/api/editor/translation/result',
   '/api/staff/briefing-semantic-reviews','/api/staff/translation-reviews','/api/staff/coverage',
 ]);
-async function handle(...args:Parameters<typeof api>){
-  const response=await api(...args);
-  const path=new URL(args[0].url).pathname;
-  const published=args[0].method==='POST' && publicationChanges.has(path);
+async function handle(request:Request){
+  let reviewedItem:string|undefined;
+  const response=await apiWithReviewReceipt(request,id=>{reviewedItem=id;});
+  const path=new URL(request.url).pathname;
+  const published=request.method==='POST' && publicationChanges.has(path);
   if(response.ok && published){
     // Publication has committed. A cache outage must never prompt a duplicate write.
     try{revalidateTag('public-watch-desk',{expire:0});}
@@ -19,7 +20,13 @@ async function handle(...args:Parameters<typeof api>){
   }
   if(response.ok && (published||path==='/api/jobs/collect')){
     after(async()=>{
-      try{await refreshSemanticIndex();}
+      try{
+        // A busy lock leaves this revision pending for the normal bounded collector.
+        // Never start a second global batch for this review.
+        if(path==='/api/staff/briefing-semantic-reviews'){
+          if(reviewedItem)await refreshSemanticIndex([reviewedItem]);
+        }else await refreshSemanticIndex();
+      }
       catch{console.warn('Semantic index refresh deferred');}
     });
   }
