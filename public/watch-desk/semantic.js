@@ -18,15 +18,17 @@ export function archiveWordMap(container, source, period) {
   const graph=document.getElementById('archive-network');
   const caption=document.getElementById('archive-caption');
   let chosen=false, overviewBusy=false, overviewAt=0, graphSignature='', overview;
-  function drawGraph(root,connections){
-    const nearby=connections.slice(0,6);
-    const signature=JSON.stringify([root?.key,root?.label,root?.reports,nearby.map(e=>[e.key,e.label,e.reports,e.group])]);
+  function drawGraph(root,connections,pairConnections){
+    const nearby=connections.slice(0,10);
+    const pairs=Array.isArray(pairConnections)?pairConnections:[];
+    const signature=JSON.stringify([root?.key,root?.label,root?.reports,nearby.map(e=>[e.key,e.label,e.reports,e.group]),pairs]);
     if(signature===graphSignature)return;
     graphSignature=signature;
     if(!root){clearBubbleMap(graph);return;}
-    drawBubbleMap(graph,{label:root.label,count:root.reports,open:()=>select(root.key)},
-      nearby.map(entry=>({label:entry.label,count:entry.reports,group:entry.group||'Related terms',
-        open:()=>select(entry.key),openLink:()=>select(root.key,entry.key)})));
+    drawBubbleMap(graph,{label:root.label,count:root.reports,term:root.key,open:()=>select(root.key)},
+      nearby.map(entry=>({label:entry.label,count:entry.reports,term:entry.key,group:entry.group||'Related terms',
+        open:()=>select(entry.key),openLink:()=>select(root.key,entry.key)})),
+      {dense:true,pairs,openPair:(left,right)=>select(left,right)});
   }
   async function loadOverview(){
     if(overviewBusy)return;
@@ -40,7 +42,7 @@ export function archiveWordMap(container, source, period) {
         (data.focus&&!data.ready?' Indexing is in progress.':''));
       caption.replaceChildren(document.createTextNode(data.coverage.words.toLocaleString()+' terms across '+
         data.coverage.briefings.toLocaleString()+' indexed briefings'+(source?' from this source':'')+'.'),counted);
-      if(!chosen)drawGraph(data.focus,data.connections);
+      if(!chosen)drawGraph(data.focus,data.connections,data.pairConnections);
       if(suggestions){
         suggestions.hidden=!data.focus||!data.connections.length;
         if(!suggestions.hidden){
@@ -76,7 +78,7 @@ export function archiveWordMap(container, source, period) {
       if(data.nextTerm)parts.push(button('Next words',()=>{after=data.nextTerm;void refresh(true);}));
       if(after)parts.push(button('First words',()=>{after='';void refresh(true);}));
     }else if(data.terms.length){
-      const row=data.terms[0];chosen=true;drawGraph(row,data.connections);
+      const row=data.terms[0];chosen=true;drawGraph(row,data.connections,data.pairConnections);
       const actions=node('div','');actions.className='result-actions';
       actions.append(button('Back to map',backToMap),button(browseState?.query?'Back to search results':'Browse words',backToWords));
       const connection=data.connections.find(link=>link.key===related);
@@ -122,7 +124,7 @@ export function archiveWordMap(container, source, period) {
       if(data.aliases.length)metrics.append(node('p','Also reported as '+data.aliases.join(', ')+'.'));
       parts.push(metrics);
     }else{
-      chosen=false;drawGraph(overview?.focus,overview?.connections||[]);
+      chosen=false;drawGraph(overview?.focus,overview?.connections||[],overview?.pairConnections);
       parts.push(button('Back to map',backToMap),button('Browse words',backToWords));
     }
     results.replaceChildren(...parts);
@@ -165,19 +167,19 @@ export function archiveWordMap(container, source, period) {
   function backToWords(){
     const saved=browseState;browseState=null;
     term='';related='';before='';after=saved?.after||'';recent=saved?.recent||false;search.value=saved?.query||'';
-    chosen=false;if(overview)drawGraph(overview.focus,overview.connections);
+    chosen=false;if(overview)drawGraph(overview.focus,overview.connections,overview.pairConnections);
     summary.textContent='Browse words';results.replaceChildren();reveal(search);void refresh(true);
   }
   function select(key,neighbor=''){
     chosen=!!key;
-    if(!key&&overview)drawGraph(overview.focus,overview.connections);
+    if(!key&&overview)drawGraph(overview.focus,overview.connections,overview.pairConnections);
     clearTimeout(timer);timer=null;term=key;related=neighbor;after='';before='';recent=false;search.value='';container.open=true;
     summary.textContent=key?'Briefing details':'Browse words';reveal(summary);
     results.replaceChildren();status.textContent='Loading…';void refresh(true);
   }
   search.oninput=()=>{
     browseState=null;summary.textContent='Browse words';
-    chosen=false;if(overview)drawGraph(overview.focus,overview.connections);
+    chosen=false;if(overview)drawGraph(overview.focus,overview.connections,overview.pairConnections);
     controller?.abort();controller=null;term='';related='';after='';before='';recent=false;container.open=true;results.replaceChildren();status.textContent='Searching…';
     clearTimeout(timer);timer=null;
     if(search.value.trim().length===1){status.textContent='Enter at least two characters.';return;}
