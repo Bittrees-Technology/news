@@ -54,9 +54,9 @@ try{
  const map=await semanticMap(null,'','settler attacks','churches');
  assert.equal(map.terms[0].reports,4);assert.equal(map.terms[0].recent,2);assert.equal(map.terms[0].publishers,3);
  assert.equal(map.terms[0].baseline,.14);assert.equal(map.evidence.length,4);assert.ok(map.ready);
- assert.equal(map.connections.find(x=>x.key==='churches').relation,'mentioned together');
- assert.equal(map.connections.find(x=>x.key==='churches').group,'Religion');
- assert.equal(map.connections.find(x=>x.key==='public safety').relation,'broader topic');
+ assert.equal(map.connections.find(x=>x.key==='churches')?.relation,'mentioned together');
+ assert.equal(map.connections.find(x=>x.key==='churches')?.group,'Religion');
+ assert.equal(map.connections.find(x=>x.key==='public safety')?.relation,'broader topic');
  assert.equal((await semanticMap(null,'eu','','')).terms.some(x=>x.key==='european union'),true);
  assert.deepEqual((await semanticMap(null,'','European Union','')).aliases,['EU']);
  assert.equal((await semanticMap('france24','','settler attacks','churches')).evidence.length,1);
@@ -66,7 +66,7 @@ try{
  await db.query("UPDATE news_semantic_documents SET published_at=now()-interval '72 hours'+interval '1 minute' WHERE item_id=$1",[id(3)]);
  const inside=await rolling();
  assert.equal(inside.terms[0].reports,3);assert.equal(inside.terms[0].baseline,.5);
- assert.equal(inside.connections.find(c=>c.key==='churches').reports,3);
+ assert.equal(inside.connections.find(c=>c.key==='churches')?.reports,3);
  assert.deepEqual(new Set(inside.evidence.map(e=>e.id)),new Set([id(1),id(2),id(3)]));
  assert.equal((await semanticCoverage(null,'72h')).briefings,3);
  assert.equal((await semanticCoverage('france24','72h')).briefings,1);
@@ -128,13 +128,38 @@ try{
    JSON.stringify({focus:['focus','title'],'class 0':['class 0','title'],plain:['plain','title']})]);
  const full=await semanticMap(null,'','focus','class 0');
  const preview=await semanticMap(null,'','focus','','','',false,true);
- assert.deepEqual(preview.connections,full.connections.slice(0,6));
+ assert.deepEqual(preview.connections,full.connections.slice(0,10));
  assert.equal(full.connections.length,24);
  assert.ok(full.connections.every(row=>row.key!=='plain'));
  assert.equal(full.connections.find(row=>row.key==='class 0')?.reports,2);
  assert.equal(full.evidence.length,2);
  await db.query("UPDATE news_semantic_documents SET terms=terms-'class 23' WHERE item_id=$1",[id(10)]);
  assert.equal((await semanticMap(null,'','focus','')).connections.find(row=>row.key==='plain')?.reports,2);
+ // Secondary edges require shared, visible evidence from at least two
+ // distinct origins and distinct copies, not just two labels on the same map.
+ const tag=(label:string)=>({label,kind:'subject'});
+ const secondary=[
+   [10,'independent-a','copy-a',['cross alpha','cross beta','cross repeat']],
+   [11,'independent-b','copy-b',['cross alpha','cross beta','cross solo']],
+   [12,'independent-c','copy-a',['cross alpha','cross repeat']],
+   [13,'independent-d','copy-c',['cross outside']],
+ ] as const;
+ for(const [n,origin,copy,names] of secondary){
+  const tags=Object.fromEntries(['range focus',...names].map(label=>[label,tag(label)]));
+  await db.query("UPDATE news_semantic_documents SET terms=$2,origin=$3,copy_key=$4,published_at=now()-CASE WHEN $5::boolean THEN interval '73 hours' ELSE interval '1 minute' END WHERE item_id=$1",
+   [id(n),JSON.stringify(tags),origin,copy,n===13]);
+ }
+ const linked=()=>semanticMap(null,'','range focus','','','',false,true,'72h');
+ const pair=(d:Awaited<ReturnType<typeof linked>>,left:string,right:string)=>d.pairConnections.find(e=>e.left===left&&e.right===right);
+ const cluster=await linked();
+ assert.deepEqual(pair(cluster,'cross alpha','cross beta'),{left:'cross alpha',right:'cross beta',reports:2,origins:2});
+ assert.equal(pair(cluster,'cross alpha','cross repeat'),undefined); // replay of the same copy
+ assert.equal(pair(cluster,'cross alpha','cross solo'),undefined); // only one report
+ assert.ok(!cluster.connections.some(row=>row.key==='cross outside'));
+ assert.ok(cluster.pairConnections.length<=20);
+ // A changed source drops the stale occurrence before the asynchronous indexer runs.
+ await db.query("UPDATE items SET title='New exact source revision' WHERE id=$1",[id(11)]);
+ assert.equal(pair(await linked(),'cross alpha','cross beta'),undefined);
  console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
 }finally{
  await db.end();

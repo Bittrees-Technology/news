@@ -31,7 +31,7 @@ export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}
       if(params.get('view')==='map'){
         const {focus,...coverage}=await (window==='72h'?recentCoverage:archiveCoverage)(sourceId,window);
         const data=focus?await semanticMap(sourceId,'',focus,'','','',false,true,window):null;
-        return Response.json({window,coverage,focus:data?.terms[0]??null,connections:data?.connections??[],ready:data?.ready??false},
+        return Response.json({window,coverage,focus:data?.terms[0]??null,connections:data?.connections??[],pairConnections:data?.pairConnections??[],ready:data?.ready??false},
           {headers:{'Cache-Control':'no-store'}});
       }
       const [search,term,related,after,before]=['q','term','related','after','before'].map(k=>(params.get(k)||'').trim());
