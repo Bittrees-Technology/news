@@ -125,7 +125,9 @@ async function body(r: Request) {
     throw new HttpError(400, "Invalid request.");
   }
 }
-export async function api(r: Request) {
+export function api(r: Request) {return apiWithReviewReceipt(r);}
+// Optional route-local receipt. No caller-supplied ID or response payload controls indexing.
+export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:string)=>void) {
   try {
     const url = new URL(r.url),
       path = url.pathname.replace(/^\/api\//, ""),
@@ -424,7 +426,11 @@ export async function api(r: Request) {
     if(path === "staff/briefing-semantic-reviews") {
       requireScores(a!.role);
       if(method === "GET") return json(await briefingSemanticReviewQueue());
-      if(method === "POST") return json(await reviewBriefingSemantics(a!.id,await body(r)));
+      if(method === "POST"){
+        const {ok,itemId}=await reviewBriefingSemantics(a!.id,await body(r));
+        committedReview?.(itemId); // tx has committed the fingerprint-checked decision and audit row.
+        return json({ok});
+      }
     }
     if(path === "staff/translation-reviews") {
       requireScores(a!.role);
