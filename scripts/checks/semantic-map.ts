@@ -1,3 +1,4 @@
+import {reviewRefreshFixture} from './semantic-review-refresh.mjs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {Pool} from 'pg';
@@ -135,6 +136,7 @@ try{
  assert.equal(full.evidence.length,2);
  await db.query("UPDATE news_semantic_documents SET terms=terms-'class 23' WHERE item_id=$1",[id(10)]);
  assert.equal((await semanticMap(null,'','focus','')).connections.find(row=>row.key==='plain')?.reports,2);
+ await reviewRefreshFixture({db,add,id});
  console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
 }finally{
  await db.end();
