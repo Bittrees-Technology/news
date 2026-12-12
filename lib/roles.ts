@@ -11,11 +11,13 @@ export const roles = [
 export type NewsRole = (typeof roles)[number];
 export { canScores, canReview, canManageAccess, canApprove } from "./permissions";
 import { canScores } from "./permissions";
-export function roleFromSharedActions(actions: string[]): NewsRole {
-  return [...roles].reverse().find(role =>
-    actions.includes('role.' + role.replaceAll('_', '-')) ||
-    (role === 'admin' && actions.includes('project.admin'))
-  ) || 'member';
+export function roleFromSharedActions(actions: readonly string[]): NewsRole {
+  // Only an explicit Superadmin action carries staff access management.
+  if (actions.includes("role.super-admin")) return "super_admin";
+  if (actions.includes("project.admin") || actions.includes("role.admin")) return "admin";
+  if (actions.includes("role.editor")) return "editor";
+  if (actions.includes("role.moderator")) return "moderator";
+  return "member";
 }
 export async function roleForAccount(id?: string,authenticatedWallet:string|null=null): Promise<NewsRole> {
   if (!id) return "member";
