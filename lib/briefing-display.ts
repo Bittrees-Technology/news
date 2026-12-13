@@ -5,6 +5,13 @@ import {failedEvidence,cleanFailureText} from './feed-safeguards';
 import {prostStoryId,briefingSearchNote,correctProstDisplay} from './briefing-search-review';
 import {sourceIsEnglish,translationNumbersSupported,translationKey,translationStatus} from './translation';
 import {sourceEvidence,evidenceLabel} from './source-evidence';
+
+// The review fingerprint and source evidence both fall back to the excerpt.
+// Drop only byte-identical duplicate context, before sending rows to the reader.
+export const readerDisplayJoin=`CROSS JOIN LATERAL jsonb_populate_record(i,
+ CASE WHEN i.source_context COLLATE "C"=i.excerpt COLLATE "C"
+ THEN '{"source_context":null}'::jsonb ELSE '{}'::jsonb END) display`;
+
 export async function publishedBriefingEntries(items:any[],db?:Pick<import('pg').Pool,'query'>){
  return (await inspectBriefingEntries(items,db)).entries;
 }
