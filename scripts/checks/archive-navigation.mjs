@@ -26,7 +26,7 @@ async function bundles(baseline){
   });
  }}];
  const opts={bundle:true,plugins,write:false,logLevel:'silent',define:{'process.env.NODE_ENV':'"production"'},jsx:'automatic'};
- const result=await build({...opts,platform:'node',packages:'external',format:'cjs',stdin:{contents:`export {default as page, generateMetadata} from './app/briefings/[shortId]/page'; export {GET} from './app/api/briefings/route';`,resolveDir:cwd}});
+ const result=await build({...opts,platform:'node',packages:'external',format:'cjs',stdin:{contents:`export {default as page, generateMetadata} from './app/briefings/[shortId]/page'; export {GET} from './app/api/briefings/route'; export {default as selectedPage} from './app/briefings/page';`,resolveDir:cwd}});
  const mod={exports:{}};new Function('require','module','exports',result.outputFiles[0].text)(require,mod,mod.exports);
  const client=await build({...opts,platform:'browser',banner:{js:'var process={env:{NODE_ENV:"production"},browser:true};'},stdin:{contents:`import React from 'react';import {hydrateRoot} from 'react-dom/client';import {BriefingReader} from './components/briefing-reader';window.fixtureHydrate=props=>hydrateRoot(document.querySelector('#root'),React.createElement(BriefingReader,props));`,resolveDir:cwd}});
  return {api:mod.exports,js:client.outputFiles[0].text};
@@ -79,8 +79,10 @@ await withLocalReaderDatabase(async({db,url})=>{
    assert.equal(JSON.parse(kids.find(v=>v?.type==='script').props.dangerouslySetInnerHTML.__html).url,'https://news.bittrees.org/briefings/'+c.slice(-12));
    return {reader,queries:listings-before};
   }
-  async function tab(b,c,{one=false,responses=[]}={}){
-   const {reader,queries}=await render(b,c),props={...reader.props};
+  async function tab(b,c,{one=false,responses=[],story=false}={}){
+   const start=listings;
+   const reader=story?await b.api.selectedPage({searchParams:Promise.resolve({story:anchor})}):(await render(b,c)).reader;
+   const queries=listings-start,props={...reader.props};
    if(one)props.initial={...props.initial,entries:props.initial.entries.slice(0,1),next:props.initial.entries[0].briefing_published_at+'~'+props.initial.entries[0].id};
    const {createElement}=require('react'),html=renderToString(createElement(reader.type,props));
    const ctx=await browser.newContext({serviceWorkers:'block'}),p=await ctx.newPage(),requests=[],errors=[],other=[];
@@ -114,6 +116,16 @@ await withLocalReaderDatabase(async({db,url})=>{
    const single=await tab(old,historical,{one:true});const prefetched=single.p.waitForResponse(r=>r.url().includes('/api/briefings?'));await single.hydrate();await prefetched;
    assert.equal(single.requests.length,1);await single.close();metrics.baseline={archiveRenderListingQueries:b.queries,olderRows:b.props.initial.entries.length-1,oneItemHydrationRequests:single.requests.length};
   }
+  const selected=await tab(now,current,{story:true});
+  assert.equal(selected.queries,0);
+  assert.equal(selected.props.initial.entries.length,1);
+  assert.equal(selected.props.initial.selectedId,anchor);
+  await selected.hydrate();
+  assert.equal(selected.requests.length,0);
+  await selected.next.click();
+  await selected.p.getByText(title(13),{exact:true}).first().waitFor();
+  assert.equal(selected.requests.length,1);
+  await selected.close();
   const a=await tab(now,historical,{responses:['fail']});assert.equal(a.queries,0);assert.equal(a.props.initial.entries.length,1);
   assert.equal(await a.headline(),'Historical edition');await a.hydrate();assert.equal(a.requests.length,0);
   assert.equal(await a.headline(),'Historical edition');assert.equal(new URL(a.p.url()).pathname,'/briefings/'+historical.slice(-12));

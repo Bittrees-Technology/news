@@ -9,7 +9,7 @@ import {BriefingLinks} from './briefing-links';
 import {StoryContent} from './story-content';
 import {loadReading,writeReading,watchReading,type ReadingState} from '@/lib/reading-sync';
 type Batch={entries:any[];next:string|null;snapshot:string;selectedId?:string};
-export function BriefingReader({initial,archiveBefore}:{initial:Batch;archiveBefore?:string}){
+export function BriefingReader({initial,archiveBefore=initial.selectedId?initial.next??undefined:undefined}:{initial:Batch;archiveBefore?:string}){
  const [reviewAllowed,setReviewAllowed]=useState(false);
  const [flagNote,setFlagNote]=useState('');const flagDialog=useRef<HTMLDialogElement>(null);
  const [flagged,setFlagged]=useState(false),[flagReady,setFlagReady]=useState(false),[flagBusy,setFlagBusy]=useState(false);

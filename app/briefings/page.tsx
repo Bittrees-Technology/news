@@ -4,18 +4,19 @@ import {briefingPath} from '@/lib/briefing-links';
 import {briefingMetadata} from '@/lib/briefing-seo';
 import {cache} from 'react';
 import {notFound} from 'next/navigation';
-import {briefingBatch} from '@/lib/briefing-feed';
+import {briefingBatch,latestReader} from '@/lib/briefing-feed';
 import {BriefingReader} from '@/components/briefing-reader';
 import {pageMetadata} from '@/lib/seo';
 export const dynamic='force-dynamic';
 
-const batchFor=cache((before:string|null,story:string|null,snapshot?:string)=>briefingBatch(before,story,snapshot));
+const batchFor=cache((before:string|null,story:string|null,snapshot?:string)=>
+ !before&&!story&&!snapshot?latestReader():briefingBatch(before,story,snapshot));
 export async function generateMetadata({searchParams}:{searchParams:Promise<{story?:string;before?:string;snapshot?:string}>}){
  const {story,before}=await searchParams;
  if(before&&!validBriefingCursor(before))return {title:"Briefing unavailable",robots:{index:false}};
  if(story){
   const id=story;if(!briefingItemId(id))return {title:'Briefing unavailable',robots:{index:false}};
-  const batch=await batchFor(null,id);const item=batch.entries.find(item=>item.id===id);
+  const batch=await batchFor(null,id,undefined);const item=batch.entries.find(item=>item.id===id);
   return item?briefingMetadata(item,briefingPath(item)):{title:'Briefing unavailable',robots:{index:false}};
  }
  return pageMetadata('Briefings','Read TBN briefings from all public sources in publication order.',before?'/briefings?before='+before:'/briefings');

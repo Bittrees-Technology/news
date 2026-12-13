@@ -35,7 +35,7 @@ await withLocalReaderDatabase(async({db,url})=>{
   },release(discard){leased--;c.release(discard);}};
  }};
  try{
-  await w.query(`CREATE TABLE items(id text PRIMARY KEY,source_id text,kind text,title text,excerpt text,summary text,source_context text,url text,published_at timestamptz,fetched_at timestamptz,owner_id uuid);
+  await w.query(`CREATE TABLE items(id text PRIMARY KEY,source_id text,kind text,title text,excerpt text,summary text,source_context text,url text,published_at timestamptz,fetched_at timestamptz,owner_id uuid,topic text,tags text[],authors text[],publication text,date_basis text,released_at timestamptz);
    CREATE TABLE story_documents(item_id text PRIMARY KEY,document jsonb,cid text,generated_at timestamptz,pinned_at timestamptz);
    CREATE TABLE briefing_versions(short_id text PRIMARY KEY,item_id text,cid text UNIQUE,document jsonb,created_at timestamptz);
    CREATE TABLE quality_reviews(task text,artifact_id text,category text,note text,reviewed_at timestamptz,PRIMARY KEY(task,artifact_id));
@@ -54,7 +54,9 @@ await withLocalReaderDatabase(async({db,url})=>{
      ON CONFLICT(task,artifact_id) DO UPDATE SET category=excluded.category,note=excluded.note`,[exactCid,at]);
    await w.query("UPDATE quality_reviews SET category='translation_approved',note=$2 WHERE artifact_id=$1",[key,translationNote]);
   }
+  const watch=async()=>(await briefingBatch(null,null,snap,'watch')).entries[0];
   const ways=[
+   ['watch',cid,watch],
    ['history',cid,async()=>(await briefingBatch(null,null,snap)).entries[0]],
    ['selected',cid,async()=>(await briefingBatch(null,id,snap)).entries[0]],
    ['archive-12',older,()=>briefingVersion(older.slice(-12))],
@@ -87,6 +89,9 @@ await withLocalReaderDatabase(async({db,url})=>{
   hook=async sql=>{if(sql.includes('jsonb_to_recordset'))throw Error('fixture review failure');};
   await assert.rejects(briefingBatch(null,null,snap),/fixture review failure/);assert.equal(leased,0);
   hook=async()=>{};assert.equal((await briefingBatch(null,null,snap)).entries[0].cid,cid);
-  console.log('PASS: history, selected story and both archived aliases bind exact briefing, approval and translation to one read-only snapshot; fresh revocations, private rows, errors and connection release verified.');
+  hook=async sql=>{if(sql.startsWith('FETCH'))throw Error('fixture fetch failure');};
+  await assert.rejects(watch(),/fixture fetch failure/);assert.equal(leased,0);
+  hook=async()=>{};assert.equal((await watch()).cid,cid);assert.equal(leased,0);
+  console.log('PASS: Watch, history, selected story and both archived aliases bind exact briefing, approval and translation to one read-only snapshot; fresh revocations, private rows, errors and connection release verified.');
  }finally{w.release();delete globalThis.newsPool;}
 });

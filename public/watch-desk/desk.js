@@ -244,8 +244,8 @@ import {joinBands} from './archive.js';
       if(control?.getClientRects().length)control.focus({preventScroll:true});
     }
   }
-  function resume(){paused=false;heldIds.clear();render(true);}
-  byId('pause').onclick=()=>{if(paused)resume();else{heldIds=new Set(visible.map(row=>row.id));paused=true;showStatus();}};
+  function resume(){paused=false;heldIds.clear();render(true);clearTimeout(timeout);void refresh();}
+  byId('pause').onclick=()=>{if(paused)resume();else{heldIds=new Set(visible.map(row=>row.id));paused=true;showStatus();if(!busy)schedule();}};
   byId('catchup').onclick=resume;byId('clear').onclick=()=>{selected='';render();};
   byId('clear-wire').onclick=()=>{selected='';render();byId('wire-heading').focus({preventScroll:true});};
   byId('expand-map').onclick=()=>{
@@ -290,7 +290,13 @@ import {joinBands} from './archive.js';
       }
     }lastScroll=y;
   },{passive:true});
-  function schedule(){clearTimeout(timeout);if(!document.hidden)timeout=setTimeout(refresh,failures?Math.min(60000,4000*2**Math.min(4,failures)):4000);}
+  function schedule(){
+    clearTimeout(timeout);
+    if(document.hidden)return;
+    // Keep live updates fast. Paused readers only need the catch-up count.
+    const backoff=failures?Math.min(60000,4000*2**Math.min(4,failures)):0;
+    timeout=setTimeout(refresh,Math.max(backoff,paused?30000:4000));
+  }
   async function refresh(){
     if(busy||document.hidden)return;
     busy=true;
