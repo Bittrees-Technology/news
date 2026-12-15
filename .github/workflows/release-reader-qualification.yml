@@ -2,7 +2,28 @@ name: Dormant release reader HTTP qualification
 on:
   pull_request:
     paths:
-      - scripts/qualification/release-reader-http.mjs
+      - 'scripts/qualification/**'
+      - 'proxy.ts'
+      - 'app/briefings/**'
+      - 'app/layout.tsx'
+      - 'app/globals.css'
+      - 'app/sitemap.ts'
+      - 'app/api/**'
+      - 'components/**'
+      - 'lib/briefing-*.ts'
+      - 'lib/browser-api.ts'
+      - 'lib/auth.ts'
+      - 'lib/roles.ts'
+      - 'lib/active-role.ts'
+      - 'lib/ecosystem-client.mjs'
+      - 'lib/db.ts'
+      - 'lib/seo.ts'
+      - 'shared/sso/**'
+      - 'next.config.*'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'tests/briefing-*.ts'
       - .github/workflows/release-reader-qualification.yml
 permissions:
   contents: read
