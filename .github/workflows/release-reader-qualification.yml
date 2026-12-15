@@ -1,0 +1,25 @@
+name: Dormant release reader HTTP qualification
+on:
+  pull_request:
+    paths:
+      - scripts/qualification/release-reader-http.mjs
+      - .github/workflows/release-reader-qualification.yml
+permissions:
+  contents: read
+concurrency:
+  group: release-reader-http-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  synthetic-http:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Actual Next HTTP and synthetic approved Briefings sitemap (no production bindings)
+        run: node scripts/qualification/release-reader-http.mjs
