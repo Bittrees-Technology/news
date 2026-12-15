@@ -63,4 +63,13 @@ export const dynamic='force-dynamic';export async function GET(){try{const befor
  const events=(await fs.readFile(metricsFile,'utf8')).split('\n').filter(Boolean).map(line=>JSON.parse(line));report.seams=Object.fromEntries(['authority','file','backingFile','byteCacheHit','session','sql','appearance','afterPreflightRace','finalDecisionRace'].map(type=>[type,events.filter(e=>e.type===type).length]));report.sourceEvents=events;assert.equal(report.seams.sql,0);if(browser.passed)assert(report.seams.session>0,'Real Header/session hydration not observed');
  report.acceptance=report.gates.every(g=>g.pass)?'HTTP and anonymous browser fixture gates passed; native-auth and production fencing pending':'HOLD: inspect individual HTTP/browser gates and blockers';
  console.log('NEWS_HTTP_QUALIFICATION '+JSON.stringify(report));if(report.gates.some(g=>!g.pass))process.exitCode=1;
-}finally{if(server){server.kill('SIGTERM');await new Promise(r=>{server.once('exit',r);setTimeout(r,3000);});}await fs.rm(tmp,{recursive:true,force:true});}
+}finally{
+ // A process exit can precede its stdio/child shutdown and final Next cache writes.
+ // Wait for close, bound shutdown, then retry only this disposable fixture removal.
+ if(server&&server.exitCode===null&&server.signalCode===null){
+  const closed=new Promise(resolve=>server.once('close',resolve));
+  const wait=async ms=>{let timer;try{return await Promise.race([closed.then(()=>true),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),ms);})]);}finally{clearTimeout(timer);}};
+  server.kill('SIGTERM');if(!await wait(3000)){server.kill('SIGKILL');if(!await wait(1000))throw Error('Fixture server did not close; directory retained');}
+ }
+ await fs.rm(tmp,{recursive:true,force:true,maxRetries:4,retryDelay:200});
+}
