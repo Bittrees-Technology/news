@@ -18,7 +18,7 @@ export const state=()=>JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)},'
 export const shortId=f.shortId;
 function sync(){const s=state();f.state.withheld=s.withdrawn;if(s.generation!==generation){generation=s.generation;f.state.epoch=generation;f.publish();}return s;}
 f.dependency.transport.current=async(...args:Parameters<typeof current>)=>{if(sync().outage)throw Error('SYNTHETIC AUTHORITY UNAVAILABLE');return current(...args);};
-f.dependency.transport.pinnedFile=async(...args:Parameters<typeof pinned>)=>{if(sync().outage)throw Error('SYNTHETIC PIN UNAVAILABLE');return pinned(...args);};
+f.dependency.transport.pinnedFile=async(...args:Parameters<typeof pinned>)=>{if(sync().outage||state().replicaOutage)throw Error('SYNTHETIC PIN UNAVAILABLE');return pinned(...args);};
 export function briefingReleaseDependency(){sync();return f.dependency;}
 `);
  await write('state.json',JSON.stringify({generation:1,withdrawn:false,outage:false}));
@@ -38,11 +38,12 @@ export const dynamic='force-dynamic';export async function GET(){try{const befor
  for(let n=0;n<100;n++){try{const r=await fetch(origin+'/qualification/identity');if(r.ok){identity=await r.json();break;}}catch{}await new Promise(r=>setTimeout(r,200));}
  if(!identity)throw Error('Fixture did not start: '+errors);
  const slug=identity.shortId;
- async function observe(lane,config,agent){await fs.writeFile(stateFile,JSON.stringify(config));const r=await fetch(origin+'/briefings/'+slug,{headers:{'User-Agent':agent},redirect:'manual'}),body=await r.text();const result={lane,agent,status:r.status,noStore:/no-store/.test(r.headers.get('cache-control')||''),noindex:/noindex/.test(body),canonical:body.includes('https://news.bittrees.org/briefings/'+slug),syntheticTitle:body.includes('Synthetic approved English briefing')};report.results.push({...result,phase:config.phase});return result;}
+ async function observe(lane,config,agent){await fs.writeFile(stateFile,JSON.stringify(config));const r=await fetch(origin+'/briefings/'+slug,{headers:{'User-Agent':agent},redirect:'manual'}),body=await r.text();const result={lane,agent,status:r.status,retryAfter:r.headers.get('retry-after'),noStore:/no-store/.test(r.headers.get('cache-control')||''),noindex:/noindex/.test(body),canonical:body.includes('https://news.bittrees.org/briefings/'+slug),syntheticTitle:body.includes('Synthetic approved English briefing')};report.results.push({...result,phase:config.phase});return result;}
  for(const agent of ['Mozilla/5.0 qualification','Googlebot'])for(const phase of ['cold','warm']){
   const ready=await observe('ready',{generation:1,withdrawn:false,outage:false,phase},agent);assert.equal(ready.status,200);assert(ready.canonical&&ready.syntheticTitle);
   const held=await observe('known-withheld',{generation:2,withdrawn:true,outage:false,phase},agent);report.gates.push({lane:'withheld',agent,phase,pass:[404,410].includes(held.status)&&held.noStore&&!held.syntheticTitle});
-  const unavailable=await observe('temporary-loss',{generation:3,withdrawn:false,outage:true,phase},agent);report.gates.push({lane:'temporary-loss-must-be-503',agent,phase,pass:unavailable.status===503&&unavailable.noStore&&!unavailable.syntheticTitle});
+  const unavailable=await observe('temporary-loss',{generation:3,withdrawn:false,outage:true,phase},agent);report.gates.push({lane:'temporary-loss-must-be-503',agent,phase,pass:unavailable.status===503&&unavailable.retryAfter==='10'&&unavailable.noStore&&!unavailable.syntheticTitle});
+  const replica=await observe('replica-loss',{generation:3,withdrawn:false,outage:false,replicaOutage:true,phase},agent);report.gates.push({lane:'replica-loss-must-be-503',agent,phase,pass:replica.status===503&&replica.retryAfter==='10'&&replica.noStore&&!replica.syntheticTitle});
   for(const [lane,config,expected]of [['ready',{generation:4,withdrawn:false,outage:false},1],['withdrawn',{generation:5,withdrawn:true,outage:false},0],['outage',{generation:6,withdrawn:false,outage:true},null]]){
    await fs.writeFile(stateFile,JSON.stringify(config));const r=await fetch(origin+'/qualification/briefings-sitemap.xml',{headers:{'User-Agent':agent}}),body=await r.text(),urls=[...body.matchAll(/<loc>(.*?)<\/loc>/g)].map(m=>m[1]);report.results.push({lane:'sitemap-'+lane,agent,status:r.status,urls,count:urls.length,noStore:/no-store/.test(r.headers.get('cache-control')||'')});assert.equal(r.status,expected===null?503:200);assert.equal(urls.length,expected??0);if(expected===1)assert.deepEqual(urls,['https://news.bittrees.org/briefings/'+slug]);
   }
