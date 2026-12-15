@@ -124,3 +124,22 @@ branch `feat/anonymous-briefing-release-reader`. Other branches and the existing
 crons are unchanged. This source guard allows code review without a Preview
 deployment. It is not a production feature flag or evidence of Preview isolation.
 No merge or manual deployment is authorized by this pilot.
+
+## Pre-header status gate
+
+The default-off anonymous permalink pilot also runs a Node proxy gate before Next
+starts a loading stream. It validates the exact pinned projection and reconfirms
+current authority: known withheld returns actual 404/no-store; missing authority,
+invalid bytes or dependency loss returns actual 503/no-store with Retry-After.
+Native-cookie, Feed-host and flag-off requests retain the existing paths. Client
+headers are not accepted as approval. No SQL fallback or appearance write is used
+by the gate. The page retains all of its own verification checks.
+
+This adds three current-authority calls and a manifest/body read to the normal
+metadata/page source envelope (seven current calls and two of each file without
+adapter cache sharing). No cost reduction is claimed. A later source or runtime
+failure after a successful gate can still occur during page rendering; the gate
+does not install a cross-runtime serving lease or buffer the entire Next response.
+Production activation still requires the serving-time withdrawal fence and real
+browser/RSC race qualification. Do not equate passing cold/warm status cases with
+that missing authority. No guard is enabled on the deployed site by this change.
