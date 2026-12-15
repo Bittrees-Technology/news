@@ -143,3 +143,33 @@ does not install a cross-runtime serving lease or buffer the entire Next respons
 Production activation still requires the serving-time withdrawal fence and real
 browser/RSC race qualification. Do not equate passing cold/warm status cases with
 that missing authority. No guard is enabled on the deployed site by this change.
+
+
+## Unmounted final-response design spike
+
+`lib/briefing-final-response.ts` is an explicit, default-disabled responder, not
+an application route or replacement for the existing permalink. It verifies and
+buffers the complete anonymous HTML representation, then reconfirms the exact
+current release before constructing a non-streaming Response. Known withheld is
+404; an authority change, missing replica or failed verification is retryable
+503. Both are no-store and return no approved briefing bytes. HEAD has the same
+status decision with no body. No source body SQL, timing callback or fallback is
+used. The CI-only `/qualification/final/[shortId]` route exercises the real Next
+HTTP adapter with synthetic data; it is never added to the application.
+
+This alternative deliberately rejects RSC, router prefetch/state, component
+Accept and native-session requests before release reads. It renders a static
+public document, with canonical CID link, attribution, source, key points,
+context and limitations; it omits the current Header, hydration, save/read
+controls and interactive Next. Supporting those features or routing canonical
+requests here requires a separate design and review. Stock streaming pages
+still cannot change an already committed 200 into 503 after the preflight;
+their late-race observations remain a release hold, not superseded proof.
+
+The final confirmation is the linearization decision in the disposable fixture:
+no asynchronous rendering or dependency work follows it. A genuine production
+source must still implement serving-time fencing/current withdrawal authority;
+this function does not atomically couple an external source transaction to a
+network socket or recall bytes already delivered. No signature/lease or TTL
+alone supplies that missing guarantee. Production identity, independent replica,
+withdrawal fencing and interactive route parity remain unverified and unmounted.
