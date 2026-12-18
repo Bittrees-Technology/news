@@ -25,5 +25,10 @@
       "path": "/api/jobs/personal",
       "schedule": "*/15 * * * *"
     }
-  ]
+  ],
+  "git": {
+    "deploymentEnabled": {
+      "perf/health-edition-metadata": false
+    }
+  }
 }
