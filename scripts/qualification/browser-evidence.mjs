@@ -18,3 +18,15 @@ export function assessRequests(rows){
  return {passed:evidence.length>0&&evidence.every(r=>r.clean),evidence,unknown:evidence.filter(r=>!r.clean&&!r.markerSeen),markers:evidence.filter(r=>r.markerSeen)};
 }
 export function publicEvidence(row){return Object.fromEntries(Object.entries(row).filter(([key])=>!['captureTail','streamPending','streamSetup'].includes(key)));}
+// Passive CDP storage only: no Fetch interception or delivery/header mutations.
+export async function configureCapture(call,requested){
+ const result={requested,commandAccepted:false};await call('Network.enable');
+ if(!requested)return result;
+ const limits={maxTotalBufferSize:8388608,maxResourceBufferSize:1048576};
+ try{await call('Network.configureDurableMessages',limits);result.commandAccepted=true;result.method='configureDurableMessages';}
+ catch(error){result.configureError={code:error.code,message:error.message.slice(0,200)};
+  try{await call('Network.enable',{...limits,enableDurableMessages:true});result.commandAccepted=true;result.method='legacy-enable-parameter';}
+  catch(fallback){result.error={code:fallback.code,message:fallback.message.slice(0,200)};}
+ }
+ return result;
+}
