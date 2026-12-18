@@ -1,0 +1,15 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {appendCapture,captureBody,cleanFailure,assessRequests,approvedMarker} from './browser-evidence.mjs';
+const row=()=>({requestId:'synthetic-1',requestPhase:'expired-authority-resume',status:503,terminal:'finished'});
+test('captured clean 503 is accepted',()=>{const r=row();captureBody(r,Buffer.from('Unavailable'));assert(cleanFailure(r,503));assert(assessRequests([r]).passed);});
+test('unreadable 503 fails closed',()=>{const r={...row(),bodyUnavailable:true};assert(!cleanFailure(r,503));assert.equal(assessRequests([r]).unknown.length,1);});
+test('missing terminal capture is unknown even with a clean body',()=>{const r=row();delete r.terminal;captureBody(r,Buffer.from('Unavailable'));assert(!cleanFailure(r,503));assert.equal(assessRequests([r]).unknown[0].terminal,'unknown');});
+test('canceled request and missing response cannot count as clean',()=>{for(const r of [{...row(),terminal:'canceled'},{...row(),status:undefined}]){captureBody(r,Buffer.from('Unavailable'));assert(!cleanFailure(r,503));}});
+test('marker split across stream chunks is detected',()=>{const r=row(),bytes=Buffer.from(approvedMarker);appendCapture(r,bytes.subarray(0,9));appendCapture(r,bytes.subarray(9,24));appendCapture(r,bytes.subarray(24));r.bodyCaptured=true;assert(r.markerSeen);assert(!cleanFailure(r,503));assert.equal(assessRequests([r]).markers.length,1);});
+test('cache is reported separately and never upgrades unknown evidence',()=>{const r={...row(),fromDiskCache:true};assert.equal(assessRequests([r]).evidence[0].delivery,'cache');assert(!assessRequests([r]).passed);});
+test('no observed expected requests is not a pass',()=>assert(!assessRequests([]).passed));
+import {configureCapture} from './browser-evidence.mjs';
+test('baseline capture preserves ordinary Network.enable',async()=>{const calls=[];const r=await configureCapture(async(...args)=>calls.push(args),false);assert.equal(r.commandAccepted,false);assert.deepEqual(calls,[['Network.enable']]);});
+test('durable storage is bounded and uses the dedicated command',async()=>{const calls=[];const r=await configureCapture(async(...args)=>calls.push(args),true);assert.equal(r.method,'configureDurableMessages');assert.equal(calls[1][1].maxTotalBufferSize,8388608);assert.equal(calls[1][1].maxResourceBufferSize,1048576);assert(calls.every(([name])=>name==='Network.enable'||name==='Network.configureDurableMessages'));});
+test('unsupported dedicated command records reason and tries legacy storage',async()=>{const calls=[];const r=await configureCapture(async(name,params)=>{calls.push(name);if(name==='Network.configureDurableMessages')throw Object.assign(Error('unsupported'),{code:-32601});},true);assert.equal(r.method,'legacy-enable-parameter');assert.equal(r.configureError.code,-32601);assert.equal(calls.length,3);});
+test('no supported storage does not create captured evidence',async()=>{const r=await configureCapture(async(name,params)=>{if(params)throw Error('unavailable');},true);assert.equal(r.commandAccepted,false);assert(r.error);assert(!cleanFailure({...row(),...r},503));});

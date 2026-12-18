@@ -1,0 +1,57 @@
+name: Dormant release reader HTTP qualification
+on:
+  pull_request:
+    paths:
+      - 'scripts/qualification/**'
+      - 'proxy.ts'
+      - 'app/briefings/**'
+      - 'app/layout.tsx'
+      - 'app/globals.css'
+      - 'app/sitemap.ts'
+      - 'app/api/**'
+      - 'components/**'
+      - 'lib/briefing-*.ts'
+      - 'lib/browser-api.ts'
+      - 'lib/auth.ts'
+      - 'lib/roles.ts'
+      - 'lib/active-role.ts'
+      - 'lib/ecosystem-client.mjs'
+      - 'lib/db.ts'
+      - 'lib/seo.ts'
+      - 'lib/reading-sync.ts'
+      - 'lib/feedback-sync.ts'
+      - 'lib/permissions.ts'
+      - 'lib/language-guard.ts'
+      - 'lib/story-documents.ts'
+      - 'lib/english-reader.ts'
+      - 'lib/source-evidence.ts'
+      - 'lib/translation*.ts'
+      - 'shared/ecosystem-authority.mjs'
+      - 'shared/sso/**'
+      - 'next.config.*'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'tests/briefing-*.ts'
+      - .github/workflows/release-reader-qualification.yml
+permissions:
+  contents: read
+concurrency:
+  group: release-reader-http-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  synthetic-http:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Browser evidence negative controls
+        run: node --test scripts/qualification/browser-evidence.test.mjs
+      - name: Actual Next HTTP and synthetic approved Briefings sitemap (no production bindings)
+        run: node scripts/qualification/release-reader-http.mjs
