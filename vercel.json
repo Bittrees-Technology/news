@@ -28,7 +28,8 @@
   ],
   "git": {
     "deploymentEnabled": {
-      "feat/anonymous-briefing-release-reader": false
+      "feat/anonymous-briefing-release-reader": false,
+      "perf/health-edition-metadata": false
     }
   }
 }
