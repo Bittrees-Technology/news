@@ -1,0 +1,10 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {appendCapture,captureBody,cleanFailure,assessRequests,approvedMarker} from './browser-evidence.mjs';
+const row=()=>({requestId:'synthetic-1',requestPhase:'expired-authority-resume',status:503,terminal:'finished'});
+test('captured clean 503 is accepted',()=>{const r=row();captureBody(r,Buffer.from('Unavailable'));assert(cleanFailure(r,503));assert(assessRequests([r]).passed);});
+test('unreadable 503 fails closed',()=>{const r={...row(),bodyUnavailable:true};assert(!cleanFailure(r,503));assert.equal(assessRequests([r]).unknown.length,1);});
+test('missing terminal capture is unknown even with a clean body',()=>{const r=row();delete r.terminal;captureBody(r,Buffer.from('Unavailable'));assert(!cleanFailure(r,503));assert.equal(assessRequests([r]).unknown[0].terminal,'unknown');});
+test('canceled request and missing response cannot count as clean',()=>{for(const r of [{...row(),terminal:'canceled'},{...row(),status:undefined}]){captureBody(r,Buffer.from('Unavailable'));assert(!cleanFailure(r,503));}});
+test('marker split across stream chunks is detected',()=>{const r=row(),bytes=Buffer.from(approvedMarker);appendCapture(r,bytes.subarray(0,9));appendCapture(r,bytes.subarray(9,24));appendCapture(r,bytes.subarray(24));r.bodyCaptured=true;assert(r.markerSeen);assert(!cleanFailure(r,503));assert.equal(assessRequests([r]).markers.length,1);});
+test('cache is reported separately and never upgrades unknown evidence',()=>{const r={...row(),fromDiskCache:true};assert.equal(assessRequests([r]).evidence[0].delivery,'cache');assert(!assessRequests([r]).passed);});
+test('no observed expected requests is not a pass',()=>assert(!assessRequests([]).passed));

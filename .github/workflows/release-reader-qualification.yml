@@ -51,5 +51,7 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      - name: Browser evidence negative controls
+        run: node --test scripts/qualification/browser-evidence.test.mjs
       - name: Actual Next HTTP and synthetic approved Briefings sitemap (no production bindings)
         run: node scripts/qualification/release-reader-http.mjs
