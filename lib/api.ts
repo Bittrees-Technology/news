@@ -136,7 +136,7 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
     if (path === "email/events" && method === "POST")
       return json(await emailEvent(r));
     if (path === "health") {
-      const edition = await latestEdition();
+      const edition = (await pool().query("SELECT published_at FROM editions WHERE published_at IS NOT NULL ORDER BY publish_at DESC LIMIT 1")).rows[0];
       return json({
         ok: true,
         publishedAt: edition?.published_at || null,
