@@ -5,7 +5,7 @@ import {cleanFailure} from './browser-evidence.mjs';
 const title = position => 'Synthetic approved English briefing — listing item '+position;
 
 export async function qualifyListingNext({origin,call,setState,setPhase,requests,browserProblems}) {
- const evidence=[];
+ const evidence=[],readingReadiness=[];
  const ready=mode=>setState({generation:60,withdrawn:false,outage:false,listing:mode});
  const evaluate=async expression=>{
   const result=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
@@ -31,12 +31,18 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   // SSR appearance is insufficient. Retain the real reader's hydration assertion.
   try{
    await waitFor(()=>evaluate("Array.from(document.querySelectorAll('.briefing-toolbar button')).some(b=>!b.disabled&&b.textContent.includes('Mark as read'))"),'hydrated Mark as read');
-  }catch(error){
+   readingReadiness.push(true);
+  }catch{
+   // Preserve the required gate, but finish independent navigation evidence.
+   readingReadiness.push(false);
    const dom=await evaluate(`(()=>{let storage=false;try{storage=typeof JSON.parse(localStorage.getItem('bittrees-news-reading')||'{}')==='object';}catch{}
     const toolbar=document.querySelector('.briefing-toolbar');
     const buttons=[...toolbar?.querySelectorAll('button')||[]];
     const enabled=text=>buttons.some(b=>!b.disabled&&b.textContent.includes(text));
-    return {ready:document.readyState,header:!!document.querySelector('.topbar'),storage,nextRuntime:Array.isArray(window.__next_f),
+    let initialItemRead=null;try{const history=JSON.parse(localStorage.getItem('bittrees-news-reading')||'{}');
+     initialItemRead=history?.[(100).toString(16).padStart(64,'0')]?.is_read===true;}catch{}
+    return {ready:document.readyState,header:!!document.querySelector('.topbar'),storage,initialItemRead,
+     feedbackMounted:!!toolbar?.querySelector('.article-feedback'),nextRuntime:Array.isArray(window.__next_f),
      scripts:document.querySelectorAll('script[src]').length,markReady:enabled('Mark as read'),nextReady:enabled('Next briefing'),
      readingLoadError:[...document.querySelectorAll('.briefing-reader [role="alert"]')].some(e=>e.textContent.includes('Could not load read and save controls'))};})()`);
    const network=[...requests.values()].filter(row=>row.requestPhase==='listing-document').slice(-36).map(row=>{
@@ -46,7 +52,6 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
     return {kind,type:row.type,status:row.status,terminal:row.terminal,rsc:row.rsc,prefetch:row.prefetch};
    });
    console.log('NEWS_LISTING_HYDRATION_DIAGNOSTIC '+JSON.stringify({dom,network,browserProblems:browserProblems.slice(-12)}));
-   throw error;
   }
  }
  const stepRows=()=>[...requests.values()].filter(row=>row.listingStep);
@@ -66,15 +71,47 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   const before=stepRows().length;
   setPhase('listing-step-'+status+'-'+position);
   await input(selector,keyboard);
-  const row=await waitFor(()=>stepRows().slice(before).find(r=>r.terminal==='finished'&&r.bodyCaptured));
+  let row;
+  try{
+   row=await waitFor(()=>stepRows().slice(before).find(r=>r.terminal==='finished'&&r.bodyCaptured),
+    'explicit Next '+position+' expecting HTTP '+status);
+  }catch(error){
+   const observed=stepRows().slice(before).map(r=>({status:r.status,terminal:r.terminal,captured:!!r.bodyCaptured}));
+   console.log('NEWS_LISTING_STEP_BLOCKED '+JSON.stringify({position,expectedStatus:status,observed,
+    currentTitleMatchesNext:await heading()===title(position),readingReadiness}));
+   throw error;
+  }
   assert.equal(row.status,status);
   assert.equal(stepRows().length,before+1,'One request per explicit step');
   assert.equal(row.fromDiskCache||row.fromServiceWorker,false);
   if(status===200){assert.equal(row.markerSeen,true);await awaitHeading(position);}
   else assert(cleanFailure(row,status),'Denied step must have a complete, captured response with no briefing text');
-  evidence.push({status,phase:row.requestPhase,position:new URL(row.url).searchParams.get('position'),
-   boundary:new URL(row.url).searchParams.get('before')!=='start',terminal:row.terminal,captured:row.bodyCaptured});
+  const outcome={status,phase:row.requestPhase,position:new URL(row.url).searchParams.get('position'),
+   boundary:new URL(row.url).searchParams.get('before')!=='start',terminal:row.terminal,captured:row.bodyCaptured};
+  evidence.push(outcome);
+  console.log('NEWS_LISTING_STEP_RESULT '+JSON.stringify(outcome));
  }
+ await ready('ready');
+ setPhase('listing-header-viewport');
+ await call('Page.navigate',{url:origin+'/?listing-header-probe=1'});
+ await waitFor(()=>[...requests.values()].some(row=>row.requestPhase==='listing-header-viewport'&&
+  new URL(row.url).pathname==='/api/session'&&row.terminal==='finished'),'Header session');
+ await delay(350);
+ setPhase('listing-header-hover');
+ const pointer=await evaluate(`(()=>{const a=[...document.querySelectorAll('.topbar nav a')].find(e=>e.getAttribute('href')==='/briefings');
+  if(!a)return null;const p=a.getBoundingClientRect();return {x:p.x+p.width/2,y:p.y+p.height/2};})()`);
+ assert.ok(pointer,'The real Header Briefings link is visible');
+ await call('Input.dispatchMouseEvent',{type:'mouseMoved',...pointer});
+ await delay(350);
+ const automatic=[...requests.values()].filter(row=>['listing-header-viewport','listing-header-hover'].includes(row.requestPhase)&&
+  ['/briefings','/api/briefings'].includes(new URL(row.url).pathname));
+ assert(!automatic.some(row=>row.type==='Document'||new URL(row.url).pathname==='/api/briefings'),
+  'Idle Header viewport and hover must not advance or replace the document');
+ const headerTraffic=automatic.map(row=>({phase:row.requestPhase,rsc:row.rsc,prefetch:row.prefetch,status:row.status,
+  terminal:row.terminal,captured:row.bodyCaptured===true,
+  representation:row.bodyCaptured?(row.markerSeen?'approved-content':'captured-without-approved-marker'):'unverified'}));
+
+ console.log('NEWS_LISTING_HEADER_TRAFFIC '+JSON.stringify(headerTraffic));
  const initialNetwork=stepRows().length;
  await open();
  await delay(150);
@@ -116,25 +153,6 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
  assert.equal(await heading(),title(1));
  await waitFor(()=>evaluate("Array.from(document.querySelectorAll('.briefing-reader a')).some(a=>a.getAttribute('href')==='/briefings')"));
 
- await ready('ready');
- setPhase('listing-header-viewport');
- await call('Page.navigate',{url:origin+'/?listing-header-probe=1'});
- await waitFor(()=>[...requests.values()].some(row=>row.requestPhase==='listing-header-viewport'&&
-  new URL(row.url).pathname==='/api/session'&&row.terminal==='finished'),'Header session');
- await delay(350);
- setPhase('listing-header-hover');
- const pointer=await evaluate(`(()=>{const a=[...document.querySelectorAll('.topbar nav a')].find(e=>e.getAttribute('href')==='/briefings');
-  if(!a)return null;const p=a.getBoundingClientRect();return {x:p.x+p.width/2,y:p.y+p.height/2};})()`);
- assert.ok(pointer,'The real Header Briefings link is visible');
- await call('Input.dispatchMouseEvent',{type:'mouseMoved',...pointer});
- await delay(350);
- const automatic=[...requests.values()].filter(row=>['listing-header-viewport','listing-header-hover'].includes(row.requestPhase)&&
-  ['/briefings','/api/briefings'].includes(new URL(row.url).pathname));
- assert(!automatic.some(row=>row.type==='Document'||new URL(row.url).pathname==='/api/briefings'),
-  'Idle Header viewport and hover must not advance or replace the document');
- const headerTraffic=automatic.map(row=>({phase:row.requestPhase,rsc:row.rsc,prefetch:row.prefetch,status:row.status,
-  terminal:row.terminal,captured:row.bodyCaptured===true,
-  representation:row.bodyCaptured?(row.markerSeen?'approved-content':'captured-without-approved-marker'):'unverified'}));
 
  await ready('ready');
  setPhase('listing-next-link-flight');
@@ -174,5 +192,5 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   assert.equal(await evaluate("!!document.querySelector('.briefing-entry')"),false);
  }
  await call('Network.deleteCookies',{name:'__Host-news-session',url:origin+'/'});
- return {passed:true,evidence,headerTraffic,flight:{status:flight.status,captured:true},historyBack:networkBack?'verified-denied-on-network':'local-history-no-network'};
+ return {passed:readingReadiness.length>0&&readingReadiness.every(Boolean),readingReadiness,evidence,headerTraffic,flight:{status:flight.status,captured:true},historyBack:networkBack?'verified-denied-on-network':'local-history-no-network'};
 }
