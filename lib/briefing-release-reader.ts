@@ -19,6 +19,17 @@ const evidence=z.strictObject({revision:sha,version:z.literal(1).optional(),kind
 const publicBriefing=z.strictObject({overview:text.min(40).max(2200),points:z.array(z.string().min(10).max(500)).min(1).max(4),limitations:z.string().min(10).max(600),context:z.string().min(10).max(600).optional()});
 const document=z.strictObject({version:z.number().int().min(1).max(2),id:sha.optional(),title:text,kind:z.string().max(40).optional(),url:url.optional(),generatedAt:time,model:z.string().max(200).optional(),notice:text.optional(),publicationPolicy:z.string().max(80).optional(),source:z.strictObject({url,authors:z.array(z.string().max(200)).max(30).optional(),publication:z.string().max(300).optional(),publishedAt:time.nullable().optional(),license:z.string().max(1000).nullable().optional()}),evidence,briefing:publicBriefing});
 const display=z.strictObject({id:sha,cid,title:text.min(1),kind:z.string().max(40),source_id:z.string().max(100),url,authors:z.array(z.string().max(200)).max(30).optional(),publication:z.string().max(300).nullable().optional(),published_at:time,briefing_published_at:z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/),topic:z.string().max(100).optional(),tags:z.array(z.string().max(100)).max(30).optional(),excerpt:text.optional(),summary:text.nullable().optional(),summary_kind:z.string().max(40).optional(),briefing_preview:text.optional(),evidence:evidence.optional(),evidence_label:text.optional(),document,owner_id:z.null().optional(),publication_ready:z.literal(true)});
+const listingDisplay=display.extend({cid:cid.nullable()});
+export function approvedBriefingListingDisplay(value:unknown,row:{id:string;cid:string|null;briefing_published_at:string}){
+ const item=listingDisplay.parse(value);
+ if(item.id!==row.id||item.cid!==row.cid||item.briefing_published_at!==row.briefing_published_at||
+    item.document.title!==item.title||(item.document.id!==undefined&&item.document.id!==row.id)||
+    item.document.source.url!==item.url||(item.evidence&&item.evidence.revision!==item.document.evidence.revision)||
+    (item.cid&&briefingSearchNote(item.cid))||!completeReaderBriefing(item.document,item.cid)||
+    briefingLooksPortuguese(item.document.briefing as Parameters<typeof briefingLooksPortuguese>[0])||
+    looksPortuguese([item.title,item.summary||item.excerpt].join(' ')))throw new BriefingReleaseUnavailable();
+ return {...item,evidence:item.evidence??item.document.evidence};
+}
 const entry=z.strictObject({id:sha,cid,displayCid:cid,revision:z.number().int().positive(),publicationId:z.uuid(),sourceRevision:sha,evidenceRevision:sha,fileDigest:sha,fileBytes:z.number().int().positive().max(maximumReleaseFileBytes),publicationTime:display.shape.briefing_published_at,language:z.literal('en'),visibility:z.literal('public'),decision:z.literal('approved')});
 const manifestSchema=z.strictObject({version:z.literal(1),kind:z.literal('news-permalink-release'),issuer:z.literal(issuer),audience:z.literal(audience),releaseId:z.uuid(),epoch:z.number().int().positive(),policyDigest:sha,entry});
 const referenceSchema=z.strictObject({version:z.literal(1),kind:z.literal('news-current-permalink'),issuer:z.literal(issuer),audience:z.literal(audience),shortId,nonce:z.uuid(),status:z.enum(['published','withheld']),manifestCid:cid.nullable(),manifestDigest:sha.nullable(),releaseId:z.uuid().nullable(),epoch:z.number().int().positive(),policyDigest:sha,matchCount:z.number().int().min(0).max(2),issuedAt:z.number().int(),expiresAt:z.number().int()});
