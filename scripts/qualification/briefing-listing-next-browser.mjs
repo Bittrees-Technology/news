@@ -249,15 +249,22 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
 
 
  await ready('ready');
- setPhase('listing-next-link-flight');
+ setPhase('listing-next-link-landing');
  await call('Page.navigate',{url:origin+'/?listing-browser=1'});
  await waitFor(()=>evaluate("!!document.querySelector('a[data-qualification-listing]')"));
- await waitFor(()=>[...requests.values()].some(row=>row.requestPhase==='listing-next-link-flight'&&
+ await waitFor(()=>[...requests.values()].some(row=>row.requestPhase==='listing-next-link-landing'&&
   new URL(row.url).pathname==='/api/session'&&row.terminal==='finished'));
+ const beforeFlight=new Set(requests.keys());
+ setPhase('listing-next-link-flight');
  await input('a[data-qualification-listing]');
+ await waitFor(()=>evaluate("location.pathname==='/briefings'&&new URLSearchParams(location.search).get('qualification')==='flight'"));
  await awaitHeading(1);
- const flight=await waitFor(()=>[...requests.values()].find(r=>r.requestPhase==='listing-next-link-flight'&&r.rsc&&
-  new URL(r.url).pathname==='/briefings'&&r.status===200&&r.terminal==='finished'&&r.bodyCaptured));
+ const flight=await waitFor(()=>[...requests.values()].find(r=>{
+  const destination=new URL(r.url);
+  return !beforeFlight.has(r.requestId)&&r.requestPhase==='listing-next-link-flight'&&r.rsc&&!r.prefetch&&
+   destination.pathname==='/briefings'&&destination.searchParams.get('qualification')==='flight'&&
+   r.status===200&&r.terminal==='finished'&&r.bodyCaptured;
+ }),'captured exact interactive Next Flight');
  assert.equal(flight.markerSeen,true,'Actual matching Next Flight needs a captured public marker');
  setPhase('listing-history-back');
  await call('Page.navigate',{url:origin+'/?listing-browser=away'});

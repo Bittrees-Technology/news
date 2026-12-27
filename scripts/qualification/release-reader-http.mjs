@@ -50,7 +50,7 @@ export function briefingReleaseDependency(){sync();return f.dependency;}
  }`);
  await write('app/layout.tsx',await fs.readFile(root+'/app/layout.tsx','utf8'));
  await write('app/globals.css',await fs.readFile(root+'/app/globals.css','utf8'));
- await write('app/page.tsx',`import Link from 'next/link';import {shortId} from '../dependency';export const dynamic='force-dynamic';export default function Page(){return <><Link prefetch={false} data-qualification-open href={'/briefings/'+shortId}>Open briefing</Link><Link prefetch={false} data-qualification-listing href="/briefings">Open Briefings listing</Link></>;}`);
+ await write('app/page.tsx',`import Link from 'next/link';import {shortId} from '../dependency';export const dynamic='force-dynamic';export default function Page(){return <><Link prefetch={false} data-qualification-open href={'/briefings/'+shortId}>Open briefing</Link><Link prefetch={false} data-qualification-listing href="/briefings?qualification=flight">Open Briefings listing</Link></>;}`);
  await write('app/briefings/[shortId]/page.tsx',`import {metric} from '../../../metrics';\n`+(await fs.readFile(root+'/app/briefings/[shortId]/page.tsx','utf8')).replace('observeBriefingPermalink(read);',"if(read.source==='release'&&read.item&&read.recordServed)metric('appearanceScheduled');observeBriefingPermalink(read);"));
  await write('app/briefings/page.tsx',`import {cookies,headers} from 'next/headers';import {notFound} from 'next/navigation';import {BriefingReader} from '@/components/briefing-reader';import {pageMetadata} from '@/lib/seo';import {currentAccount} from '@/lib/auth';import {listing} from '../../listing';
  export const dynamic='force-dynamic';
