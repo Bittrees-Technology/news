@@ -9,7 +9,7 @@ const stateFile=tmp+'/state.json',metricsFile=tmp+'/metrics.jsonl';
 try{
  await write('package.json',JSON.stringify({name:'news-http-qualification',private:true,type:'module'}));
  await write('tsconfig.json',JSON.stringify({compilerOptions:{baseUrl:root,target:'ES2022',lib:['dom','dom.iterable','esnext'],allowJs:true,strict:true,noEmit:true,esModuleInterop:true,module:'esnext',moduleResolution:'bundler',jsx:'react-jsx',skipLibCheck:true,paths:{'@/*':[root+'/*']}},include:['**/*.ts','**/*.tsx']}));
- await write('next.config.mjs',`export default {experimental:{cpus:1,externalDir:true},webpack(config,{webpack}){config.resolve.alias['@']=${JSON.stringify(root)};config.plugins.push(new webpack.NormalModuleReplacementPlugin(/briefing-response-gate$/,r=>{if(!r.request.startsWith(${JSON.stringify(root)}))r.request=${JSON.stringify(tmp+'/gate.ts')};}));config.plugins.push(new webpack.NormalModuleReplacementPlugin(/briefing-release-dependency$/,r=>{r.request=${JSON.stringify(tmp+'/dependency.ts')};}));config.plugins.push(new webpack.NormalModuleReplacementPlugin(/(?:^|\\/)db$/,r=>{r.request=${JSON.stringify(tmp+'/db.ts')};}));return config;}};`);
+ await write('next.config.mjs',`export default {experimental:{cpus:1,externalDir:true},webpack(config,{webpack}){config.resolve.alias['@']=${JSON.stringify(root)};config.module.rules.push({test:resource=>resource===${JSON.stringify(root+'/components/briefing-reader.tsx')},enforce:'pre',use:${JSON.stringify(root+'/scripts/qualification/listing-reader-probe-loader.cjs')}});config.plugins.push(new webpack.NormalModuleReplacementPlugin(/briefing-response-gate$/,r=>{if(!r.request.startsWith(${JSON.stringify(root)}))r.request=${JSON.stringify(tmp+'/gate.ts')};}));config.plugins.push(new webpack.NormalModuleReplacementPlugin(/briefing-release-dependency$/,r=>{r.request=${JSON.stringify(tmp+'/dependency.ts')};}));config.plugins.push(new webpack.NormalModuleReplacementPlugin(/(?:^|\\/)db$/,r=>{r.request=${JSON.stringify(tmp+'/db.ts')};}));return config;}};`);
  await write('metrics.jsonl','');
  await write('outbound-guard.mjs',`import net from 'node:net';import fs from 'node:fs';const connect=net.Socket.prototype.connect;net.Socket.prototype.connect=function(...args){const value=Array.isArray(args[0])?args[0][0]:args[0];const host=typeof value==='object'?value?.host:typeof args[1]==='string'?args[1]:undefined;const path=typeof value==='object'?value?.path:typeof value==='string'?value:undefined;if(!path&&host&&!['127.0.0.1','localhost','::1'].includes(host)){fs.appendFileSync(${JSON.stringify(metricsFile)},JSON.stringify({type:'outboundAttempt'})+'\\n');throw Error('QUALIFICATION EXTERNAL NETWORK DISABLED');}return connect.apply(this,args);};`);
  await write('metrics.ts',`import fs from 'node:fs';export function metric(type:string,extra:Record<string,unknown>={}){fs.appendFileSync(${JSON.stringify(metricsFile)},JSON.stringify({type,at:Date.now(),...extra})+'\\n');}`);
@@ -44,7 +44,7 @@ export function briefingReleaseDependency(){sync();return f.dependency;}
  import {listing} from './listing';
  export async function proxy(request:NextRequest){
   if(request.nextUrl.pathname!=='/briefings'||request.cookies.has('__Host-news-session')||request.cookies.has('news-session'))return permalinkProxy(request);
-  if(!['GET','HEAD'].includes(request.method))return NextResponse.next();
+  if(!['GET','HEAD'].includes(request.method)||request.nextUrl.searchParams.get('qualification')==='legacy-reader')return NextResponse.next();
   const decision=await listing.start();if(decision.ok)return NextResponse.next();
   return new NextResponse(request.method==='HEAD'?null:await decision.text(),{status:decision.status,headers:decision.headers});
  }`);
@@ -55,12 +55,13 @@ export function briefingReleaseDependency(){sync();return f.dependency;}
  await write('app/briefings/page.tsx',`import {cookies,headers} from 'next/headers';import {notFound} from 'next/navigation';import {BriefingReader} from '@/components/briefing-reader';import {pageMetadata} from '@/lib/seo';import {currentAccount} from '@/lib/auth';import {listing} from '../../listing';
  export const dynamic='force-dynamic';
  export const metadata=pageMetadata('Briefings','Read TBN briefings from all public sources in publication order.','/briefings');
- export default async function Page(){
+ export default async function Page({searchParams}:{searchParams:Promise<{qualification?:string}>}){
   const jar=await cookies();
   if(jar.has('__Host-news-session')||jar.has('news-session')){
    const account=await currentAccount(new Request('https://news.bittrees.org',{headers:await headers()}),false);
-   return <p data-listing-native={account?'signed-in':'stale'}>Native listing lane</p>;
+   return <div data-listing-native={account?'signed-in':'stale'}><BriefingReader initial={await listing.legacyOpening()}/></div>;
   }
+  if((await searchParams).qualification==='legacy-reader')return <BriefingReader initial={await listing.legacyOpening()}/>;
   const res=await listing.start();
   if(res.status===404)notFound();
   if(!res.ok)throw Error('Listing unavailable after preflight');
@@ -70,6 +71,10 @@ export function briefingReleaseDependency(){sync();return f.dependency;}
  await write('app/api/briefings/route.ts',`import {listing} from '../../../listing';export const dynamic='force-dynamic';export async function GET(request:Request){return listing.step(request);}`);
  await write('app/briefings/loading.tsx',await fs.readFile(root+'/app/briefings/loading.tsx','utf8'));
  await write('app/api/session/route.ts',`import {currentAccount} from ${JSON.stringify(root+'/lib/auth')};import {metric} from '../../../metrics';export const dynamic='force-dynamic';export async function GET(request:Request){metric('session');const account=await currentAccount(request,false);return Response.json({account:account||null,emailReady:false},{headers:{'Cache-Control':'no-store'}});}`);
+ for(const [section,value] of [['reading','[]'],['feedback','{}']])await write('app/api/'+section+'/route.ts',`import {currentAccount} from ${JSON.stringify(root+'/lib/auth')};import {metric} from '../../../metrics';
+ export const dynamic='force-dynamic';export async function GET(request:Request){const account=await currentAccount(request,false);
+ if(account?.id!=='listing-native-account')return Response.json(null,{status:401,headers:{'Cache-Control':'no-store'}});
+ metric('listingNativeControl');return Response.json(${value},{headers:{'Cache-Control':'no-store'}});}`);
  await write('app/qualification/drain/route.ts',`import {drain} from '../../../dependency';export const dynamic='force-dynamic';export async function GET(){return Response.json(await drain());}`);
  await write('app/qualification/capture-control/route.ts',`export const dynamic='force-dynamic';export async function GET(request:Request){const kind=new URL(request.url).searchParams.get('kind');const marker='Synthetic approved English briefing';const encoder=new TextEncoder();const body=new ReadableStream({start(controller){if(kind==='split'){controller.enqueue(encoder.encode(marker.slice(0,9)));setTimeout(()=>{controller.enqueue(encoder.encode(marker.slice(9,24)));setTimeout(()=>{controller.enqueue(encoder.encode(marker.slice(24)));controller.close();},20);},20);}else if(kind==='canceled'){controller.enqueue(encoder.encode('Synthetic cancellation prefix'));const timer=setTimeout(()=>{try{controller.enqueue(encoder.encode('tail'));controller.close();}catch{}},500);request.signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});}else{controller.enqueue(encoder.encode('Unavailable synthetic control'));controller.close();}}});return new Response(body,{status:503,headers:{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store, no-transform'}});}`);
  await write('app/qualification/identity/route.ts',`import {shortId} from '../../../dependency';export const dynamic='force-dynamic';export function GET(){return Response.json({shortId});}`);

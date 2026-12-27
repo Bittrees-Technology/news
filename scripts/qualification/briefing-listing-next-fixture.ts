@@ -36,7 +36,7 @@ export function listingNextFixture(state:()=>State,metric:Metric) {
    const title=titleForListingStep(position);
    const original='https://example.invalid/listing/'+position;
    const display={...template,id,cid,title,url:original,document:{...template.document,id,title,source:{url:original}}};
-   return {row,step:await pin({identity:row,display},'display')};
+   return {row,display,step:await pin({identity:row,display},'display')};
   }));
   // These placeholders satisfy the shared page schema. This test renders actual
   // Next HTML and Flight, and reads only the separate approved step projections.
@@ -60,7 +60,8 @@ export function listingNextFixture(state:()=>State,metric:Metric) {
    files.set(manifest.cid,{bytes,type:'manifest'});
    return {...identity,manifest,status:'published'};
   }
-  return {seal,policyDigest,active:await buildHead(1),replacement:await buildHead(2)};
+  return {seal,policyDigest,active:await buildHead(1),replacement:await buildHead(2),
+   legacy:{entries:entries.slice(0,8).map(entry=>entry.display),next:null,snapshot}};
  })();
  async function respond(request:Request){
   const {seal,active,replacement,policyDigest}=await prepared;
@@ -96,6 +97,7 @@ export function listingNextFixture(state:()=>State,metric:Metric) {
  }
  return {
   start:()=>respond(new Request(briefingListingUrl)),
+  legacyOpening:async()=>(await prepared).legacy,
   step(request:Request){
    const query=new URL(request.url).search;
    return respond(new Request('https://news.bittrees.org/api/briefings'+query,{method:request.method}));

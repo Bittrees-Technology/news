@@ -55,20 +55,35 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   }
  }
  const stepRows=()=>[...requests.values()].filter(row=>row.listingStep);
+ const apiRows=()=>[...requests.values()].filter(row=>row.listingApi);
+ const apiSummary=rows=>rows.slice(-10).map(r=>({phase:r.requestPhase,method:r.type,
+  variant:r.listingStep?'release':new URL(r.url).searchParams.has('before')?'legacy':'other',
+  status:r.status,terminal:r.terminal,captured:!!r.bodyCaptured}));
+ const readerProbe=()=>evaluate("window.__newsReaderProbe||[]");
+ const inlineState=()=>evaluate(`(()=>{const root=document.querySelector('.briefing-reader');
+  return {retry:[...root?.querySelectorAll('button')||[]].some(b=>b.textContent==='Retry loading older briefings'),
+   restart:[...root?.querySelectorAll('a')||[]].some(a=>a.getAttribute('href')==='/briefings'),
+   loadError:[...root?.querySelectorAll('[role="alert"]')||[]].some(e=>e.textContent.includes('Could not load older briefings')),
+   hasFeedback:!!root?.querySelector('.article-feedback')};})()`);
  async function input(selector,keyboard=false){
   const query=JSON.stringify(selector);
-  const position=await evaluate(`(()=>{const b=document.querySelector(${query});if(!b||b.disabled)return null;b.scrollIntoView({block:'center'});b.focus();const p=b.getBoundingClientRect();return {x:p.x+p.width/2,y:p.y+p.height/2};})()`);
+  const position=await evaluate(`(()=>{const b=document.querySelector(${query});if(!b||b.disabled)return null;b.scrollIntoView({block:'center'});b.focus();const p=b.getBoundingClientRect();const x=p.x+p.width/2,y=p.y+p.height/2;const hit=document.elementFromPoint(x,y);
+  return {x,y,hit:hit===b||b.contains(hit),focused:document.activeElement===b,hitKind:hit?.tagName||null};})()`);
   assert.ok(position,'An enabled navigation control must exist');
+  const {x,y,hit,focused,hitKind}=position;
+  console.log('NEWS_LISTING_NATIVE_INPUT '+JSON.stringify({keyboard,hit,focused,hitKind}));
+  assert(keyboard?focused:hit,'Trusted input must target the actual reader control');
   if(keyboard){
    await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
    await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
   }else{
-   await call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...position});
-   await call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...position});
+   await call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,x,y});
+   await call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,x,y});
   }
+  return {keyboard,hit,focused,hitKind};
  }
  async function step({position,status=200,keyboard=false,selector='.briefing-toolbar .briefing-advance'}){
-  const before=stepRows().length;
+  const before=stepRows().length,apiBefore=apiRows().length;
   setPhase('listing-step-'+status+'-'+position);
   await input(selector,keyboard);
   let row;
@@ -78,11 +93,13 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   }catch(error){
    const observed=stepRows().slice(before).map(r=>({status:r.status,terminal:r.terminal,captured:!!r.bodyCaptured}));
    console.log('NEWS_LISTING_STEP_BLOCKED '+JSON.stringify({position,expectedStatus:status,observed,
-    currentTitleMatchesNext:await heading()===title(position),readingReadiness}));
+    currentTitleMatchesNext:await heading()===title(position),readingReadiness,
+    literalApi:apiSummary(apiRows().slice(apiBefore)),inline:await inlineState(),reader:await readerProbe()}));
    throw error;
   }
   assert.equal(row.status,status);
   assert.equal(stepRows().length,before+1,'One request per explicit step');
+  assert.equal(apiRows().length,apiBefore+1,'One literal briefings API request per explicit step');
   assert.equal(row.fromDiskCache||row.fromServiceWorker,false);
   if(status===200){assert.equal(row.markerSeen,true);await awaitHeading(position);}
   else assert(cleanFailure(row,status),'Denied step must have a complete, captured response with no briefing text');
@@ -112,10 +129,55 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   representation:row.bodyCaptured?(row.markerSeen?'approved-content':'captured-without-approved-marker'):'unverified'}));
 
  console.log('NEWS_LISTING_HEADER_TRAFFIC '+JSON.stringify(headerTraffic));
- const initialNetwork=stepRows().length;
+ const paired=[];
+ for(const mode of ['legacy','release']){
+  await ready('ready');
+  setPhase('listing-paired-'+mode);
+  await call('Page.navigate',{url:origin+'/briefings'+(mode==='legacy'?'?qualification=legacy-reader':'')});
+  await awaitHeading(1);
+  await delay(350);
+  const started=apiRows().length,actions=[];
+  const initialReader=await readerProbe();
+  for(const keyboard of [false,true]){
+   const startingHeading=await heading();
+   const target=startingHeading===title(2)?3:2;
+   let inputProbe=null,advanced=false;
+   try{
+    inputProbe=await input('.briefing-toolbar .briefing-advance',keyboard);
+    const deadline=performance.now()+2400;
+    while(performance.now()<deadline){
+     if(await heading()===title(target)){advanced=true;break;}
+     await delay(75);
+    }
+   }catch{/* Input failure is recorded and never credited. */}
+   actions.push({inputProbe,advanced});
+  }
+  const status={mode,initialReader,reader:await readerProbe(),actions,inline:await inlineState(),
+   literalApi:apiSummary(apiRows().slice(started))};
+  paired.push(status);
+  console.log('NEWS_LISTING_PAIRED_READER '+JSON.stringify(status));
+ }
+ const nativeControls=[];
+ await ready('ready');
+ for(const [cookie,expected] of [['listing-stale-cookie','stale'],['listing-native-cookie','signed-in']]){
+  setPhase('listing-native-'+expected);
+  try{
+   const stored=await call('Network.setCookie',{url:origin+'/',name:'__Host-news-session',value:cookie,path:'/',secure:true,httpOnly:true});
+   assert.equal(stored.success,true);
+   await call('Page.navigate',{url:origin+'/briefings'});
+   await waitFor(()=>evaluate(`document.querySelector('[data-listing-native]')?.getAttribute('data-listing-native')===${JSON.stringify(expected)}`),'native dispatch');
+   await awaitHeading(1);
+   const reading=await waitFor(()=>evaluate("Array.from(document.querySelectorAll('.briefing-toolbar button')).some(b=>!b.disabled&&b.textContent.includes('Mark as read'))"),'native reading ready').catch(()=>false);
+   const save=await evaluate("Array.from(document.querySelectorAll('.briefing-toolbar button')).some(b=>!b.disabled&&b.textContent.trim().endsWith('Save'))");
+   nativeControls.push({expected,reading,save,reader:await readerProbe(),passed:reading&&(save===(expected==='signed-in'))});
+  }catch{nativeControls.push({expected,passed:false});}
+  finally{await call('Network.deleteCookies',{name:'__Host-news-session',url:origin+'/'});}
+ }
+ console.log('NEWS_LISTING_NATIVE_CONTROLS '+JSON.stringify(nativeControls));
+ const initialNetwork=apiRows().length;
  await open();
  await delay(150);
- assert.equal(stepRows().length,initialNetwork,'Hydration must not request the next item');
+ assert.equal(apiRows().length,initialNetwork,'Hydration must not request a literal briefings API endpoint');
  await step({position:2});
  await step({position:3,keyboard:true});
  assert.equal(evidence.at(-1).boundary,false);
@@ -182,15 +244,6 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
  await waitFor(()=>evaluate("location.search==='?listing-browser=away'"));
  const forward=await call('Page.getNavigationHistory');assert.equal(forward.entries[forward.currentIndex].id,away.id);
 
- await ready('ready');
- for(const [cookie,expected] of [['listing-stale-cookie','stale'],['listing-native-cookie','signed-in']]){
-  setPhase('listing-native-'+expected);
-  const stored=await call('Network.setCookie',{url:origin+'/',name:'__Host-news-session',value:cookie,path:'/',secure:true,httpOnly:true});
-  assert.equal(stored.success,true);
-  await call('Page.navigate',{url:origin+'/briefings'});
-  await waitFor(()=>evaluate(`document.querySelector('[data-listing-native]')?.getAttribute('data-listing-native')===${JSON.stringify(expected)}`));
-  assert.equal(await evaluate("!!document.querySelector('.briefing-entry')"),false);
- }
- await call('Network.deleteCookies',{name:'__Host-news-session',url:origin+'/'});
- return {passed:readingReadiness.length>0&&readingReadiness.every(Boolean),readingReadiness,evidence,headerTraffic,flight:{status:flight.status,captured:true},historyBack:networkBack?'verified-denied-on-network':'local-history-no-network'};
+ return {passed:readingReadiness.length>0&&readingReadiness.every(Boolean)&&nativeControls.every(control=>control.passed)&&
+  paired.every(lane=>lane.actions.every(action=>action.advanced&&action.inputProbe)),readingReadiness,paired,nativeControls,evidence,headerTraffic,flight:{status:flight.status,captured:true},historyBack:networkBack?'verified-denied-on-network':'local-history-no-network'};
 }
