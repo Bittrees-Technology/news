@@ -35,6 +35,15 @@ function browserProblemCategory(message){
  return 'other-error';
 }
 
+function listingDocumentShape(row,bytes){
+ const target=new URL(row.url);
+ if(row.type!=='Document'||target.pathname!=='/briefings')return;
+ const html=bytes.toString('utf8');
+ row.listingStreamShape={bytes:bytes.length,pendingTemplate:/<template[^>]+id="B:/.test(html),
+  stagedFrame:/<div[^>]*\bhidden[^>]*\bid="S:/.test(html),
+  revealCall:/\$(?:RC|RV)\("B:/.test(html),revealBootstrap:/\$(?:RC|RV|RB)\s*=/.test(html)};
+}
+
 export async function qualifyBrowser({origin,slug,directory,setState,durable=true,listing=false,readListingMetrics}){
  const binary=['/usr/bin/google-chrome','/usr/bin/chromium','/usr/bin/chromium-browser'];let executable;
  for(const name of binary)try{await fs.access(name);executable=name;break;}catch{}
@@ -82,7 +91,7 @@ export async function qualifyBrowser({origin,slug,directory,setState,durable=tru
    if(m.method==='Network.loadingFailed'){const row=requests.get(m.params.requestId);if(row){row.terminal=m.params.canceled?'canceled':'failed';row.terminalTimestamp=m.params.timestamp;row.loadingError=m.params.errorText;}}
    if(m.method==='Network.loadingFinished'){
     const row=requests.get(m.params.requestId);if(!row)return;row.terminalTimestamp=m.params.timestamp;if(row.controlKind==='missing-terminal')row.terminalSuppressedForControl=true;else row.terminal='finished';
-    if(row.type==='Document'||row.rsc||row.captureControl||row.listingApi){const promise=(async()=>{await row.streamSetup;try{row.bodyReadAt=Date.now();const body=await call('Network.getResponseBody',{requestId:m.params.requestId});captureBody(row,body.base64Encoded?Buffer.from(body.body,'base64'):Buffer.from(body.body));}catch(error){row.bodyErrorAt=Date.now();row.bodyError={code:error.code,message:error.message.slice(0,200)};if(row.streamEnabled&&row.streamIdentityEncoding){row.bodyCaptured=true;row.captureSource='streamResourceContent';row.approvedTitle=!!row.markerSeen;}else row.bodyUnavailable=true;}})();bodies.push(promise);}
+    if(row.type==='Document'||row.rsc||row.captureControl||row.listingApi){const promise=(async()=>{await row.streamSetup;try{row.bodyReadAt=Date.now();const body=await call('Network.getResponseBody',{requestId:m.params.requestId});const bytes=body.base64Encoded?Buffer.from(body.body,'base64'):Buffer.from(body.body);captureBody(row,bytes);listingDocumentShape(row,bytes);}catch(error){row.bodyErrorAt=Date.now();row.bodyError={code:error.code,message:error.message.slice(0,200)};if(row.streamEnabled&&row.streamIdentityEncoding){row.bodyCaptured=true;row.captureSource='streamResourceContent';row.approvedTitle=!!row.markerSeen;}else row.bodyUnavailable=true;}})();bodies.push(promise);}
    }
   });
   const browserVersion=await call('Browser.getVersion',{},undefined);const context=await call('Target.createBrowserContext',{},undefined),target=await call('Target.createTarget',{url:'about:blank',browserContextId:context.browserContextId},undefined),attached=await call('Target.attachToTarget',{targetId:target.targetId,flatten:true},undefined);session=attached.sessionId;targetIdentity=target.targetId;

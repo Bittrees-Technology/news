@@ -23,11 +23,39 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
  }
  const heading=()=>evaluate("document.querySelector('.briefing-entry article h1')?.textContent");
  const awaitHeading=position=>waitFor(async()=>await heading()===title(position));
+ const surface=()=>evaluate(`(()=>{
+  const button=document.querySelector('.briefing-toolbar .briefing-advance');
+  const story=document.querySelector('.briefing-entry article');
+  const staged=button?.closest('[hidden]');
+  const rectangle=button?.getBoundingClientRect();
+  const articleBox=story?.getBoundingClientRect();
+  return {visibility:document.visibilityState,windowFocused:document.hasFocus(),
+   buttonWidth:rectangle?.width??0,buttonHeight:rectangle?.height??0,storyHeight:articleBox?.height??0,
+   inert:!!button?.closest('[inert]'),hidden:!!staged,suspenseStaging:/^S:/.test(staged?.id??''),
+   hiddenFrames:document.querySelectorAll('[hidden][id^="S:"]').length,
+   pendingTemplates:document.querySelectorAll('template[id^="B:"]').length,
+   inlineReveal:[...document.scripts].some(x=>['$RC','$RV','$RB'].some(fn=>(x.textContent||'').includes(fn))),
+   revealRuntime:[typeof window.$RC,typeof window.$RV,typeof window.$RB]};
+ })()`);
+ const frameFor=phase=>[...requests.values()].filter(r=>r.requestPhase===phase&&r.type==='Document'&&
+  new URL(r.url).pathname==='/briefings').map(r=>({status:r.status,terminal:r.terminal,shape:r.listingStreamShape??null}));
+ async function requireVisibleSurface(phase){
+  const before=await surface();
+  if(before.visibility!=='visible'||!before.windowFocused)await call('Page.bringToFront');
+  let visible=true;
+  try{
+   await waitFor(async()=>{const v=await surface();return v.buttonWidth>0&&v.buttonHeight>0&&v.storyHeight>0&&!v.inert&&!v.hidden;},
+    'visible release reader and trusted input');
+  }catch{visible=false;}
+  console.log('NEWS_LISTING_VISIBLE_SURFACE '+JSON.stringify({phase,before,after:await surface(),frames:frameFor(phase),visible}));
+  return visible;
+ }
  async function open(){
   await ready('ready');
   setPhase('listing-document');
   await call('Page.navigate',{url:origin+'/briefings'});
   await awaitHeading(1);
+  assert(await requireVisibleSurface('listing-document'),'The release briefing must be visible before testing controls');
   // SSR appearance is insufficient. Retain the real reader's hydration assertion.
   try{
    await waitFor(()=>evaluate("Array.from(document.querySelectorAll('.briefing-toolbar button')).some(b=>!b.disabled&&b.textContent.includes('Mark as read'))"),'hydrated Mark as read');
@@ -74,7 +102,7 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   console.log('NEWS_LISTING_NATIVE_INPUT '+JSON.stringify({keyboard,hit,focused,hitKind}));
   assert(keyboard?focused:hit,'Trusted input must target the actual reader control');
   if(keyboard){
-   await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+   await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',text:'\r',unmodifiedText:'\r',windowsVirtualKeyCode:13});
    await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
   }else{
    await call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,x,y});
@@ -132,15 +160,19 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
  const paired=[];
  for(const mode of ['legacy','release']){
   await ready('ready');
-  setPhase('listing-paired-'+mode);
+  const pairedPhase='listing-paired-'+mode;
+  setPhase(pairedPhase);
   await call('Page.navigate',{url:origin+'/briefings'+(mode==='legacy'?'?qualification=legacy-reader':'')});
   await awaitHeading(1);
+  const visible=await requireVisibleSurface(pairedPhase);
   await delay(350);
   const started=apiRows().length,actions=[];
   const initialReader=await readerProbe();
   for(const keyboard of [false,true]){
+   if(!visible){actions.push({inputProbe:null,advanced:false});continue;}
    const startingHeading=await heading();
    const target=startingHeading===title(2)?3:2;
+   if(keyboard)await delay(120); // Settle the prior advance's heading-focus frame before refocusing Next.
    let inputProbe=null,advanced=false;
    try{
     inputProbe=await input('.briefing-toolbar .briefing-advance',keyboard);
@@ -152,7 +184,7 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
    }catch{/* Input failure is recorded and never credited. */}
    actions.push({inputProbe,advanced});
   }
-  const status={mode,initialReader,reader:await readerProbe(),actions,inline:await inlineState(),
+  const status={mode,visible,initialReader,reader:await readerProbe(),actions,inline:await inlineState(),
    literalApi:apiSummary(apiRows().slice(started))};
   paired.push(status);
   console.log('NEWS_LISTING_PAIRED_READER '+JSON.stringify(status));
