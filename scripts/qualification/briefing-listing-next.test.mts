@@ -66,3 +66,20 @@ test('unscoped, repeated or stale client continuation data is rejected',async()=
  const forged:typeof fetch=async()=>Response.json({request:next,next,listing,snapshot,item});
  await assert.rejects(fetchBriefingListingStep(next,listing,snapshot,item.id,forged),/Invalid briefing continuation response/);
 });
+
+test('denied Next steps send no unused body and preserve restart and retry headers',async()=>{
+ let mode:'ready'|'late-withdrawal'|'outage'|'retired'='ready';
+ const fixture=listingNextFixture(()=>({listing:mode}),()=>{});
+ const first=await (await fixture.start()).json();
+ const request=()=>new Request(new URL(first.next,'https://news.bittrees.org'));
+ for(const [state,status] of [['late-withdrawal',404],['retired',409],['outage',503]] as const){
+  mode=state;
+  const response=await fixture.step(request());
+  assert.equal(response.status,status);
+  assert.equal(response.headers.get('content-length'),'0');
+  assert.equal(await response.text(),'');
+  assert.match(response.headers.get('cache-control')||'',/no-store/);
+  if(status===409)assert.equal(response.headers.get('link'),'</briefings>; rel="start"');
+  if(status===503)assert.equal(response.headers.get('retry-after'),'10');
+ }
+});
