@@ -4,7 +4,7 @@ import {cleanFailure} from './browser-evidence.mjs';
 
 const title = position => 'Synthetic approved English briefing — listing item '+position;
 
-export async function qualifyListingNext({origin,call,setState,setPhase,requests,browserProblems}) {
+export async function qualifyListingNext({origin,call,setState,setPhase,requests,browserProblems,frameNavigations}) {
  const evidence=[],readingReadiness=[];
  const ready=mode=>setState({generation:60,withdrawn:false,outage:false,listing:mode});
  const evaluate=async expression=>{
@@ -266,23 +266,56 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
    r.status===200&&r.terminal==='finished'&&r.bodyCaptured;
  }),'captured exact interactive Next Flight');
  assert.equal(flight.markerSeen,true,'Actual matching Next Flight needs a captured public marker');
- setPhase('listing-history-back');
- await call('Page.navigate',{url:origin+'/?listing-browser=away'});
- await waitFor(()=>evaluate("location.search==='?listing-browser=away'"));
- const history=await call('Page.getNavigationHistory');
- const previous=history.entries[history.currentIndex-1],away=history.entries[history.currentIndex];
- assert.equal(new URL(previous.url).pathname,'/briefings');
+ // History navigation is a separate document lane. A client-side Flight
+ // entry can share a document with its predecessor.
+ const saved=origin+'/briefings?qualification=history';
+ const awayUrl=origin+'/?listing-browser=away';
+ const historyEntry=async()=>{
+  const history=await call('Page.getNavigationHistory');
+  return history.entries[history.currentIndex];
+ };
+ const documentSettled=url=>evaluate(`location.href===${JSON.stringify(url)}&&document.readyState==='complete'`);
+ setPhase('listing-history-open');
+ const savedLoad=await call('Page.navigate',{url:saved});
+ assert(!savedLoad.errorText&&!savedLoad.isDownload);
+ await waitFor(()=>documentSettled(saved),'approved saved document');
+ await awaitHeading(1);
+ const previous=await historyEntry();
+ assert.equal(previous.url,saved);
+ setPhase('listing-history-away');
+ const awayLoad=await call('Page.navigate',{url:awayUrl});
+ assert(!awayLoad.errorText&&!awayLoad.isDownload);
+ await waitFor(()=>documentSettled(awayUrl),'separate history destination');
+ const away=await historyEntry();
+ assert.equal(away.url,awayUrl);
+ assert.notEqual(away.id,previous.id);
+
  await ready('withdrawn');
+ const beforeBackFrames=frameNavigations.length;
+ setPhase('listing-history-back');
  await call('Page.navigateToHistoryEntry',{entryId:previous.id});
- await waitFor(()=>evaluate("location.pathname==='/briefings'"));
- const back=await call('Page.getNavigationHistory');assert.equal(back.entries[back.currentIndex].id,previous.id);
- const networkBack=[...requests.values()].find(row=>row.requestPhase==='listing-history-back'&&row.type==='Document'&&new URL(row.url).pathname==='/briefings');
- if(networkBack){await waitFor(()=>networkBack.terminal==='finished'&&networkBack.bodyCaptured);assert(cleanFailure(networkBack,404));}
+ const observedBack=await waitFor(async()=>{
+  const rows=[...requests.values()].filter(row=>row.requestPhase==='listing-history-back'&&
+   (row.type==='Document'||row.rsc)&&new URL(row.url).pathname==='/briefings');
+  const current=await historyEntry();
+  if(current.id!==previous.id)return false;
+  const restored=frameNavigations.slice(beforeBackFrames).some(frame=>frame.frameId===savedLoad.frameId&&
+   frame.url===saved&&frame.type==='BackForwardCacheRestore');
+  if(rows.length===0&&restored)return {kind:'browser-history-restore',responses:0};
+  if(rows.length>0&&rows.every(row=>row.terminal==='finished'&&row.bodyCaptured)){
+   assert(rows.every(row=>cleanFailure(row,404)),'History must not serve a fresh withdrawn body');
+   return {kind:'verified-denied-on-network',responses:rows.length};
+  }
+  return false;
+ },'exact Back history entry with either captured denial or observed browser history restoration');
+ if(observedBack.kind==='verified-denied-on-network'){
+  assert.notEqual(await heading(),title(1),'A fresh denied document must not render the former briefing');
+ }
  setPhase('listing-history-forward');
  await call('Page.navigateToHistoryEntry',{entryId:away.id});
- await waitFor(()=>evaluate("location.search==='?listing-browser=away'"));
- const forward=await call('Page.getNavigationHistory');assert.equal(forward.entries[forward.currentIndex].id,away.id);
+ await waitFor(async()=>((await historyEntry()).id===away.id)&&await documentSettled(awayUrl),'exact Forward history entry');
+ console.log('NEWS_LISTING_HISTORY '+JSON.stringify(observedBack));
 
  return {passed:readingReadiness.length>0&&readingReadiness.every(Boolean)&&nativeControls.every(control=>control.passed)&&
-  paired.every(lane=>lane.actions.every(action=>action.advanced&&action.inputProbe)),readingReadiness,paired,nativeControls,evidence,headerTraffic,flight:{status:flight.status,captured:true},historyBack:networkBack?'verified-denied-on-network':'local-history-no-network'};
+  paired.every(lane=>lane.actions.every(action=>action.advanced&&action.inputProbe)),readingReadiness,paired,nativeControls,evidence,headerTraffic,flight:{status:flight.status,captured:true},historyBack:observedBack};
 }
