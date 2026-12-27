@@ -61,7 +61,7 @@ export function listingNextFixture(state:()=>State,metric:Metric) {
    return {...identity,manifest,status:'published'};
   }
   return {seal,policyDigest,active:await buildHead(1),replacement:await buildHead(2),
-   legacy:{entries:entries.slice(0,8).map(entry=>entry.display),next:null,snapshot}};
+   legacy:{entries:entries.slice(0,8).map(entry=>approvedBriefingListingDisplay(entry.display,entry.row)),next:null,snapshot}};
  })();
  async function respond(request:Request){
   const {seal,active,replacement,policyDigest}=await prepared;
