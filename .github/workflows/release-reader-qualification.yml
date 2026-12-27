@@ -51,6 +51,8 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      - name: Signed permalink publisher and reader qualification
+        run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/permalink-publisher.test.mts
       - name: Browser evidence negative controls
         run: node --test scripts/qualification/browser-evidence.test.mjs
       - name: Actual Next HTTP and synthetic approved Briefings sitemap (no production bindings)
