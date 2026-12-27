@@ -4,7 +4,7 @@ import {cleanFailure} from './browser-evidence.mjs';
 
 const title = position => 'Synthetic approved English briefing — listing item '+position;
 
-export async function qualifyListingNext({origin,call,setState,setPhase,requests}) {
+export async function qualifyListingNext({origin,call,setState,setPhase,requests,browserProblems}) {
  const evidence=[];
  const ready=mode=>setState({generation:60,withdrawn:false,outage:false,listing:mode});
  const evaluate=async expression=>{
@@ -12,14 +12,14 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   if(result.exceptionDetails)throw Error('Listing browser expression failed: '+expression);
   return result.result.value;
  };
- async function waitFor(probe){
+ async function waitFor(probe,label='unspecified state'){
   const deadline=performance.now()+8000;
   while(performance.now()<deadline){
    const value=await probe();
    if(value)return value;
    await delay(50);
   }
-  throw Error('Listing browser state did not settle');
+  throw Error('Listing browser state did not settle: '+label);
  }
  const heading=()=>evaluate("document.querySelector('.briefing-entry article h1')?.textContent");
  const awaitHeading=position=>waitFor(async()=>await heading()===title(position));
@@ -28,8 +28,26 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   setPhase('listing-document');
   await call('Page.navigate',{url:origin+'/briefings'});
   await awaitHeading(1);
-  // A real, enabled Mark-as-read control is populated after client hydration.
-  await waitFor(()=>evaluate("Array.from(document.querySelectorAll('.briefing-toolbar button')).some(b=>!b.disabled&&b.textContent.includes('Mark as read'))"));
+  // SSR appearance is insufficient. Retain the real reader's hydration assertion.
+  try{
+   await waitFor(()=>evaluate("Array.from(document.querySelectorAll('.briefing-toolbar button')).some(b=>!b.disabled&&b.textContent.includes('Mark as read'))"),'hydrated Mark as read');
+  }catch(error){
+   const dom=await evaluate(`(()=>{let storage=false;try{storage=typeof JSON.parse(localStorage.getItem('bittrees-news-reading')||'{}')==='object';}catch{}
+    const toolbar=document.querySelector('.briefing-toolbar');
+    const buttons=[...toolbar?.querySelectorAll('button')||[]];
+    const enabled=text=>buttons.some(b=>!b.disabled&&b.textContent.includes(text));
+    return {ready:document.readyState,header:!!document.querySelector('.topbar'),storage,nextRuntime:Array.isArray(window.__next_f),
+     scripts:document.querySelectorAll('script[src]').length,markReady:enabled('Mark as read'),nextReady:enabled('Next briefing'),
+     readingLoadError:[...document.querySelectorAll('.briefing-reader [role="alert"]')].some(e=>e.textContent.includes('Could not load read and save controls'))};})()`);
+   const network=[...requests.values()].filter(row=>row.requestPhase==='listing-document').slice(-36).map(row=>{
+    const route=new URL(row.url);
+    const kind=route.origin!==origin?'external':route.pathname==='/api/session'?'session':route.pathname==='/briefings'?'listing':
+     route.pathname.startsWith('/_next/static/')?'build-asset':'other';
+    return {kind,type:row.type,status:row.status,terminal:row.terminal,rsc:row.rsc,prefetch:row.prefetch};
+   });
+   console.log('NEWS_LISTING_HYDRATION_DIAGNOSTIC '+JSON.stringify({dom,network,browserProblems:browserProblems.slice(-12)}));
+   throw error;
+  }
  }
  const stepRows=()=>[...requests.values()].filter(row=>row.listingStep);
  async function input(selector,keyboard=false){
@@ -57,8 +75,8 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   evidence.push({status,phase:row.requestPhase,position:new URL(row.url).searchParams.get('position'),
    boundary:new URL(row.url).searchParams.get('before')!=='start',terminal:row.terminal,captured:row.bodyCaptured});
  }
- await open();
  const initialNetwork=stepRows().length;
+ await open();
  await delay(150);
  assert.equal(stepRows().length,initialNetwork,'Hydration must not request the next item');
  await step({position:2});
@@ -91,6 +109,32 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
  await step({position:9,status:404});
  assert(evidence.at(-1).boundary);
  assert.equal(await heading(),title(8));
+
+ await open();
+ await ready('retired');
+ await step({position:2,status:409});
+ assert.equal(await heading(),title(1));
+ await waitFor(()=>evaluate("Array.from(document.querySelectorAll('.briefing-reader a')).some(a=>a.getAttribute('href')==='/briefings')"));
+
+ await ready('ready');
+ setPhase('listing-header-viewport');
+ await call('Page.navigate',{url:origin+'/?listing-header-probe=1'});
+ await waitFor(()=>[...requests.values()].some(row=>row.requestPhase==='listing-header-viewport'&&
+  new URL(row.url).pathname==='/api/session'&&row.terminal==='finished'),'Header session');
+ await delay(350);
+ setPhase('listing-header-hover');
+ const pointer=await evaluate(`(()=>{const a=[...document.querySelectorAll('.topbar nav a')].find(e=>e.getAttribute('href')==='/briefings');
+  if(!a)return null;const p=a.getBoundingClientRect();return {x:p.x+p.width/2,y:p.y+p.height/2};})()`);
+ assert.ok(pointer,'The real Header Briefings link is visible');
+ await call('Input.dispatchMouseEvent',{type:'mouseMoved',...pointer});
+ await delay(350);
+ const automatic=[...requests.values()].filter(row=>['listing-header-viewport','listing-header-hover'].includes(row.requestPhase)&&
+  ['/briefings','/api/briefings'].includes(new URL(row.url).pathname));
+ assert(!automatic.some(row=>row.type==='Document'||new URL(row.url).pathname==='/api/briefings'),
+  'Idle Header viewport and hover must not advance or replace the document');
+ const headerTraffic=automatic.map(row=>({phase:row.requestPhase,rsc:row.rsc,prefetch:row.prefetch,status:row.status,
+  terminal:row.terminal,captured:row.bodyCaptured===true,
+  representation:row.bodyCaptured?(row.markerSeen?'approved-content':'captured-without-approved-marker'):'unverified'}));
 
  await ready('ready');
  setPhase('listing-next-link-flight');
@@ -130,5 +174,5 @@ export async function qualifyListingNext({origin,call,setState,setPhase,requests
   assert.equal(await evaluate("!!document.querySelector('.briefing-entry')"),false);
  }
  await call('Network.deleteCookies',{name:'__Host-news-session',url:origin+'/'});
- return {passed:true,evidence,flight:{status:flight.status,captured:true},historyBack:networkBack?'verified-denied-on-network':'local-history-no-network'};
+ return {passed:true,evidence,headerTraffic,flight:{status:flight.status,captured:true},historyBack:networkBack?'verified-denied-on-network':'local-history-no-network'};
 }

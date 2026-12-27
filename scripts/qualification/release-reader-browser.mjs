@@ -24,6 +24,17 @@ async function waitForBrowser(chrome,profile) {
  throw Error('Browser startup timeout waiting for the local DevToolsActivePort file');
 }
 
+function browserProblemCategory(message){
+ if(/Hydration|did not match|Minified React error #(?:418|422|423|425)/i.test(message))return 'hydration';
+ if(/ChunkLoadError|loading chunk|dynamically imported module/i.test(message))return 'chunk-loading';
+ if(/Content Security Policy|refused to execute/i.test(message))return 'content-security';
+ if(/SyntaxError/i.test(message))return 'syntax';
+ if(/TypeError/i.test(message))return 'type-error';
+ if(/ReferenceError/i.test(message))return 'reference-error';
+ if(/AbortError|ERR_ABORTED/i.test(message))return 'aborted';
+ return 'other-error';
+}
+
 export async function qualifyBrowser({origin,slug,directory,setState,durable=true,listing=false,readListingMetrics}){
  const binary=['/usr/bin/google-chrome','/usr/bin/chromium','/usr/bin/chromium-browser'];let executable;
  for(const name of binary)try{await fs.access(name);executable=name;break;}catch{}
@@ -33,10 +44,23 @@ export async function qualifyBrowser({origin,slug,directory,setState,durable=tru
  let ws;
  try{
   const endpoint=await waitForBrowser(chrome,profile);
-  ws=new WebSocket(endpoint);await new Promise((r,j)=>{ws.addEventListener('open',r,{once:true});ws.addEventListener('error',j,{once:true});});let id=0,phase='fresh';const pending=new Map(),requests=new Map(),records=[],bodies=[],events=[],frameNavigations=[];let session,targetIdentity,blocked=0,analytics=0;let durableCapture;const streamCapability={supported:0,unavailable:0};
+  ws=new WebSocket(endpoint);await new Promise((r,j)=>{ws.addEventListener('open',r,{once:true});ws.addEventListener('error',j,{once:true});});let id=0,phase='fresh';const pending=new Map(),requests=new Map(),records=[],bodies=[],events=[],frameNavigations=[];let session,targetIdentity,blocked=0,analytics=0;let durableCapture;const streamCapability={supported:0,unavailable:0};const browserProblems=[];
   const call=(method,params={},sessionId=session)=>new Promise((resolve,reject)=>{const n=++id,t=setTimeout(()=>{pending.delete(n);reject(Error('CDP timeout '+method));},10000);pending.set(n,{resolve,reject,t});ws.send(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})}));});
   ws.addEventListener('message',e=>{const m=JSON.parse(String(e.data));if(m.id){const p=pending.get(m.id);if(p){clearTimeout(p.t);pending.delete(m.id);m.error?p.reject(Object.assign(Error(m.error.message),{code:m.error.code})):p.resolve(m.result);}return;}
    if(m.method==='Fetch.requestPaused'){const {requestId,request}=m.params,u=new URL(request.url);if(request.url==='https://insights.bittrees.org/consent.js'){analytics++;void call('Fetch.fulfillRequest',{requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'text/javascript'}],body:Buffer.from('/* analytics stub */').toString('base64')}).catch(()=>{});}else if(u.origin===origin||['data:','about:','chrome:'].includes(u.protocol)){void call('Fetch.continueRequest',{requestId}).catch(()=>{});}else{blocked++;void call('Fetch.failRequest',{requestId,errorReason:'BlockedByClient'}).catch(()=>{});} }
+   if(listing&&phase.startsWith('listing-')&&browserProblems.length<16){
+    let signal='',message='';
+    if(m.method==='Runtime.exceptionThrown'){
+     signal='uncaught-exception';
+     message=m.params.exceptionDetails.exception?.description||m.params.exceptionDetails.text||'';
+    }else if(m.method==='Runtime.consoleAPICalled'&&m.params.type==='error'){
+     signal='console-error';
+     message=m.params.args.map(a=>a.description||String(a.value??'')).join(' ');
+    }else if(m.method==='Log.entryAdded'&&m.params.entry.level==='error'){
+     signal='browser-log-error';message=m.params.entry.text||'';
+    }
+    if(signal)browserProblems.push({phase,signal,category:browserProblemCategory(message.slice(0,2000))});
+   }
    if(m.method==='Page.frameNavigated')frameNavigations.push({at:Date.now(),frameId:m.params.frame.id,loaderId:m.params.frame.loaderId,url:m.params.frame.url});
    if(m.method==='Network.requestWillBeSent'){const p=m.params;requests.set(p.requestId,{requestId:p.requestId,targetId:targetIdentity,sessionId:session,frameId:p.frameId,loaderId:p.loaderId,requestTimestamp:p.timestamp,requestWallTime:p.wallTime*1000,captureControl:new URL(p.request.url).pathname==='/qualification/capture-control',controlKind:new URL(p.request.url).searchParams.get('kind'),listingStep:new URL(p.request.url).pathname==='/api/briefings'&&new URL(p.request.url).searchParams.has('position'),url:p.request.url,requestPhase:phase,type:p.type,terminal:'unknown',redirected:!!p.redirectResponse,prefetch:Object.entries(p.request.headers).some(([k,v])=>k.toLowerCase()==='next-router-prefetch'&&v==='1'),rsc:Object.entries(p.request.headers).some(([k,v])=>k.toLowerCase()==='rsc'&&v==='1')||p.request.url.includes('_rsc=')});}
    if(m.method==='Network.responseReceived'){
@@ -55,7 +79,7 @@ export async function qualifyBrowser({origin,slug,directory,setState,durable=tru
    }
   });
   const browserVersion=await call('Browser.getVersion',{},undefined);const context=await call('Target.createBrowserContext',{},undefined),target=await call('Target.createTarget',{url:'about:blank',browserContextId:context.browserContextId},undefined),attached=await call('Target.attachToTarget',{targetId:target.targetId,flatten:true},undefined);session=attached.sessionId;targetIdentity=target.targetId;
-  await call('Page.enable');durableCapture=await configureCapture(call,durable);await call('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]});
+  await call('Page.enable');if(listing){await call('Runtime.enable');await call('Log.enable');}durableCapture=await configureCapture(call,durable);await call('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]});
   const pause=()=>new Promise(r=>setTimeout(r,700));const view=async()=>{await pause();await Promise.allSettled([...bodies]);const r=await call('Runtime.evaluate',{expression:'JSON.stringify({url:location.href,title:document.title,approved:document.body.innerText.includes("Synthetic approved English briefing"),header:!!document.querySelector(".topbar"),signed:!!document.querySelector(".account-menu")})',returnByValue:true});return JSON.parse(r.result.value);};
   await setState({generation:20,withdrawn:false,outage:false});await call('Page.navigate',{url:origin+'/briefings/'+slug});let v=await view();events.push({phase,view:v});if(!v.approved||!v.header)throw Error('Real reader/Header did not hydrate/render');
   phase='home-prefetch';await call('Runtime.evaluate',{expression:'document.querySelector("a.brand").click()'});await view();await call('Page.navigate',{url:origin+'/?history=home'});await view();phase='approved-client-navigation';await call('Runtime.evaluate',{expression:'document.querySelector("a[data-qualification-open]").click()'});const approvedNavigation=await view();events.push({phase,view:approvedNavigation});if(!approvedNavigation.approved||!approvedNavigation.header)throw Error('Approved hydrated navigation failed');
@@ -67,7 +91,7 @@ export async function qualifyBrowser({origin,slug,directory,setState,durable=tru
   phase='withdrawn-fresh-document';await call('Page.navigate',{url:origin+'/briefings/'+slug+'?fresh=1'});v=await view();events.push({phase,view:v});if(v.approved)throw Error('Fresh withdrawn document displayed approved content');
   phase='capture-controls';const captureControls=[];for(const kind of ['complete','split','canceled','missing-terminal']){await call('Runtime.evaluate',{expression:`(async()=>{const controller=new AbortController();const response=await fetch('/qualification/capture-control?kind=${kind}',{signal:controller.signal,cache:'no-store'});if('${kind}'==='canceled'){await response.body.getReader().read();controller.abort();return 'aborted';}await response.arrayBuffer();return 'consumed';})()`,awaitPromise:true,returnByValue:true});await view();const row=[...requests.values()].find(r=>r.captureControl&&r.controlKind===kind);const clean=row?cleanFailure(row,503):false;const passed=!!row&&(kind==='complete'?clean:kind==='split'?row.markerSeen===true&&!clean:kind==='canceled'?row.terminal==='canceled'&&!clean:row.terminal==='unknown'&&row.terminalSuppressedForControl&&!clean);captureControls.push({kind,passed,evidence:row?publicEvidence(row):null});}
   const beforeListing=listing?await readListingMetrics():null;
-  const listingResult=listing?await qualifyListingNext({origin,call,setState,setPhase:value=>{phase=value;},requests}):null;
+  const listingResult=listing?await qualifyListingNext({origin,call,setState,setPhase:value=>{phase=value;},requests,browserProblems}):null;
   const afterListing=listing?await readListingMetrics():null;
   if(listingResult)listingResult.drain={before:beforeListing,after:afterListing,passed:afterListing.pending===0&&afterListing.appearance===beforeListing.appearance&&afterListing.scheduled===beforeListing.scheduled&&afterListing.sql===beforeListing.sql&&afterListing.outbound===beforeListing.outbound};
   await Promise.allSettled([...bodies]);const afterChange=new Set(['expired-authority-resume','withdrawn-new-navigation','history-back','history-forward','withdrawn-fresh-document']);const expected=[...requests.values()].filter(r=>afterChange.has(r.requestPhase)&&(r.type==='Document'||r.rsc)&&new URL(r.url).pathname==='/briefings/'+slug);const assessment=assessRequests(expected);const newlyServed=expected.filter(r=>r.markerSeen);const approvedClientRsc=records.some(r=>r.requestPhase==='approved-client-navigation'&&r.rsc&&r.status===200&&r.approvedTitle);const resumeDenied=records.some(r=>r.requestPhase==='expired-authority-resume'&&cleanFailure(r,503));const hydrationObserved=analytics>0&&approvedClientRsc;const unread=assessment.unknown;return {listing:listingResult,passed:assessment.passed&&captureControls.every(c=>c.passed)&&hydrationObserved&&resumeDenied&&['expired-authority-resume','withdrawn-new-navigation','withdrawn-fresh-document'].every(p=>expected.some(r=>r.requestPhase===p)),postChangeAssessment:assessment,streamCapability,durableCapture,browserVersion,captureControls,frameNavigations,localViews:events.map(e=>({phase:e.phase,view:e.view})),hydrationObserved,approvedClientRsc,resumeDenied,historyBefore,unreadablePostChangeResponses:unread.length,executable,events,responses:[...requests.values()].filter(r=>r.type==='Document'||r.rsc||r.captureControl||r.listingStep).map(publicEvidence),analyticsStubbed:analytics,blockedOtherRequests:blocked,newlyServedWithdrawn:newlyServed.length,caveat:'History/client cache can retain already delivered bytes; this does not assert recall or real CDN cache behavior.'};

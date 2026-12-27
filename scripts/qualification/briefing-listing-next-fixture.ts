@@ -5,7 +5,7 @@ import {briefingListingUrl,createBriefingListingResponse} from '../../lib/news-b
 import {canonical,createPublicationObserver,describeFile,digest,domains,publicationRoute} from '../../lib/news-publication-authority.mjs';
 import {briefingReleaseFixture,inlineRelease} from '../../tests/briefing-release-fixture';
 
-type State = {listing?: 'ready'|'late-withdrawal'|'outage'|'withdrawn'};
+type State = {listing?: 'ready'|'late-withdrawal'|'outage'|'withdrawn'|'retired'};
 type Metric = (type:string, extra?:Record<string,unknown>)=>void;
 type FileRef = {cid:string;digest:string;bytes:number};
 export const titleForListingStep = (position:number) => 'Synthetic approved English briefing — listing item '+position;
@@ -15,8 +15,8 @@ export function listingNextFixture(state:()=>State,metric:Metric) {
  const scope={version:1,issuer:'https://news.bittrees.org',...publicationRoute(briefingListingUrl)};
  const pair=generateKeyPairSync('ed25519'),publicKeySpki=pair.publicKey.export({format:'der',type:'spki'});
  const mirrors=['fixture-acer','fixture-offsite'];
- const version=randomUUID(),snapshot='2026-12-14T12:00:00.000Z';
- const now=Date.parse(snapshot),incarnation=randomUUID(),releaseId=randomUUID();
+ const snapshot='2026-12-14T12:00:00.000Z';
+ const now=Date.parse(snapshot),incarnation=randomUUID();
  const files=new Map<string,{bytes:Buffer;type:string}>();
  const prepared=(async()=>{
   const keyId=await digest(publicKeySpki);
@@ -43,21 +43,27 @@ export function listingNextFixture(state:()=>State,metric:Metric) {
   const unopened=await pin({fixture:'not a serving representation'},'unopened');
   const links={html:unopened,json:unopened,rsc:null};
   const boundary=briefingCursor(entries[7].row);
-  function page(after:string|null,next:string|null,items:typeof entries){
-   return pin({version:1,listing:version,snapshot,after,next,rows:items.map(e=>e.row),
-    files:links,steps:items.map(e=>e.step)},'page');
+  const policyDigest='b'.repeat(64);
+  async function buildHead(generation:number){
+   const version=randomUUID(),releaseId=randomUUID();
+   function page(after:string|null,next:string|null,items:typeof entries){
+    return pin({version:1,listing:version,snapshot,after,next,rows:items.map(e=>e.row),
+     files:links,steps:items.map(e=>e.step)},'page');
+   }
+   const first=await page(null,boundary,entries.slice(0,8));
+   const older=await page(boundary,null,entries.slice(8));
+   const directory=await pin({version:1,listing:version,leaf:true,entries:[{through:boundary,file:older}]},'index');
+   const artifact=await pin({version:1,listings:[{id:version,snapshot,first,directory}]},'registry');
+   const identity={incarnation,generation,epoch:1,policyDigest,releaseId};
+   const bytes=seal(domains.manifest,{...scope,...identity,kind:'news-publication-manifest',artifact,custody:mirrors});
+   const manifest=await describeFile(bytes);
+   files.set(manifest.cid,{bytes,type:'manifest'});
+   return {...identity,manifest,status:'published'};
   }
-  const first=await page(null,boundary,entries.slice(0,8));
-  const older=await page(boundary,null,entries.slice(8));
-  const directory=await pin({version:1,listing:version,leaf:true,entries:[{through:boundary,file:older}]},'index');
-  const artifact=await pin({version:1,listings:[{id:version,snapshot,first,directory}]},'registry');
-  const policyDigest='b'.repeat(64),identity={incarnation,generation:1,epoch:1,policyDigest,releaseId};
-  const manifestBytes=seal(domains.manifest,{...scope,...identity,kind:'news-publication-manifest',artifact,custody:mirrors});
-  const manifest=await describeFile(manifestBytes);
-  return {seal,manifestBytes,manifest,identity,policyDigest};
+  return {seal,policyDigest,active:await buildHead(1),replacement:await buildHead(2)};
  })();
  async function respond(request:Request){
-  const {seal,manifestBytes,manifest,identity,policyDigest}=await prepared;
+  const {seal,active,replacement,policyDigest}=await prepared;
   let displayRead=false;
   const current=()=>{
    const behavior=state().listing;
@@ -65,7 +71,7 @@ export function listingNextFixture(state:()=>State,metric:Metric) {
    if(behavior==='withdrawn'||(behavior==='late-withdrawal'&&displayRead)){
     return {incarnation,generation:2,epoch:2,policyDigest,releaseId:null,manifest:null,status:'withheld'};
    }
-   return {...identity,manifest,status:'published'};
+   return behavior==='retired'?replacement:active;
   };
   const observe=await createPublicationObserver({url:briefingListingUrl,publicKeySpki,mirrors,clock:()=>now,
    async readCurrent({nonce}:{nonce:string}){
@@ -74,7 +80,7 @@ export function listingNextFixture(state:()=>State,metric:Metric) {
      availableMirrors:head.status==='withheld'?[]:mirrors});
    },
    async readFence(){metric('listingFence');return current();},
-   async readManifest(){metric('listingManifest');return manifestBytes;},
+   async readManifest({cid}:{cid:string}){metric('listingManifest');return files.get(cid)?.bytes;},
   });
   const serve=createBriefingListingResponse({observe,parseDisplay:approvedBriefingListingDisplay,
    async readPinned({file}:{file:FileRef}){
