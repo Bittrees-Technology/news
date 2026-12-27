@@ -1,5 +1,11 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {appendCapture,captureBody,cleanFailure,assessRequests,approvedMarker} from './browser-evidence.mjs';
+import {browserEndpoint} from './release-reader-browser.mjs';
+test('browser readiness uses a valid loopback port and browser path from its profile',()=>{
+ const path='/devtools/browser/42bc3000-90cb-4797-a440-d156f1a9fefb';
+ assert.equal(browserEndpoint(`9222\n${path}\n`),`ws://127.0.0.1:9222${path}`);
+ for(const value of ['', '9222\n', `0\n${path}`, `65536\n${path}`, '9222\nws://external.invalid/devtools/browser/123'])assert.equal(browserEndpoint(value),null);
+});
 const row=()=>({requestId:'synthetic-1',requestPhase:'expired-authority-resume',status:503,terminal:'finished'});
 test('captured clean 503 is accepted',()=>{const r=row();captureBody(r,Buffer.from('Unavailable'));assert(cleanFailure(r,503));assert(assessRequests([r]).passed);});
 test('unreadable 503 fails closed',()=>{const r={...row(),bodyUnavailable:true};assert(!cleanFailure(r,503));assert.equal(assessRequests([r]).unknown.length,1);});

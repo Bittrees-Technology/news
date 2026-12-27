@@ -1,14 +1,37 @@
 // Real Chromium via built-in CDP/WebSocket. Existing CI browser only; never installs.
 import {appendCapture,captureBody,cleanFailure,assessRequests,publicEvidence,configureCapture} from './browser-evidence.mjs';
 import fs from 'node:fs/promises';import {spawn} from 'node:child_process';
+import {setTimeout as delay} from 'node:timers/promises';
+
+export function browserEndpoint(activePort) {
+ const match=/^([1-9]\d{0,4})\r?\n(\/devtools\/browser\/[a-f0-9-]+)\s*$/i.exec(activePort);
+ return match&&Number(match[1])<=65535?`ws://127.0.0.1:${match[1]}${match[2]}`:null;
+}
+
+async function waitForBrowser(chrome,profile) {
+ let spawnError;
+ chrome.once('error',error=>{spawnError=error;});
+ const deadline=performance.now()+30_000;
+ while(performance.now()<deadline){
+  if(spawnError)throw Error('Existing CI browser failed to spawn',{cause:spawnError});
+  if(chrome.exitCode!==null||chrome.signalCode!==null)throw Error(`Existing CI browser exited (${chrome.exitCode??chrome.signalCode})`);
+  const activePort=await fs.readFile(profile+'/DevToolsActivePort','utf8').catch(error=>{if(error.code!=='ENOENT')throw error;return '';});
+  const endpoint=browserEndpoint(activePort);
+  if(endpoint)return endpoint;
+  await delay(50);
+ }
+ throw Error('Browser startup timeout waiting for the local DevToolsActivePort file');
+}
+
 export async function qualifyBrowser({origin,slug,directory,setState,durable=true}){
  const binary=['/usr/bin/google-chrome','/usr/bin/chromium','/usr/bin/chromium-browser'];let executable;
  for(const name of binary)try{await fs.access(name);executable=name;break;}catch{}
  if(!executable)return {blocked:'No existing CI Chromium binary; no browser installed',passed:false};
- const chrome=spawn(executable,['--headless=new','--no-sandbox','--disable-gpu','--disable-background-networking','--disable-component-update','--no-first-run','--no-default-browser-check','--remote-debugging-port=0','--user-data-dir='+directory+'/browser-'+(durable?'durable':'baseline'),'--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost','about:blank'],{stdio:['ignore','ignore','pipe']});
+ const profile=directory+'/browser-'+(durable?'durable':'baseline');
+ const chrome=spawn(executable,['--headless=new','--no-sandbox','--disable-gpu','--disable-background-networking','--disable-component-update','--no-first-run','--no-default-browser-check','--remote-debugging-port=0','--user-data-dir='+profile,'--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost','about:blank'],{stdio:'ignore'});
  let ws;
  try{
-  const endpoint=await new Promise((resolve,reject)=>{let text='';const timer=setTimeout(()=>reject(Error('Browser startup timeout')),15000);chrome.stderr.on('data',b=>{text=(text+b).slice(-4000);const found=text.match(/DevTools listening on (ws:\/\/[^\s]+)/);if(found){clearTimeout(timer);resolve(found[1]);}});chrome.once('exit',()=>{clearTimeout(timer);reject(Error('Existing CI browser exited'));});});
+  const endpoint=await waitForBrowser(chrome,profile);
   ws=new WebSocket(endpoint);await new Promise((r,j)=>{ws.addEventListener('open',r,{once:true});ws.addEventListener('error',j,{once:true});});let id=0,phase='fresh';const pending=new Map(),requests=new Map(),records=[],bodies=[],events=[],frameNavigations=[];let session,targetIdentity,blocked=0,analytics=0;let durableCapture;const streamCapability={supported:0,unavailable:0};
   const call=(method,params={},sessionId=session)=>new Promise((resolve,reject)=>{const n=++id,t=setTimeout(()=>{pending.delete(n);reject(Error('CDP timeout '+method));},10000);pending.set(n,{resolve,reject,t});ws.send(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})}));});
   ws.addEventListener('message',e=>{const m=JSON.parse(String(e.data));if(m.id){const p=pending.get(m.id);if(p){clearTimeout(p.t);pending.delete(m.id);m.error?p.reject(Object.assign(Error(m.error.message),{code:m.error.code})):p.resolve(m.result);}return;}
