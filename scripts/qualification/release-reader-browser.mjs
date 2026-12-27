@@ -106,6 +106,21 @@ export async function qualifyBrowser({origin,slug,directory,setState,durable=tru
   const afterNavigation=await call('Page.getNavigationHistory'),forward=afterNavigation.entries[afterNavigation.currentIndex];phase='history-back';await call('Page.navigateToHistoryEntry',{entryId:prior.id});const backView=await view(),backHistory=await call('Page.getNavigationHistory');if(backHistory.entries[backHistory.currentIndex].id!==prior.id)throw Error('Back did not reach the saved history entry');events.push({phase,view:backView,history:backHistory});phase='history-forward';await call('Page.navigateToHistoryEntry',{entryId:forward.id});const forwardView=await view(),forwardHistory=await call('Page.getNavigationHistory');if(forwardHistory.entries[forwardHistory.currentIndex].id!==forward.id)throw Error('Forward did not reach its saved history entry');events.push({phase,view:forwardView,history:forwardHistory});
   phase='withdrawn-fresh-document';await call('Page.navigate',{url:origin+'/briefings/'+slug+'?fresh=1'});v=await view();events.push({phase,view:v});if(v.approved)throw Error('Fresh withdrawn document displayed approved content');
   phase='capture-controls';const captureControls=[];for(const kind of ['complete','split','canceled','missing-terminal']){await call('Runtime.evaluate',{expression:`(async()=>{const controller=new AbortController();const response=await fetch('/qualification/capture-control?kind=${kind}',{signal:controller.signal,cache:'no-store'});if('${kind}'==='canceled'){await response.body.getReader().read();controller.abort();return 'aborted';}await response.arrayBuffer();return 'consumed';})()`,awaitPromise:true,returnByValue:true});await view();const row=[...requests.values()].find(r=>r.captureControl&&r.controlKind===kind);const clean=row?cleanFailure(row,503):false;const passed=!!row&&(kind==='complete'?clean:kind==='split'?row.markerSeen===true&&!clean:kind==='canceled'?row.terminal==='canceled'&&!clean:row.terminal==='unknown'&&row.terminalSuppressedForControl&&!clean);captureControls.push({kind,passed,evidence:row?publicEvidence(row):null});}
+  if(listing){
+   // A hidden Chromium target can leave React's first streamed Suspense
+   // reveal queued on requestAnimationFrame. Qualify against a foreground
+   // browser, then still require the real hydration and native-input gates.
+   const before=await call('Runtime.evaluate',{expression:'document.visibilityState',returnByValue:true});
+   const emulated=before.result.value!=='visible';
+   if(emulated)await call('Emulation.setFocusEmulationEnabled',{enabled:true});
+   const after=await call('Runtime.evaluate',{expression:`Promise.race([
+    new Promise(resolve=>requestAnimationFrame(()=>resolve({visibility:document.visibilityState,paint:true}))),
+    new Promise(resolve=>setTimeout(()=>resolve({visibility:document.visibilityState,paint:false}),1000))
+   ])`,awaitPromise:true,returnByValue:true});
+   const frame=after.result.value;
+   console.log('NEWS_LISTING_CI_FOREGROUND '+JSON.stringify({before:before.result.value,emulated,after:frame}));
+   if(frame?.visibility!=='visible'||frame?.paint!==true)throw Error('The CI listing target did not become visible and deliver an animation frame');
+  }
   const beforeListing=listing?await readListingMetrics():null;
   const listingResult=listing?await qualifyListingNext({origin,call,setState,setPhase:value=>{phase=value;},requests,browserProblems}):null;
   const afterListing=listing?await readListingMetrics():null;
