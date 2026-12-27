@@ -4,6 +4,7 @@ import {publicReaderSnapshot,type ReaderDb} from './public-reader-snapshot';
 import {englishSourceIds,firstDraftSql,noBriefingReviewRequiredSql} from './briefing-semantic-review';
 import {eligibleForWatch} from './watch-desk';
 import {publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
+import type {BriefingListingCut} from './briefing-listing-compiler';
 // A post appears once. Prefer the current document, including an editorial hold.
 // If only immutable history survives, use the latest archived version of that post.
 // For the live wire, publication begins when the last required editorial gate opens.
@@ -99,7 +100,7 @@ export async function briefingBatch(before:string|null=null,selected:string|null
  const read=(db:ReaderDb)=>readBatch(db,before,selected,snapshot,channel,sourceId);
  return publicReaderSnapshot(read);
 }
-async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string){
+async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string,scanBudget?:{remaining:number}){
  const watch=channel==='watch';
  const historySql=historyQuery(watch);
  const pageSize=watch?48:8;
@@ -125,6 +126,10 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  const scanSize=64;
  const initialSize=watch?52:16;
  const append=async(rows:Record<string,any>[])=>{
+  if(scanBudget){
+   scanBudget.remaining-=rows.length;
+   if(scanBudget.remaining<0)throw Error('Briefing listing bootstrap scan exceeds capacity');
+  }
   const published=await publishedBriefingEntries(rows,db);
   entries.push(...(watch?published.filter(eligibleForWatch):published));
  };
@@ -183,4 +188,41 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  }
  const page=entries.slice(0,pageSize);
  return JSON.parse(JSON.stringify({entries:page,next:entries.length>pageSize?briefingCursor(page[pageSize-1]):null,snapshot}));
+}
+
+
+// Only the dormant compiler uses this entry point. readCut must observe the
+// complete source mutation journal on the same connection as the reader.
+export async function readBriefingListingSnapshot(readCut:(db:ReaderDb)=>Promise<BriefingListingCut>){
+ const {briefingListingBounds}=await import('./briefing-listing-compiler');
+ return publicReaderSnapshot(async db=>{
+  const cut=structuredClone(await readCut(db));
+  const {snapshot,changedIds}=cut;
+  if(new Date(snapshot).toISOString()!==snapshot)throw Error('Invalid briefing listing snapshot');
+  if(changedIds!==null){
+   if(changedIds.length>briefingListingBounds.changes||new Set(changedIds).size!==changedIds.length||
+      !changedIds.every(briefingItemId))throw Error('Invalid briefing listing changes');
+   if(!changedIds.length)return {cut,entries:[]};
+   const rows=(await db.query(historyQuery(false,true)+`
+    SELECT *,${stampSql} AS briefing_published_at FROM history
+    WHERE translation_ready AND publication_time<=$1 ORDER BY publication_time DESC,id DESC`,
+    [snapshot,changedIds,englishSourceIds])).rows;
+   return {cut,entries:await publishedBriefingEntries(rows,db)};
+  }
+
+  // Bootstrap against one repeatable-read snapshot. Never install a prefix if
+  // the approved history does not fit the validated bounds.
+  const entries:any[]=[];
+  const budget={remaining:briefingListingBounds.scannedRows};
+  let before:string|null=null;
+  do{
+   const page=await readBatch(db,before,null,snapshot,'reader',undefined,budget);
+   await db.query('CLOSE reader_window');
+   entries.push(...page.entries);
+   if(entries.length>briefingListingBounds.rows||
+      (entries.length===briefingListingBounds.rows&&page.next))throw Error('Briefing listing bootstrap exceeds capacity');
+   before=page.next;
+  }while(before);
+  return {cut,entries};
+ });
 }

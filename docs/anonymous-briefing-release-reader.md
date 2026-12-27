@@ -173,3 +173,74 @@ this function does not atomically couple an external source transaction to a
 network socket or recall bytes already delivered. No signature/lease or TTL
 alone supplies that missing guarantee. Production identity, independent replica,
 withdrawal fencing and interactive route parity remain unverified and unmounted.
+
+## Dormant anonymous listing compiler
+
+`readBriefingListingSnapshot` accepts a source-cut callback on the same
+repeatable-read connection as the existing reader gates. The callback must
+return a complete cut of affected item IDs, or explicitly request a complete
+bootstrap. It must include newly eligible rows that share a publication
+timestamp, the effects of translation or source changes, rows that disappeared,
+and any closed and reopened approval. A source change advances the cut identity
+even when the resulting display and its publication timestamp stay equal.
+Wall-clock timestamps, a latest-row query, and a processing cursor alone are
+insufficient.
+
+The compiler builds the existing listing registry, eight-item pages, ordered
+continuation directory, and exact approved step payloads. Pinned briefings use
+the current Briefings alias and retain their original source URL. Eligible
+unpinned briefings retain their current story path and null CID. It never uses a
+mutable source body as an IPFS document. It preserves the exact PostgreSQL
+microsecond plus item-ID sort key. A trusted publication renderer must provide
+HTML, with RSC optional. The tests supply a synthetic renderer. A production
+renderer, browser-compatible continuation handling, and global short-ID
+uniqueness beyond the compiled cohort still need qualification.
+
+The compiler tracks the last accepted cut and hashes each approved display once.
+An unchanged result reuses the entire listing. An additive cut can keep one
+previous view. Any replacement, withdrawal, policy change, or intervening loss
+of authority retires old views. The runtime fence still verifies today's
+authority before using any retained view. At most 128 changed IDs are admitted
+per delta, with a complete bootstrap capped at 8,192 rows and 65,536 fetched
+candidate rows. File size is capped at 60,000 bytes, and unique release bytes
+at 32 MiB. Limits fail the whole candidate. A bootstrap query can still examine
+more rows inside PostgreSQL than it returns. These limits do not establish that
+a production bootstrap fits. The v1 page descriptor binds its edition and
+snapshot. A changed edition rebuilds its bounded page descriptors and exact
+navigation representations while reusing unchanged content-addressed steps.
+Coalesce source changes into bounded publisher cuts. Per-item rebuilds of
+full history should not be scheduled.
+
+### Publication and withdrawal integration
+
+The earliest application-owned mutation seams are:
+
+- `reviewBriefingSemantics` locks the public item and current document, then
+  writes the exact fingerprint decision and audit in one transaction.
+- `reviewTranslation` locks and checks the exact translation result before its
+  decision and audit. Translation settlement in `lib/translation.ts` can
+  invalidate a prior result and also needs to map affected items.
+- `saveStory` first installs the leased draft and `saveStoryCid` updates the
+  pin and inserts its immutable version in their existing transactions.
+- `storeItems` changes title, source evidence, metadata and archive selection
+  in its own transaction. Public summary writers in `editor-worker.ts` and
+  `publish.ts`, separate archive maintenance, and policy/source catalogue
+  changes must be reconciled before relying on the journal. The private
+  newspaper workflow in `reviewed-publication.ts` is a different authority.
+
+No single current writer owns all these mutations. The live hook is dormant.
+An activation needs a complete journal and a current-generation fence that
+closes before eligibility changes are externally observable. Begin on the
+existing independent fence before changing source visibility. Reconcile
+unknown outcomes using current committed readback. Condition source install on
+the exact source cut and prior installed generation in one transaction. Sign
+the existing shared manifest domain and require private stage and exact byte
+readback of its signed manifest and every required descriptor at both independent
+stores. Reused CIDs remain in the readback plan. A private staging receipt
+carries zero authority to serve. On rollback, a publisher restored behind the
+independent fence cannot open a retired view.
+
+Fixture tests use the published reader and its synthetic PostgreSQL approvals,
+then separately exercise two private byte stores and the existing signed
+observer, atomic fence and listing reader. These tests establish no production
+mirror, approval journal, staging capability or serving contract.

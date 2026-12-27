@@ -5,7 +5,7 @@ import {sources as catalogue} from '../../lib/catalog';
 import {sourceEvidence} from '../../lib/source-evidence';
 import {saveStory} from '../../lib/story-documents';
 import {feedDisplay,publicFeedBatch} from '../../lib/public-feed';
-import {briefingBatch} from '../../lib/briefing-feed';
+import {briefingBatch,readBriefingListingSnapshot} from '../../lib/briefing-feed';
 import {translationKey,translationStatus} from '../../lib/translation';
 import {completedBriefings} from '../../lib/completed-briefings';
 import {englishDigestItems} from '../../lib/digest-language';
@@ -73,10 +73,21 @@ try{
  await d.query("UPDATE translations SET completed_at='2026-11-27T11:57:00Z' WHERE key=$1",[key]);
  await d.query('UPDATE quality_reviews SET reviewed_at=$2 WHERE artifact_id=$1',[key,release]);
  const row=(await d.query('SELECT * FROM items WHERE id=$1',[id])).rows[0];
+ const compilerSnapshot=new Date(snapshot).toISOString();
+ const readChanged=(changedIds:string[])=>readBriefingListingSnapshot(async db=>{
+  // A synthetic cut on the same connection. Production has no all-writer journal.
+  assert.equal((await db.query('SELECT 1 AS proof')).rows[0].proof,1);
+  return {snapshot:compilerSnapshot,changedIds,sourceRevision:'1'.repeat(64),priorSourceRevision:'0'.repeat(64),
+   sequence:2,invalidateRetained:false,policyDigest:'2'.repeat(64)};
+ });
  async function checkPublication(visible:boolean){
   const expected=visible?[result.title]:[];
   const website=await feedDisplay([row]);
   const reader=(await briefingBatch(null,id,snapshot)).entries.filter(i=>i.id===id);
+  const source=(await readChanged([id])).entries;
+  assert.deepEqual(source.map(i=>[i.id,i.title,i.briefing_published_at,i.cid]),
+   reader.map(i=>[i.id,i.title,i.briefing_published_at,i.cid]));
+  assert(source.every(i=>i.source_context===undefined));
   const wire=(await briefingBatch(null,null,snapshot,'watch','eco')).entries;
   const [receipt]=await translationStatus([key]);
   const candidates=await completedBriefings([row]);
@@ -130,6 +141,32 @@ try{
  assert.ok(!(await publicFeedBatch(snapshot,heldPage.next)).items.some(i=>i.id===readyId));
  await d.query("UPDATE items SET fetched_at=$2::timestamptz-interval '1 day',owner_id='00000000-0000-0000-0000-000000000001' WHERE id=$1",[readyId,snapshot]);
  assert.equal((await briefingBatch(null,readyId,snapshot)).entries.length,0);
+ assert.equal((await readChanged([readyId])).entries.length,0);
+ const bootstrap=await readBriefingListingSnapshot(async()=>({
+  snapshot:compilerSnapshot,changedIds:null,sourceRevision:'1'.repeat(64),priorSourceRevision:null,
+  sequence:1,invalidateRetained:false,policyDigest:'2'.repeat(64),
+ }));
+ const readerHistory=[];
+ let position:string|null=null;
+ do{
+  const page=await briefingBatch(position,null,compilerSnapshot);
+  position=page.next;
+  readerHistory.push(...page.entries.map(i=>[i.id,i.briefing_published_at,i.cid]));
+ }while(position);
+ assert.deepEqual(bootstrap.entries.map(i=>[i.id,i.briefing_published_at,i.cid]),readerHistory);
+ assert.equal(bootstrap.entries.length,37);
+ const archivedId=(9).toString(16).padStart(64,'0'),archiveCid='b'+'c'.repeat(58);
+ await d.query("INSERT INTO briefing_versions(item_id,document,cid,created_at) SELECT item_id,document,$2,generated_at FROM story_documents WHERE item_id=$1",[archivedId,archiveCid]);
+ const stillCurrent=await readChanged([archivedId]);
+ assert.equal(stillCurrent.entries[0].cid,null,'Current unpinned document shadows archive');
+ await d.query("UPDATE story_documents SET document=jsonb_set(document,'{evidence,revision}',to_jsonb('stale'::text)) WHERE item_id=$1",[archivedId]);
+ assert.equal((await readChanged([archivedId])).entries.length,0,'Held current revision cannot revive archive');
+ await d.query("DELETE FROM story_documents WHERE item_id=$1",[archivedId]);
+ const savedArchive=(await readChanged([archivedId])).entries[0];
+ assert.equal(savedArchive.cid,archiveCid);
+ assert.equal(savedArchive.url,'https://example.org/'+archivedId);
+ assert.equal(savedArchive.briefing_published_at,(await briefingBatch(null,archivedId,compilerSnapshot)).entries[0].briefing_published_at);
+
  await d.query("UPDATE items SET owner_id=NULL WHERE id=$1",[readyId]);
  // Category selection precedes the page limit.
  await d.query("UPDATE items SET kind='podcast' WHERE id BETWEEN $1 AND $2",[(10).toString(16).padStart(64,'0'),(24).toString(16).padStart(64,'0')]);
