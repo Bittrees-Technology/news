@@ -1,0 +1,248 @@
+const wire = { url: 'https://feed.bittrees.org/wire.json', variant: 'wire', contentType: 'application/json; charset=utf-8' };
+const rss = { url: 'https://feed.bittrees.org/rss.xml', variant: 'rss', contentType: 'application/rss+xml; charset=utf-8' };
+const maxBytes = 60_000;
+const deadlineMs = 2_500;
+const mirrorDeadlineMs = 600;
+const receiptLimit = 32;
+const hexDigest = /^[a-f0-9]{64}$/;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const fileCid = /^bafybei[a-z2-7]{52}$/;
+const encoder = new TextEncoder();
+const noStore = {
+  'Cache-Control': 'private, no-store, no-transform',
+  'CDN-Cache-Control': 'no-store',
+  'Cloudflare-CDN-Cache-Control': 'no-store',
+  'Vercel-CDN-Cache-Control': 'no-store',
+};
+
+const unavailable = () => new Response(null, {
+  status: 503, headers: { ...noStore, 'Retry-After': '10' },
+});
+const denied = () => new Response(null, { status: 404, headers: noStore });
+
+async function sha256(bytes) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+}
+
+async function digest(bytes) {
+  return Array.from(await sha256(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function varint(value) {
+  const bytes = [];
+  while (value > 127) {
+    bytes.push((value & 127) | 128);
+    value >>>= 7;
+  }
+  bytes.push(value);
+  return bytes;
+}
+
+// Match the News Feed prototype's single-block CIDv1 DAG-PB/UnixFS profile.
+async function unixFsCid(bytes) {
+  const length = varint(bytes.length);
+  const filePrefix = [8, 2, 18, ...length];
+  const fileSuffix = [24, ...length];
+  const prefix = [10, ...varint(filePrefix.length + bytes.length + fileSuffix.length), ...filePrefix];
+  const block = new Uint8Array(prefix.length + bytes.length + 1 + length.length);
+  block.set(prefix);
+  block.set(bytes, prefix.length);
+  block.set(fileSuffix, prefix.length + bytes.length);
+
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+  const cid = [1, 112, 18, 32, ...await sha256(block)];
+  let word = 0;
+  let bits = 0;
+  let output = 'b';
+  for (const byte of cid) {
+    word = (word << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      output += alphabet[(word >>> bits) & 31];
+    }
+    word &= (1 << bits) - 1;
+  }
+  return bits ? output + alphabet[word << (5 - bits)] : output;
+}
+
+function within(signal, run) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return run();
+    }).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+function extend(context, task) {
+  try { context?.waitUntil?.(task); } catch { /* The public response does not depend on deferred work. */ }
+}
+
+async function verifiedBytes(response, artifact, signal) {
+  if (response?.status !== 200 || response.redirected || !response.body) return null;
+  const stream = response.body.getReader();
+  const bytes = new Uint8Array(artifact.bytes);
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await within(signal, () => stream.read());
+      if (done) break;
+      if (!value.byteLength || length + value.byteLength > bytes.length) return null;
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
+    if (length !== bytes.length || await digest(bytes) !== artifact.digest) return null;
+    return await unixFsCid(bytes) === artifact.cid ? bytes : null;
+  } finally {
+    void stream.cancel().catch(() => {});
+  }
+}
+
+function currentPublication(value, nonce, now, mirrorIds, representation) {
+  if (value?.version !== 1 || value.url !== representation.url || value.nonce !== nonce ||
+      !uuid.test(value.incarnation) || !Number.isSafeInteger(value.epoch) || value.epoch < 1 ||
+      !hexDigest.test(value.policyDigest) || !Number.isSafeInteger(value.issuedAt) ||
+      !Number.isSafeInteger(value.expiresAt) || value.issuedAt > now + 100 || value.expiresAt <= now ||
+      value.expiresAt <= value.issuedAt || value.expiresAt - value.issuedAt > 2_000) return null;
+  if (value.status === 'withheld' && value.matchCount === 0 && value.artifact === null &&
+      value.releaseId === null && value.manifestCid === null && value.manifestDigest === null) return { status: 'withheld' };
+
+  const artifact = value.artifact;
+  if (value.status !== 'published' || value.matchCount !== 1 || !uuid.test(value.releaseId) || !fileCid.test(value.manifestCid) ||
+      !hexDigest.test(value.manifestDigest) ||
+      !artifact || artifact.variant !== representation.variant || !fileCid.test(artifact.cid) || !hexDigest.test(artifact.digest) ||
+      !Number.isSafeInteger(artifact.bytes) || artifact.bytes < 1 || artifact.bytes > maxBytes ||
+      !Array.isArray(value.availableMirrors) || value.availableMirrors.length < 1 ||
+      value.availableMirrors.length > mirrorIds.size || new Set(value.availableMirrors).size !== value.availableMirrors.length ||
+      !value.availableMirrors.every(id => mirrorIds.has(id))) return null;
+
+  const identity = {
+    version: 1, url: representation.url, incarnation: value.incarnation, epoch: value.epoch,
+    policyDigest: value.policyDigest, releaseId: value.releaseId,
+    manifestCid: value.manifestCid, manifestDigest: value.manifestDigest,
+    variant: representation.variant, cid: artifact.cid, digest: artifact.digest, bytes: artifact.bytes,
+  };
+  return { status: 'published', identity, mirrors: value.availableMirrors.slice() };
+}
+
+// observe must verify News's signed, nonce-bound current decision and matching approved
+// manifest, including custody availability. It has no reader database fallback. The
+// supplied mirror functions are fixed by the deployment and must bound their streams.
+// Bind cache to a dedicated, named Cache that cannot answer the public URL directly.
+function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, clock = Date.now }, representation) {
+  const approvedMirrors = new Map(mirrors);
+  let flight;
+  const pendingReceipts = new Set();
+
+  async function current(signal) {
+    const nonce = crypto.randomUUID();
+    const value = await within(signal, () => observe({ url: representation.url, nonce, signal }));
+    return currentPublication(value, nonce, clock(), approvedMirrors, representation);
+  }
+
+  async function load(publication, key, signal) {
+    const { identity, mirrors: available } = publication;
+    try {
+      const cacheSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
+      const hit = await within(cacheSignal, () => cache.match(key));
+      const bytes = await verifiedBytes(hit, identity, cacheSignal);
+      if (bytes) return bytes;
+    } catch { /* An unavailable or corrupt byte cache is a cache miss. */ }
+
+    for (const id of available) {
+      try {
+        const mirrorSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
+        const copy = await within(mirrorSignal, () => approvedMirrors.get(id)(identity, mirrorSignal));
+        const bytes = await verifiedBytes(copy, identity, mirrorSignal);
+        if (!bytes) continue;
+        const immutable = new Response(bytes, { headers: { 'Cache-Control': 'public, max-age=31536000, immutable' } });
+        const cacheSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
+        await within(cacheSignal, () => cache.put(key, immutable)).catch(() => {});
+        return bytes;
+      } catch { /* Try the next approved mirror for this exact identity. */ }
+    }
+    return null;
+  }
+
+  async function bytesFor(publication, signal, context) {
+    const { cid, digest: hash, bytes } = publication.identity;
+    const key = new Request(`https://feed.bittrees.org/__feed-byte-cache/${cid}/${hash}/${bytes}`);
+    const flightKey = JSON.stringify([key.url, publication.mirrors]);
+    // At most one bounded cold read per isolate. Concurrent consumers of the same
+    // representation join it; a different generation waits for the slot to clear.
+    while (flight && flight.key !== flightKey) {
+      const previous = flight.done;
+      await within(signal, () => previous);
+    }
+    if (!flight) {
+      const done = load(publication, key, AbortSignal.timeout(deadlineMs));
+      flight = { key: flightKey, done };
+      void done.finally(() => { flight = undefined; }).catch(() => {});
+      // Keep that request's I/O alive if its client disconnects. Other callers only
+      // receive the completed Uint8Array, never a request, response or stream.
+      extend(context, done);
+    }
+    const pending = flight.done;
+    return within(signal, () => pending);
+  }
+
+  function record(identity, servedAt, context) {
+    if (!recordFirstServe || typeof context?.waitUntil !== 'function' || pendingReceipts.size >= receiptLimit) return;
+    const input = JSON.stringify({ ...identity, servedAt });
+    if (pendingReceipts.has(input)) return;
+    pendingReceipts.add(input);
+    const task = (async () => {
+      const operationId = await digest(encoder.encode(input));
+      const signal = AbortSignal.timeout(mirrorDeadlineMs);
+      await within(signal, () => recordFirstServe({ ...identity, servedAt, operationId }, signal));
+    })().catch(() => {}).finally(() => pendingReceipts.delete(input));
+    extend(context, task);
+  }
+
+  return async function read(request, context) {
+    if (request.url !== representation.url) return null;
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return new Response(null, { status: 405, headers: { ...noStore, Allow: 'GET, HEAD' } });
+    }
+    if (['authorization', 'cookie', 'rsc', 'range', 'next-router-state-tree', 'next-router-prefetch']
+      .some(name => request.headers.has(name))) return denied();
+
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(deadlineMs)]);
+    try {
+      const before = await current(signal);
+      if (before?.status === 'withheld') return denied();
+      if (!before) return unavailable();
+      const bytes = await bytesFor(before, signal, context);
+      const etag = '"' + await digest(encoder.encode(JSON.stringify(before.identity))) + '"';
+      const after = await current(signal);
+      if (after?.status === 'withheld') return denied();
+      if (!bytes || !after || JSON.stringify(after.identity) !== JSON.stringify(before.identity)) return unavailable();
+
+      const headers = { ...noStore, 'Cache-Control': 'private, no-cache, must-revalidate, no-transform',
+        'Content-Type': representation.contentType, 'Content-Language': 'en', ETag: etag };
+      const validators = request.headers.get('If-None-Match') ?? '';
+      if (validators.length <= 1_024 && validators.split(',').some(value => {
+        const tag = value.trim().replace(/^W\//, '');
+        return tag === etag || tag === '*';
+      })) return new Response(null, { status: 304, headers });
+      if (request.method === 'HEAD') return new Response(null, { headers });
+      const response = new Response(bytes, { headers });
+      record(before.identity, clock(), context);
+      return response;
+    } catch {
+      return unavailable();
+    }
+  };
+}
+
+export function createFeedWireHandler(dependencies) {
+  return createFeedArtifactHandler(dependencies, wire);
+}
+
+export function createFeedRssHandler(dependencies) {
+  return createFeedArtifactHandler(dependencies, rss);
+}
