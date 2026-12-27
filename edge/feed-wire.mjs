@@ -1,6 +1,7 @@
-const wire = { url: 'https://feed.bittrees.org/wire.json', variant: 'wire', contentType: 'application/json; charset=utf-8' };
-const rss = { url: 'https://feed.bittrees.org/rss.xml', variant: 'rss', contentType: 'application/rss+xml; charset=utf-8' };
-const maxBytes = 60_000;
+export const feedUrls = Object.freeze({ wire: 'https://feed.bittrees.org/wire.json', rss: 'https://feed.bittrees.org/rss.xml' });
+const wire = { url: feedUrls.wire, variant: 'wire', contentType: 'application/json; charset=utf-8' };
+const rss = { url: feedUrls.rss, variant: 'rss', contentType: 'application/rss+xml; charset=utf-8' };
+export const maximumFeedFileBytes = 60_000;
 const deadlineMs = 2_500;
 const mirrorDeadlineMs = 600;
 const receiptLimit = 32;
@@ -18,7 +19,7 @@ const noStore = {
 const unavailable = () => new Response(null, {
   status: 503, headers: { ...noStore, 'Retry-After': '10' },
 });
-const denied = () => new Response(null, { status: 404, headers: noStore });
+export const denyFeedRequest = () => new Response(null, { status: 404, headers: noStore });
 
 async function sha256(bytes) {
   return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
@@ -39,7 +40,7 @@ function varint(value) {
 }
 
 // Match the News Feed prototype's single-block CIDv1 DAG-PB/UnixFS profile.
-async function unixFsCid(bytes) {
+export async function feedFileCid(bytes) {
   const length = varint(bytes.length);
   const filePrefix = [8, 2, 18, ...length];
   const fileSuffix = [24, ...length];
@@ -64,6 +65,11 @@ async function unixFsCid(bytes) {
     word &= (1 << bits) - 1;
   }
   return bits ? output + alphabet[word << (5 - bits)] : output;
+}
+
+export async function matchesFeedFile(bytes, cid, hash) {
+  return bytes instanceof Uint8Array && bytes.byteLength > 0 && bytes.byteLength <= maximumFeedFileBytes &&
+    await digest(bytes) === hash && await feedFileCid(bytes) === cid;
 }
 
 function within(signal, run) {
@@ -95,27 +101,38 @@ async function verifiedBytes(response, artifact, signal) {
       bytes.set(value, length);
       length += value.byteLength;
     }
-    if (length !== bytes.length || await digest(bytes) !== artifact.digest) return null;
-    return await unixFsCid(bytes) === artifact.cid ? bytes : null;
+    return length === bytes.length && await matchesFeedFile(bytes, artifact.cid, artifact.digest) ? bytes : null;
   } finally {
     void stream.cancel().catch(() => {});
   }
 }
 
+export function isFreshFeedDecision(value, url, nonce, now) {
+  return value?.version === 1 && value.url === url && value.nonce === nonce &&
+    uuid.test(value.incarnation) && Number.isSafeInteger(value.epoch) && value.epoch > 0 &&
+    hexDigest.test(value.policyDigest) && Number.isSafeInteger(value.issuedAt) &&
+    Number.isSafeInteger(value.expiresAt) && value.issuedAt <= now + 100 && value.expiresAt > now &&
+    value.expiresAt > value.issuedAt && value.expiresAt - value.issuedAt <= 2_000;
+}
+
+export function isWithheldFeedDecision(value) {
+  return value.status === 'withheld' && value.matchCount === 0 && value.releaseId === null &&
+    value.manifestCid === null && value.manifestDigest === null;
+}
+
+export function hasFeedManifest(value) {
+  return value.status === 'published' && value.matchCount === 1 && uuid.test(value.releaseId) &&
+    fileCid.test(value.manifestCid) && hexDigest.test(value.manifestDigest);
+}
+
 function currentPublication(value, nonce, now, mirrorIds, representation) {
-  if (value?.version !== 1 || value.url !== representation.url || value.nonce !== nonce ||
-      !uuid.test(value.incarnation) || !Number.isSafeInteger(value.epoch) || value.epoch < 1 ||
-      !hexDigest.test(value.policyDigest) || !Number.isSafeInteger(value.issuedAt) ||
-      !Number.isSafeInteger(value.expiresAt) || value.issuedAt > now + 100 || value.expiresAt <= now ||
-      value.expiresAt <= value.issuedAt || value.expiresAt - value.issuedAt > 2_000) return null;
-  if (value.status === 'withheld' && value.matchCount === 0 && value.artifact === null &&
-      value.releaseId === null && value.manifestCid === null && value.manifestDigest === null) return { status: 'withheld' };
+  if (!isFreshFeedDecision(value, representation.url, nonce, now)) return null;
+  if (isWithheldFeedDecision(value) && value.artifact === null) return { status: 'withheld' };
 
   const artifact = value.artifact;
-  if (value.status !== 'published' || value.matchCount !== 1 || !uuid.test(value.releaseId) || !fileCid.test(value.manifestCid) ||
-      !hexDigest.test(value.manifestDigest) ||
-      !artifact || artifact.variant !== representation.variant || !fileCid.test(artifact.cid) || !hexDigest.test(artifact.digest) ||
-      !Number.isSafeInteger(artifact.bytes) || artifact.bytes < 1 || artifact.bytes > maxBytes ||
+  if (!hasFeedManifest(value) || !artifact || artifact.variant !== representation.variant ||
+      !fileCid.test(artifact.cid) || !hexDigest.test(artifact.digest) || !Number.isSafeInteger(artifact.bytes) ||
+      artifact.bytes < 1 || artifact.bytes > maximumFeedFileBytes ||
       !Array.isArray(value.availableMirrors) || value.availableMirrors.length < 1 ||
       value.availableMirrors.length > mirrorIds.size || new Set(value.availableMirrors).size !== value.availableMirrors.length ||
       !value.availableMirrors.every(id => mirrorIds.has(id))) return null;
@@ -209,17 +226,17 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
       return new Response(null, { status: 405, headers: { ...noStore, Allow: 'GET, HEAD' } });
     }
     if (['authorization', 'cookie', 'rsc', 'range', 'next-router-state-tree', 'next-router-prefetch']
-      .some(name => request.headers.has(name))) return denied();
+      .some(name => request.headers.has(name))) return denyFeedRequest();
 
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(deadlineMs)]);
     try {
       const before = await current(signal);
-      if (before?.status === 'withheld') return denied();
+      if (before?.status === 'withheld') return denyFeedRequest();
       if (!before) return unavailable();
       const bytes = await bytesFor(before, signal, context);
       const etag = '"' + await digest(encoder.encode(JSON.stringify(before.identity))) + '"';
       const after = await current(signal);
-      if (after?.status === 'withheld') return denied();
+      if (after?.status === 'withheld') return denyFeedRequest();
       if (!bytes || !after || JSON.stringify(after.identity) !== JSON.stringify(before.identity)) return unavailable();
 
       const headers = { ...noStore, 'Cache-Control': 'private, no-cache, must-revalidate, no-transform',
