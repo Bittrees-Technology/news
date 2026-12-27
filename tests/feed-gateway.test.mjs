@@ -4,8 +4,9 @@ import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { Socket } from 'node:net';
 import test from 'node:test';
-import { createFeedGateway, feedPayloadCacheName } from '../edge/feed-gateway.mjs';
+import { createFeedGateway, createFeedSemanticArchiveGateway, feedPayloadCacheName, legacySemanticArchiveParams } from '../edge/feed-gateway.mjs';
 import { feedUrls } from '../edge/feed-wire.mjs';
+import { semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
 import { canonical, describeFile, digest, domains, publicationRoute } from '../lib/news-publication-authority.mjs';
 
 const keys = generateKeyPairSync('ed25519');
@@ -22,7 +23,19 @@ function seal(domain, value, signer = keys.privateKey) {
   return Buffer.from(canonical({ value, keyId, signature }));
 }
 
+const semanticBody = Buffer.from(JSON.stringify({
+  window: 'all', coverage: { briefings: 8, words: 6, counted_at: '2026-12-27T12:00:00.000Z' },
+  focus: { key: 'port', label: 'Port', first_seen: '2026-12-26T14:00:00.000Z',
+    last_seen: '2026-12-27T11:00:00.000Z', reports: 8, publishers: 2, recent: 3, baseline: 1 },
+  connections: [
+    { key: 'docks', label: 'Docks', relation: 'mentioned together', reports: 4, publishers: 2, origins: 2, group: 'Topics' },
+    { key: 'freight', label: 'Freight', relation: 'mentioned together', reports: 3, publishers: 2, origins: 2, group: 'Topics' },
+  ],
+  pairConnections: [{ left: 'docks', right: 'freight', reports: 3, origins: 2 }],
+  ready: true,
+}));
 const bodies = {
+  'semantic-archive-overview': semanticBody,
   wire: Buffer.from(readFileSync(new URL('./fixtures/feed-wire-v1.json', import.meta.url), 'utf8').trimEnd()),
   rss: Buffer.from(readFileSync(new URL('./fixtures/feed-rss-v1.xml', import.meta.url), 'utf8').trimEnd()),
 };
@@ -74,11 +87,12 @@ async function setup(t, local) {
   }
 
   async function stage(url, { manifestChange = {}, signer, generation = (current.get(url)?.generation ?? 0) + 1,
-    epoch = current.get(url)?.epoch ?? 1 } = {}) {
+    epoch = current.get(url)?.epoch ?? 1, validThrough = state.now + 5_000 } = {}) {
     const route = scope(url);
     const identity = {
       incarnation: current.get(url)?.incarnation ?? randomUUID(),
       generation, epoch, policyDigest: 'a'.repeat(64), releaseId: randomUUID(),
+      ...(url === semanticArchiveUrl ? { validThrough } : {}),
     };
     const body = bodies[route.variant];
     const artifact = await describeFile(body);
@@ -100,7 +114,7 @@ async function setup(t, local) {
   function withdrawal(url) {
     const old = current.get(url);
     return { ...old, generation: old.generation + 1, epoch: old.epoch + 1, status: 'withheld',
-      releaseId: null, manifest: null };
+      releaseId: null, manifest: null, ...(url === semanticArchiveUrl ? { validThrough: null } : {}) };
   }
 
   for (const url of Object.values(feedUrls)) install(url, await stage(url));
@@ -113,7 +127,7 @@ async function setup(t, local) {
       if (state.replay) return previous.get(url);
       const head = current.get(url);
       const decision = { ...scope(url), ...head, kind: 'news-current-publication', nonce,
-        issuedAt: state.now, expiresAt: state.now + 1_000,
+        issuedAt: state.now, expiresAt: Math.min(state.now + 1_000, head.validThrough ?? Infinity),
         availableMirrors: head.status === 'withheld' ? [] : mirrors.filter(id => !state.unavailable.has(id)),
         ...state.decisionChange };
       if (state.untrusted) return Buffer.from(canonical(decision));
@@ -165,6 +179,7 @@ async function setup(t, local) {
   };
   const context = { waitUntil(task) { tasks.push(task); } };
   let dispatch = createFeedGateway(deps);
+  const semantic = createFeedSemanticArchiveGateway(deps);
   const request = (url, init) => dispatch(new Request(url, init), context);
   async function entry(request) {
     const answer = await dispatch(request, context);
@@ -178,6 +193,7 @@ async function setup(t, local) {
       ? new Response(null, { status: 304, headers }) : new Response(bytes, { headers });
   }
   return { state, trace, cached, receipts, entry, request, current, fence, stage, install, withdrawal,
+    semanticRequest: (url, original, init) => semantic(new Request(url, init), original, context),
     async purge() { throw Error('Purge unavailable'); },
     restart() { dispatch = createFeedGateway(deps); },
     drain: () => Promise.all(tasks),
@@ -467,4 +483,108 @@ test('loopback gateway keeps RSS and sitemap isolated in both host directions', 
   assert.deepEqual(edge.trace, ['current', 'current', 'fence']);
   await edge.drain();
   assert.equal(edge.receipts.length, 1);
+});
+
+
+const semanticPath = 'https://feed.bittrees.org/semantic.json';
+const semanticAliases = [
+  '?window=all&view=map',
+  '?view=map',
+  '?view=map&window=all&q=ignored&term=ignored&before=invalid&after=ignored&related=ignored&unknown=x',
+  '?view=map&view=vocabulary&window=all&window=72h',
+  '?%76iew=m%61p&window=a%6Cl',
+  '?view=map&window=all&',
+].map(query => semanticPath + query);
+
+test('the dormant archive serves one signed body and ETag for the original URL and all six aliases', async t => {
+  const edge = await setup(t);
+  edge.install(semanticArchiveUrl, await edge.stage(semanticArchiveUrl));
+  const first = await edge.semanticRequest(semanticArchiveUrl, semanticArchiveUrl);
+  const etag = first.headers.get('etag');
+  assert.match(etag, /^"[0-9a-f]{64}"$/);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('Content-Type'), 'application/json; charset=utf-8');
+  assert.equal(first.headers.get('Cloudflare-CDN-Cache-Control'), 'no-store');
+  assert.deepEqual(Buffer.from(await first.arrayBuffer()), semanticBody);
+  assert.deepEqual(edge.trace, ['current', 'manifest', 'fence', 'cache:match', 'mirror:' + mirrors[0], 'cache:put', 'current', 'fence']);
+  for (const alias of semanticAliases) {
+    edge.trace.length = 0;
+    const warm = await edge.semanticRequest(alias, alias, { headers: { 'If-None-Match': etag } });
+    assert.equal(warm.status, 304, alias);
+    assert.equal(warm.headers.get('etag'), etag);
+    assert.equal(await warm.text(), '');
+    const unconditional = await edge.semanticRequest(alias, alias, { headers: { 'If-None-Match': '"older"' } });
+    assert.equal(unconditional.status, 200, alias);
+    assert.equal(unconditional.headers.get('etag'), etag);
+    assert.deepEqual(Buffer.from(await unconditional.arrayBuffer()), semanticBody);
+    assert.deepEqual(edge.trace, ['current', 'fence', 'cache:match', 'current', 'fence',
+      'current', 'fence', 'cache:match', 'current', 'fence']);
+  }
+  await edge.drain();
+  assert.deepEqual(edge.receipts, [], 'Semantic reads do not invoke the appearance sink');
+});
+
+test('semantic withdrawal, authority outage and deadline are terminal even with warm bytes and a matching ETag', async t => {
+  const edge = await setup(t);
+  const active = await edge.stage(semanticArchiveUrl);
+  edge.install(semanticArchiveUrl, active);
+  const ready = await edge.semanticRequest(semanticArchiveUrl, semanticArchiveUrl);
+  assert.equal(ready.status, 200);
+  const init = { headers: { 'If-None-Match': ready.headers.get('etag') } };
+  const alias = semanticAliases[1];
+
+  edge.state.fenceOffline = true;
+  edge.trace.length = 0;
+  assert.equal((await edge.semanticRequest(alias, alias, init)).status, 503);
+  assert.deepEqual(edge.trace, ['current', 'fence']);
+
+  edge.state.fenceOffline = false;
+  edge.install(semanticArchiveUrl, edge.withdrawal(semanticArchiveUrl));
+  edge.trace.length = 0;
+  assert.equal((await edge.semanticRequest(alias, alias, init)).status, 404);
+  assert.deepEqual(edge.trace, ['current', 'fence']);
+
+  edge.install(semanticArchiveUrl, active);
+  edge.state.now = active.validThrough - 1;
+  edge.state.onCache = () => { edge.state.now = active.validThrough; };
+  edge.trace.length = 0;
+  const expiredDuringRead = await edge.semanticRequest(alias, alias, init);
+  assert.equal(expiredDuringRead.status, 503);
+  assert.equal(expiredDuringRead.headers.get('etag'), null);
+  assert.deepEqual(edge.trace, ['current', 'fence', 'cache:match', 'current']);
+  edge.trace.length = 0;
+  assert.equal((await edge.semanticRequest(alias, alias, init)).status, 503);
+  assert.deepEqual(edge.trace, ['current']);
+  await edge.drain();
+  assert.deepEqual(edge.receipts, []);
+});
+
+test('only authenticated original legacy scope can be handed to the dormant origin seam', async t => {
+  const edge = await setup(t);
+  const excluded = 'https://feed.bittrees.org/path/%2e%2e/semantic.json?view=map&window=all';
+  const direct = 'https://news.bittrees.org/watch-wire/semantic.json?view=map';
+  const forwarded = { 'X-Forwarded-Host': 'feed.bittrees.org', 'X-Original-URL': semanticArchiveUrl };
+  for (const [url, original] of [
+    [semanticArchiveUrl, undefined], [direct, undefined], [direct, direct],
+    [direct, semanticArchiveUrl], [excluded, excluded], [semanticArchiveUrl, semanticAliases[0]],
+  ]) {
+    const response = await edge.semanticRequest(url, original, { headers: forwarded });
+    assert.equal(response.status, 404, url);
+    assert.equal(response.headers.get('Cache-Control'), 'private, no-store, no-transform');
+    assert.equal(await response.text(), '');
+  }
+  assert.equal((await edge.semanticRequest(semanticArchiveUrl, semanticArchiveUrl,
+    { headers: { Host: 'news.bittrees.org' } })).status, 404);
+  for (const query of ['?view=map&source=port-test', '?view=map&window=72h&window=all',
+    '?view=map&source=&source=port-test', '?view=map&window=invalid&window=all', '?view=vocabulary&view=map']) {
+    const legacy = semanticPath + query;
+    assert.equal(await edge.semanticRequest(legacy, legacy), null);
+    assert.deepEqual([...legacySemanticArchiveParams(legacy)], [...new URL(legacy).searchParams]);
+  }
+  for (const raw of [undefined, direct, excluded, semanticArchiveUrl, ...semanticAliases]) {
+    assert.equal(legacySemanticArchiveParams(raw), null);
+  }
+  assert.deepEqual(edge.trace, []);
+  await edge.drain();
+  assert.deepEqual(edge.receipts, []);
 });

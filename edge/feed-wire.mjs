@@ -1,6 +1,9 @@
+import { semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
+
 export const feedUrls = Object.freeze({ wire: 'https://feed.bittrees.org/wire.json', rss: 'https://feed.bittrees.org/rss.xml' });
 const wire = { url: feedUrls.wire, variant: 'wire', contentType: 'application/json; charset=utf-8' };
 const rss = { url: feedUrls.rss, variant: 'rss', contentType: 'application/rss+xml; charset=utf-8' };
+const semantic = { url: semanticArchiveUrl, variant: 'semantic-archive-overview', contentType: 'application/json; charset=utf-8' };
 export const maximumFeedFileBytes = 60_000;
 const deadlineMs = 2_500;
 const mirrorDeadlineMs = 600;
@@ -128,7 +131,12 @@ export function hasFeedManifest(value) {
 
 function currentPublication(value, nonce, now, mirrorIds, representation) {
   if (!isFreshFeedDecision(value, representation.url, nonce, now)) return null;
-  if (isWithheldFeedDecision(value) && value.artifact === null) return { status: 'withheld' };
+  const semanticOverview = representation === semantic;
+  if (isWithheldFeedDecision(value) && value.artifact === null) {
+    return semanticOverview && value.validThrough !== null ? null : { status: 'withheld' };
+  }
+  if (semanticOverview && (!Number.isSafeInteger(value.validThrough) ||
+      value.validThrough <= now || value.expiresAt > value.validThrough)) return null;
 
   const artifact = value.artifact;
   if (!hasFeedManifest(value) || !artifact || artifact.variant !== representation.variant ||
@@ -143,8 +151,9 @@ function currentPublication(value, nonce, now, mirrorIds, representation) {
     policyDigest: value.policyDigest, releaseId: value.releaseId,
     manifestCid: value.manifestCid, manifestDigest: value.manifestDigest,
     variant: representation.variant, cid: artifact.cid, digest: artifact.digest, bytes: artifact.bytes,
+    ...(semanticOverview ? { validThrough: value.validThrough } : {}),
   };
-  return { status: 'published', identity, mirrors: value.availableMirrors.slice() };
+  return { status: 'published', identity, mirrors: value.availableMirrors.slice(), expiresAt: value.expiresAt };
 }
 
 // observe must verify News's signed, nonce-bound current decision and matching approved
@@ -241,12 +250,15 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
       if (!bytes || !after || JSON.stringify(after.identity) !== JSON.stringify(before.identity)) return unavailable();
 
       const headers = { ...noStore, 'Cache-Control': 'private, no-cache, must-revalidate, no-transform',
-        'Content-Type': representation.contentType, 'Content-Language': 'en', ETag: etag };
+        'Content-Type': representation.contentType, ETag: etag };
+      if (representation !== semantic) headers['Content-Language'] = 'en';
       const validators = request.headers.get('If-None-Match') ?? '';
-      if (validators.length <= 1_024 && validators.split(',').some(value => {
+      const matches = validators.length <= 1_024 && validators.split(',').some(value => {
         const tag = value.trim().replace(/^W\//, '');
         return tag === etag || tag === '*';
-      })) return new Response(null, { status: 304, headers });
+      });
+      if (representation === semantic && clock() >= Math.min(after.expiresAt, after.identity.validThrough)) return unavailable();
+      if (matches) return new Response(null, { status: 304, headers });
       if (request.method === 'HEAD') return new Response(null, { headers });
       const response = new Response(bytes, { headers });
       record(before.identity, clock(), context);
@@ -263,4 +275,8 @@ export function createFeedWireHandler(dependencies) {
 
 export function createFeedRssHandler(dependencies) {
   return createFeedArtifactHandler(dependencies, rss);
+}
+
+export function createFeedSemanticArchiveHandler(dependencies) {
+  return createFeedArtifactHandler(dependencies, semantic);
 }
