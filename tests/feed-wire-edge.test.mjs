@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { Socket } from 'node:net';
@@ -24,51 +24,7 @@ const fixtures = {
   wire: { createHandler: createFeedWireHandler, url: wireUrl, artifact, body },
   rss: { createHandler: createFeedRssHandler, url: rssUrl, artifact: rssArtifact, body: rssBody },
 };
-const privateScope = 'Bittrees test fixture only';
-const manifestDomain = 'Bittrees News Feed manifest fixture v1\n';
-const currentDomain = 'Bittrees News Feed current fixture v1\n';
-const keys = generateKeyPairSync('ed25519');
 const hash = input => createHash('sha256').update(input).digest('hex');
-const keyId = hash(keys.publicKey.export({ type: 'spki', format: 'der' }));
-
-function canonical(input) {
-  if (Array.isArray(input)) return '[' + input.map(canonical).join(',') + ']';
-  if (input && typeof input === 'object') {
-    return '{' + Object.keys(input).sort()
-      .map(key => JSON.stringify(key) + ':' + canonical(input[key])).join(',') + '}';
-  }
-  return JSON.stringify(input);
-}
-
-function seal(domain, value) {
-  return { value, keyId, signature: sign(null, Buffer.from(domain + canonical(value)), keys.privateKey).toString('base64') };
-}
-
-function open(domain, envelope) {
-  assert.equal(envelope.keyId, keyId);
-  assert.ok(verify(null, Buffer.from(domain + canonical(envelope.value)), keys.publicKey,
-    Buffer.from(envelope.signature, 'base64')));
-  assert.equal(envelope.value.issuer, privateScope);
-  assert.equal(envelope.value.audience, privateScope);
-  return envelope.value;
-}
-
-function fixtureFileCid(bytes) {
-  const length = [];
-  for (let n = bytes.length; ; n >>>= 7) {
-    length.push(n & 127 | (n > 127 ? 128 : 0));
-    if (n <= 127) break;
-  }
-  const unix = Buffer.concat([Buffer.from([8, 2, 18, ...length]), bytes, Buffer.from([24, ...length])]);
-  const header = [10];
-  for (let n = unix.length; ; n >>>= 7) {
-    header.push(n & 127 | (n > 127 ? 128 : 0));
-    if (n <= 127) break;
-  }
-  const digest = Buffer.from(hash(Buffer.concat([Buffer.from(header), unix])), 'hex');
-  const bits = [...Buffer.from([1, 112, 18, 32]), ...digest].map(n => n.toString(2).padStart(8, '0')).join('');
-  return 'b' + bits.match(/.{1,5}/g).map(word => 'abcdefghijklmnopqrstuvwxyz234567'[parseInt(word.padEnd(5, '0'), 2)]).join('');
-}
 
 function setup(t, overrides = {}, variant = 'wire', local = null) {
   const fixture = fixtures[variant];
@@ -94,11 +50,6 @@ function setup(t, overrides = {}, variant = 'wire', local = null) {
     putFails: false, tamper: false, replay: false, last: null,
     artifact: fixture.artifact, badManifestCid: false,
   };
-  const signedManifest = () => seal(manifestDomain, {
-    version: 1, kind: 'news-feed-manifest-fixture', issuer: privateScope, audience: privateScope,
-    incarnation: '02000000-0000-4000-8000-000000000001', releaseId: '03000000-0000-4000-8000-000000000001',
-    epoch: state.epoch, policyDigest: 'a'.repeat(64), url: fixture.url, artifact: state.artifact,
-  });
   const cacheEntries = new Map();
   const cache = {
     async match(key) {
@@ -126,34 +77,23 @@ function setup(t, overrides = {}, variant = 'wire', local = null) {
     async observe({ nonce, url }) {
       counts.authority++;
       if (state.status === 'offline') throw Error('Authority unavailable');
-      const manifestEnvelope = signedManifest();
-      const manifestFile = Buffer.from(canonical(manifestEnvelope));
-      const { artifact: _artifact, ...manifestIdentity } = manifestEnvelope.value;
-      const now = state.now;
-      const published = state.status === 'published';
-      const fresh = seal(currentDomain, {
-        ...manifestIdentity, kind: 'news-feed-current-fixture', nonce, status: state.status,
-        releaseId: published ? manifestIdentity.releaseId : null,
-        manifestCid: published ? (state.badManifestCid ? fixture.artifact.cid : fixtureFileCid(manifestFile)) : null,
-        manifestDigest: published ? hash(manifestFile) : null, matchCount: published ? 1 : 0,
-        issuedAt: now, expiresAt: now + 1_000, availableMirrors: published ? state.available.slice() : [],
-      });
-      const envelope = state.replay ? state.last : fresh;
-      state.last = envelope;
-      if (state.tamper) envelope.value.epoch++;
-      const current = open(currentDomain, envelope);
-      assert.equal(current.kind, 'news-feed-current-fixture');
-      assert.equal(current.url, url);
-      if (current.status === 'withheld') return { ...current, artifact: null };
+      if (state.replay) return state.last;
 
-      const manifest = open(manifestDomain, manifestEnvelope);
-      assert.equal(manifest.kind, 'news-feed-manifest-fixture');
-      assert.equal(current.manifestCid, fixtureFileCid(manifestFile));
-      assert.equal(current.manifestDigest, hash(manifestFile));
-      for (const field of ['url', 'incarnation', 'releaseId', 'epoch', 'policyDigest']) {
-        assert.equal(current[field], manifest[field]);
-      }
-      return { ...current, artifact: manifest.artifact };
+      // Unit-test the artifact reader with a normalized decision. The gateway
+      // suite exercises the real signed envelope and independent fence.
+      const published = state.status === 'published';
+      const decision = {
+        version: 1, url, nonce, incarnation: '02000000-0000-4000-8000-000000000001',
+        generation: state.epoch, epoch: state.epoch, policyDigest: 'a'.repeat(64), status: state.status,
+        releaseId: published ? '03000000-0000-4000-8000-000000000001' : null,
+        manifestCid: published ? (state.badManifestCid ? 'invalid' : fixture.artifact.cid) : null,
+        manifestDigest: published ? hash(JSON.stringify([url, state.epoch, state.artifact])) : null,
+        artifact: published ? state.artifact : null, matchCount: state.tamper ? 2 : Number(published),
+        issuedAt: state.now, expiresAt: state.now + 1_000,
+        availableMirrors: published ? state.available.slice() : [],
+      };
+      state.last = decision;
+      return decision;
     },
     recordFirstServe: async event => { events.push(event); },
     ...overrides,
@@ -306,7 +246,7 @@ test('withdrawal while loading cold bytes denies the original request', async t 
   assert.equal(edge.counts.hits, 0);
 });
 
-test('replayed or tampered signed authority and absent custody fail closed', async t => {
+test('replayed or malformed normalized authority and absent custody fail closed', async t => {
   const edge = setup(t);
   const initial = await edge.request();
   const init = { headers: { 'If-None-Match': initial.headers.get('ETag') } };

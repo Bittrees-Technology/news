@@ -29,6 +29,7 @@
   "git": {
     "deploymentEnabled": {
       "feat/anonymous-briefing-release-reader": false,
+      "feat/feed-edge-wire-rss": false,
       "perf/health-edition-metadata": false
     }
   }

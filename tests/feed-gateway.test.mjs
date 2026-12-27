@@ -1,44 +1,25 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { Socket } from 'node:net';
 import test from 'node:test';
 import { createFeedGateway, feedPayloadCacheName } from '../edge/feed-gateway.mjs';
-import { feedFileCid, feedUrls } from '../edge/feed-wire.mjs';
+import { feedUrls } from '../edge/feed-wire.mjs';
+import { canonical, describeFile, digest, domains, publicationRoute } from '../lib/news-publication-authority.mjs';
 
 const keys = generateKeyPairSync('ed25519');
 const otherKeys = generateKeyPairSync('ed25519');
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-const keyId = hash(keys.publicKey.export({ type: 'spki', format: 'der' }));
-const issuer = 'https://news.bittrees.org';
-const audience = 'news-feed-edge-test-only';
-const currentDomain = 'News Feed gateway current fixture v1\n';
-const manifestDomain = 'News Feed gateway manifest fixture v1\n';
+const publicKeySpki = keys.publicKey.export({ type: 'spki', format: 'der' });
+const keyId = await digest(publicKeySpki);
+const mirrors = ['fixture-primary', 'fixture-offsite'];
 const newsRss = 'https://news.bittrees.org/rss.xml';
 const newsSitemap = 'https://news.bittrees.org/sitemap.xml';
 const feedSitemap = 'https://feed.bittrees.org/sitemap.xml';
 
-function canonical(value) {
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
-  if (value && typeof value === 'object') {
-    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}';
-  }
-  return JSON.stringify(value);
-}
-
-function seal(domain, value, key = keys.privateKey) {
-  return Buffer.from(canonical({ value, keyId,
-    signature: sign(null, Buffer.from(domain + canonical(value)), key).toString('base64') }));
-}
-
-function authenticate(domain, envelope) {
-  const { value, signature, keyId: presentedKey } = JSON.parse(envelope);
-  assert.equal(presentedKey, keyId);
-  assert.ok(verify(null, Buffer.from(domain + canonical(value)), keys.publicKey, Buffer.from(signature, 'base64')));
-  assert.equal(value.issuer, issuer);
-  assert.equal(value.audience, audience);
-  return value;
+function seal(domain, value, signer = keys.privateKey) {
+  const signature = sign(null, Buffer.from(domain + canonical(value)), signer).toString('base64');
+  return Buffer.from(canonical({ value, keyId, signature }));
 }
 
 const bodies = {
@@ -62,7 +43,7 @@ function networkGuard(t, local = null) {
       return Reflect.apply(realConnect, this, args);
     }
     dials++;
-    throw Error('External sockets are forbidden');
+    throw Error('External and SQL sockets are forbidden');
   });
   t.after(() => {
     assert.equal(fetches, 0);
@@ -70,63 +51,113 @@ function networkGuard(t, local = null) {
   });
 }
 
-function setup(t, local) {
+async function setup(t, local) {
   networkGuard(t, local);
   const trace = [];
-  const objects = new Map();
+  const current = new Map();
+  const fence = new Map();
+  const manifestCopies = new Map(mirrors.map(id => [id, new Map()]));
+  const payloadCopies = new Map(mirrors.map(id => [id, new Map()]));
   const cached = new Map();
   const tasks = [];
   const receipts = [];
+  const previous = new Map();
   const state = {
-    now: Date.parse('2026-12-27T12:00:00Z'), epoch: 1, status: 'published', available: ['primary', 'replica'],
-    decisionChange: {}, manifestChange: {}, signer: keys.privateKey, manifestSigner: keys.privateKey,
-    lastDecision: null, replay: false, tamperManifest: false, primaryDown: false, duringMirror: null,
+    now: Date.parse('2026-12-27T12:00:00Z'), currentOffline: false, fenceOffline: false,
+    unavailable: new Set(), conflictingManifest: false, conflictingPrimary: false,
+    domain: domains.current, signer: keys.privateKey, decisionChange: {},
+    replay: false, untrusted: false, onMirror: null, onCache: null, onFence: null,
   };
+
+  function scope(url) {
+    return { version: 1, issuer: 'https://news.bittrees.org', ...publicationRoute(url) };
+  }
+
+  async function stage(url, { manifestChange = {}, signer, generation = (current.get(url)?.generation ?? 0) + 1,
+    epoch = current.get(url)?.epoch ?? 1 } = {}) {
+    const route = scope(url);
+    const identity = {
+      incarnation: current.get(url)?.incarnation ?? randomUUID(),
+      generation, epoch, policyDigest: 'a'.repeat(64), releaseId: randomUUID(),
+    };
+    const body = bodies[route.variant];
+    const artifact = await describeFile(body);
+    const bytes = seal(domains.manifest, { ...route, ...identity, kind: 'news-publication-manifest',
+      artifact, custody: mirrors, ...manifestChange }, signer);
+    const manifest = await describeFile(bytes);
+    for (const id of mirrors) {
+      manifestCopies.get(id).set(manifest.cid, Buffer.from(bytes));
+      payloadCopies.get(id).set(artifact.cid, Buffer.from(body));
+    }
+    return { ...identity, status: 'published', manifest };
+  }
+
+  function install(url, head, { source = true, independent = true } = {}) {
+    if (source) current.set(url, structuredClone(head));
+    if (independent) fence.set(url, structuredClone(head));
+  }
+
+  function withdrawal(url) {
+    const old = current.get(url);
+    return { ...old, generation: old.generation + 1, epoch: old.epoch + 1, status: 'withheld',
+      releaseId: null, manifest: null };
+  }
+
+  for (const url of Object.values(feedUrls)) install(url, await stage(url));
+
   const authority = {
-    async readCurrent({ url, variant, nonce, maximumBytes }) {
+    publicKeySpki,
+    async readCurrent({ url, nonce }) {
       trace.push('current');
-      if (state.status === 'offline') throw Error('Authority unavailable');
-      if (state.replay) return state.lastDecision;
-      const common = { version: 1, url, variant, issuer, audience, epoch: state.epoch, policyDigest: 'a'.repeat(64),
-        incarnation: '02000000-0000-4000-8000-000000000001', releaseId: '03000000-0000-4000-8000-000000000001' };
-      const published = state.status === 'published';
-      const manifest = seal(manifestDomain, { ...common, status: 'approved', approvedMirrors: ['primary', 'replica'],
-        artifact: { variant, cid: await feedFileCid(bodies[variant]), digest: hash(bodies[variant]), bytes: bodies[variant].length },
-        ...state.manifestChange }, state.manifestSigner);
-      const manifestCid = published ? await feedFileCid(manifest) : null;
-      if (published) objects.set(manifestCid, manifest);
-      const bytes = seal(currentDomain, { ...common, nonce, status: state.status, matchCount: published ? 1 : 0,
-        releaseId: published ? common.releaseId : null, manifestCid, manifestDigest: published ? hash(manifest) : null,
-        issuedAt: state.now, expiresAt: state.now + 1_000, availableMirrors: published ? state.available.slice() : [],
-        ...state.decisionChange }, state.signer);
-      assert.ok(bytes.length <= maximumBytes);
-      state.lastDecision = bytes;
+      if (state.currentOffline) throw Error('Current source unavailable');
+      if (state.replay) return previous.get(url);
+      const head = current.get(url);
+      const decision = { ...scope(url), ...head, kind: 'news-current-publication', nonce,
+        issuedAt: state.now, expiresAt: state.now + 1_000,
+        availableMirrors: head.status === 'withheld' ? [] : mirrors.filter(id => !state.unavailable.has(id)),
+        ...state.decisionChange };
+      if (state.untrusted) return Buffer.from(canonical(decision));
+      const bytes = seal(state.domain, decision, state.signer);
+      previous.set(url, bytes);
       return bytes;
     },
-    verifyCurrent(bytes) { return authenticate(currentDomain, bytes); },
-    async readManifest({ cid, maximumBytes }) {
+    async readFence({ url }) {
+      trace.push('fence');
+      if (state.fenceOffline) throw Error('Independent fence unavailable');
+      state.onFence?.();
+      return structuredClone(fence.get(url));
+    },
+    async readManifest({ cid, availableMirrors }) {
       trace.push('manifest');
-      if (state.tamperManifest) return Buffer.from('altered private mirror bytes');
-      const bytes = objects.get(cid);
-      assert.ok(bytes?.length <= maximumBytes);
-      return bytes;
+      if (state.conflictingManifest) return Buffer.from('Altered manifest bytes');
+      for (const id of availableMirrors) {
+        const bytes = manifestCopies.get(id)?.get(cid);
+        if (!state.unavailable.has(id) && bytes) return Buffer.from(bytes);
+      }
+      return null;
     },
-    verifyManifest(bytes) { return authenticate(manifestDomain, bytes); },
+    async observe() { assert.fail('Injected normalized observer must never run'); },
+    async verifyCurrent() { assert.fail('Injected verifier must never run'); },
   };
-  const mirror = id => async ({ variant }) => {
+  const fetchCopy = id => async ({ cid }) => {
     trace.push('mirror:' + id);
-    state.duringMirror?.();
-    if (id === 'primary' && state.primaryDown) return new Response(null, { status: 503 });
-    return new Response(bodies[variant]);
+    state.onMirror?.();
+    if (state.unavailable.has(id)) return new Response(null, { status: 503 });
+    const body = payloadCopies.get(id)?.get(cid);
+    if (!body) return new Response(null, { status: 404 });
+    if (id === mirrors[0] && state.conflictingPrimary) return new Response(Buffer.alloc(body.length));
+    return new Response(body);
   };
   const deps = {
-    authority,
-    mirrors: new Map([['primary', mirror('primary')], ['replica', mirror('replica')], ['unapproved', mirror('unapproved')]]),
-    clock: () => state.now,
+    authority, mirrors: new Map(mirrors.map(id => [id, fetchCopy(id)])), clock: () => state.now,
     cacheStorage: { async open(name) {
       assert.equal(name, feedPayloadCacheName);
       return {
-        async match(key) { trace.push('cache:match'); return cached.get(key.url)?.clone(); },
+        async match(key) {
+          trace.push('cache:match');
+          state.onCache?.();
+          return cached.get(key.url)?.clone();
+        },
         async put(key, value) { trace.push('cache:put'); cached.set(key.url, value.clone()); },
       };
     } },
@@ -146,128 +177,202 @@ function setup(t, local) {
     return request.headers.get('If-None-Match') === etag
       ? new Response(null, { status: 304, headers }) : new Response(bytes, { headers });
   }
-  return { state, trace, cached, receipts, entry, request,
+  return { state, trace, cached, receipts, entry, request, current, fence, stage, install, withdrawal,
     async purge() { throw Error('Purge unavailable'); },
     restart() { dispatch = createFeedGateway(deps); },
     drain: () => Promise.all(tasks),
   };
 }
 
-test('gateway uses signed approval before named byte cache and checks authority again for Wire and RSS', async t => {
-  const edge = setup(t);
+test('an unbound gateway rejects Feed requests without accepting an injected observer', async t => {
+  networkGuard(t);
+  const dispatch = createFeedGateway({ authority: {
+    observe() { assert.fail('Injected normalized observer must never run'); },
+  } });
+  assert.equal(await dispatch(new Request(newsRss)), null);
+  const response = await dispatch(new Request(feedUrls.rss));
+  assert.equal(response.status, 503);
+  assert.equal(await response.text(), '');
+});
+
+test('the common verifier fences both Feed artifacts before byte cache and before a 200 or 304', async t => {
+  const edge = await setup(t);
   for (const [variant, url] of Object.entries(feedUrls)) {
     edge.trace.length = 0;
     const cold = await edge.request(url);
     assert.equal(cold.status, 200);
     assert.deepEqual(Buffer.from(await cold.arrayBuffer()), bodies[variant]);
-    assert.deepEqual(edge.trace, ['current', 'manifest', 'cache:match', 'mirror:primary', 'cache:put', 'current']);
+    assert.deepEqual(edge.trace, ['current', 'manifest', 'fence', 'cache:match', 'mirror:' + mirrors[0], 'cache:put', 'current', 'fence']);
     edge.trace.length = 0;
     const warm = await edge.request(url, { headers: { 'If-None-Match': cold.headers.get('ETag') } });
     assert.equal(warm.status, 304);
     assert.equal(await warm.text(), '');
-    assert.deepEqual(edge.trace, ['current', 'manifest', 'cache:match', 'current']);
+    assert.deepEqual(edge.trace, ['current', 'fence', 'cache:match', 'current', 'fence']);
   }
   await edge.drain();
   assert.deepEqual(edge.receipts.map(receipt => receipt.variant).sort(), ['rss', 'wire']);
+  assert.ok(edge.receipts.every(receipt => receipt.generation === 1));
   assert.equal(edge.cached.size, 2);
   assert.ok([...edge.cached.keys()].every(url => url.startsWith('https://feed.bittrees.org/__feed-byte-cache/')));
 });
 
-test('wrong host, variant, nonce, signer, audience, expired and replayed decisions stop before byte access', async t => {
-  const edge = setup(t);
-  const first = await edge.request(feedUrls.rss);
-  assert.equal(first.status, 200);
-  const headers = { 'If-None-Match': first.headers.get('ETag') };
-  for (const change of [{ url: newsRss }, { variant: 'wire' }, { nonce: 'another-challenge' },
-    { expiresAt: edge.state.now }, { issuedAt: edge.state.now + 101 }, { audience: 'another-reader' }]) {
-    edge.state.decisionChange = change;
+test('wrong host, audience, variant, nonce, key, domain, expiry or raw observer output fails before byte access', async t => {
+  const edge = await setup(t);
+  const warm = await edge.request(feedUrls.rss);
+  assert.equal(warm.status, 200);
+  const headers = { 'If-None-Match': warm.headers.get('ETag') };
+  const reject = async () => {
     edge.trace.length = 0;
     assert.equal((await edge.request(feedUrls.rss, { headers })).status, 503);
     assert.deepEqual(edge.trace, ['current']);
+  };
+  for (const change of [{ url: newsRss }, { variant: 'wire' }, { nonce: randomUUID() },
+    { expiresAt: edge.state.now }, { issuedAt: edge.state.now + 101 }, { audience: 'news:feed-wire-reader' },
+    { availableMirrors: ['unregistered'] }]) {
+    edge.state.decisionChange = change;
+    await reject();
   }
   edge.state.decisionChange = {};
   edge.state.signer = otherKeys.privateKey;
-  edge.trace.length = 0;
-  assert.equal((await edge.request(feedUrls.rss, { headers })).status, 503);
-  assert.deepEqual(edge.trace, ['current']);
+  await reject();
   edge.state.signer = keys.privateKey;
+  edge.state.domain = domains.manifest;
+  await reject();
+  edge.state.domain = domains.current;
+  edge.state.untrusted = true;
+  await reject();
+  edge.state.untrusted = false;
   assert.equal((await edge.request(feedUrls.rss, { headers })).status, 304);
   edge.state.replay = true;
+  await reject();
   edge.trace.length = 0;
-  assert.equal((await edge.request(feedUrls.rss, { headers })).status, 503);
-  assert.deepEqual(edge.trace, ['current']);
   assert.equal((await edge.request(feedUrls.rss, { headers: { Host: 'news.bittrees.org' } })).status, 404);
-  assert.deepEqual(edge.trace, ['current']);
+  assert.deepEqual(edge.trace, []);
   await edge.drain();
   assert.equal(edge.receipts.length, 1);
 });
 
-test('manifest mismatch or independently unapproved mirrors never reaches the byte cache', async t => {
-  const edge = setup(t);
-  for (const change of [{ url: newsRss }, { variant: 'wire' }, { epoch: 2 }, { status: 'withheld' },
-    { approvedMirrors: ['primary'] }]) {
-    edge.state.manifestChange = change;
+test('manifest bytes, signer, route, generation and independent custody are verified before the byte cache', async t => {
+  const edge = await setup(t);
+  const url = feedUrls.rss;
+  for (const manifestChange of [{ url: newsRss }, { variant: 'wire' }, { generation: 99 },
+    { custody: [mirrors[0]] }, { custody: [mirrors[0], 'unregistered'] }]) {
+    edge.install(url, await edge.stage(url, { manifestChange }));
     edge.trace.length = 0;
-    assert.equal((await edge.request(feedUrls.rss)).status, 503);
+    assert.equal((await edge.request(url)).status, 503);
     assert.deepEqual(edge.trace, ['current', 'manifest']);
   }
-  edge.state.manifestChange = {};
-  edge.state.manifestSigner = otherKeys.privateKey;
-  assert.equal((await edge.request(feedUrls.rss)).status, 503);
-  edge.state.manifestSigner = keys.privateKey;
-  edge.state.tamperManifest = true;
-  assert.equal((await edge.request(feedUrls.rss)).status, 503);
-  edge.state.tamperManifest = false;
-  edge.state.decisionChange = { manifestDigest: 'f'.repeat(64) };
-  assert.equal((await edge.request(feedUrls.rss)).status, 503);
-  edge.state.decisionChange = {};
-  edge.state.available = ['unapproved'];
-  assert.equal((await edge.request(feedUrls.rss)).status, 503);
+  edge.install(url, await edge.stage(url, { signer: otherKeys.privateKey }));
+  assert.equal((await edge.request(url)).status, 503);
+  edge.install(url, await edge.stage(url));
+  edge.state.conflictingManifest = true;
+  assert.equal((await edge.request(url)).status, 503);
+  edge.state.conflictingManifest = false;
+  const { manifest } = edge.current.get(url);
+  edge.state.decisionChange = { manifest: { ...manifest, digest: 'f'.repeat(64) } };
+  assert.equal((await edge.request(url)).status, 503);
   assert.ok(edge.trace.every(label => label === 'current' || label === 'manifest'));
   assert.equal(edge.cached.size, 0);
   await edge.drain();
   assert.equal(edge.receipts.length, 0);
 });
 
-test('primary outage uses only an independent approved mirror and a new withdrawn epoch wins', async t => {
-  const edge = setup(t);
-  edge.state.primaryDown = true;
-  const fallback = await edge.request(feedUrls.rss);
-  assert.equal(fallback.status, 200);
-  assert.deepEqual(Buffer.from(await fallback.arrayBuffer()), bodies.rss);
-  assert.deepEqual(edge.trace.filter(label => label.startsWith('mirror:')), ['mirror:primary', 'mirror:replica']);
+test('only signed exact custody is used on primary corruption or a known outage', async t => {
+  const edge = await setup(t);
+  edge.state.conflictingPrimary = true;
+  const rss = await edge.request(feedUrls.rss);
+  assert.equal(rss.status, 200);
+  assert.deepEqual(Buffer.from(await rss.arrayBuffer()), bodies.rss);
+  assert.deepEqual(edge.trace.filter(label => label.startsWith('mirror:')), mirrors.map(id => 'mirror:' + id));
+  edge.trace.length = 0;
+  edge.state.unavailable.add(mirrors[0]);
+  const wire = await edge.request(feedUrls.wire);
+  assert.equal(wire.status, 200);
+  assert.deepEqual(Buffer.from(await wire.arrayBuffer()), bodies.wire);
+  assert.deepEqual(edge.trace.filter(label => label.startsWith('mirror:')), ['mirror:' + mirrors[1]]);
+  await edge.drain();
+  assert.equal(edge.receipts.length, 2);
+});
+
+test('a warm Feed ETag fails closed on either partial update, unavailable fence or fresh signed rollback', async t => {
+  const edge = await setup(t);
+  const url = feedUrls.rss;
+  const warm = await edge.request(url);
+  assert.equal(warm.status, 200);
+  const tag = warm.headers.get('ETag');
+  const headers = { 'If-None-Match': tag };
+  const old = structuredClone(edge.current.get(url));
+  const withheld = edge.withdrawal(url);
   await assert.rejects(edge.purge(), /Purge unavailable/);
-  const headers = { 'If-None-Match': fallback.headers.get('ETag') };
-  edge.state.epoch++;
-  edge.state.status = 'withheld';
+  const assertDenied = async status => {
+    edge.trace.length = 0;
+    const response = await edge.request(url, { headers });
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('ETag'), null);
+    assert.equal(await response.text(), '');
+    assert.deepEqual(edge.trace, ['current', 'fence']);
+  };
+
+  edge.install(url, withheld, { independent: false });
+  await assertDenied(503);
+  edge.install(url, old);
+  edge.install(url, withheld, { source: false });
+  await assertDenied(503);
+  edge.install(url, withheld);
+  await assertDenied(404);
+  edge.state.fenceOffline = true;
+  await assertDenied(503);
+  edge.state.fenceOffline = false;
+  edge.install(url, old, { independent: false });
   edge.restart();
   edge.trace.length = 0;
-  const denial = await edge.request(feedUrls.rss, { headers });
-  assert.equal(denial.status, 404);
-  assert.equal(denial.headers.get('ETag'), null);
-  assert.equal(await denial.text(), '');
-  assert.deepEqual(edge.trace, ['current']);
-  edge.state.status = 'offline';
-  edge.trace.length = 0;
-  assert.equal((await edge.request(feedUrls.rss, { headers })).status, 503);
-  assert.deepEqual(edge.trace, ['current']);
+  const replay = await edge.request(url, { headers });
+  assert.equal(replay.status, 503);
+  assert.equal(replay.headers.get('ETag'), null);
+  assert.equal(await replay.text(), '');
+  assert.deepEqual(edge.trace, ['current', 'manifest', 'fence']);
   assert.equal(edge.cached.size, 1);
   await edge.drain();
   assert.equal(edge.receipts.length, 1);
 });
 
-test('withdrawal after a cold read wins even though byte-cache fill succeeds', async t => {
-  const edge = setup(t);
-  edge.state.duringMirror = () => { edge.state.epoch++; edge.state.status = 'withheld'; };
+test('the final fence rejects a different approved generation with identical bytes or a concurrent withdrawal', async t => {
+  const edge = await setup(t);
+  const url = feedUrls.wire;
+  const warm = await edge.request(url);
+  const tag = warm.headers.get('ETag');
+  const headers = { 'If-None-Match': tag };
+  edge.state.onCache = () => { edge.state.fenceOffline = true; };
+  assert.equal((await edge.request(url, { headers })).status, 503);
+  edge.state.fenceOffline = false;
+  const newer = await edge.stage(url);
+  edge.state.onCache = () => edge.install(url, newer);
+  const raced = await edge.request(url, { headers });
+  assert.equal(raced.status, 503);
+  assert.equal(raced.headers.get('ETag'), null);
+  edge.state.onCache = null;
+  const accepted = await edge.request(url, { headers });
+  assert.equal(accepted.status, 200);
+  assert.notEqual(accepted.headers.get('ETag'), tag);
+  assert.deepEqual(Buffer.from(await accepted.arrayBuffer()), bodies.wire);
+
+  edge.state.onMirror = () => edge.install(feedUrls.rss, edge.withdrawal(feedUrls.rss));
   assert.equal((await edge.request(feedUrls.rss)).status, 404);
-  assert.deepEqual(edge.trace, ['current', 'manifest', 'cache:match', 'mirror:primary', 'cache:put', 'current']);
-  assert.equal(edge.cached.size, 1);
+  await edge.drain();
+  assert.deepEqual(edge.receipts.map(receipt => receipt.generation), [1, 2]);
+});
+
+test('an otherwise matching fence cannot renew an expired signed decision', async t => {
+  const edge = await setup(t);
+  edge.state.onFence = () => { edge.state.now += 1_001; };
+  assert.equal((await edge.request(feedUrls.wire)).status, 503);
+  assert.deepEqual(edge.trace, ['current', 'manifest', 'fence']);
   await edge.drain();
   assert.equal(edge.receipts.length, 0);
 });
 
 test('a path-only outer response cache is a negative control for host isolation and withdrawal', async t => {
-  const edge = setup(t);
+  const edge = await setup(t);
   const byPath = new Map();
   async function unsafeFixture(url) {
     const key = new URL(url).pathname;
@@ -282,7 +387,7 @@ test('a path-only outer response cache is a negative control for host isolation 
   assert.match(await (await unsafeFixture(feedSitemap)).text(), /news\.bittrees\.org/);
   byPath.clear();
   assert.equal((await unsafeFixture(feedUrls.rss)).status, 200);
-  edge.state.status = 'withheld';
+  edge.install(feedUrls.rss, edge.withdrawal(feedUrls.rss));
   assert.equal((await unsafeFixture(feedUrls.rss)).status, 200);
   assert.equal((await edge.entry(new Request(feedUrls.rss))).status, 404);
   await edge.drain();
@@ -292,7 +397,7 @@ test('loopback gateway keeps RSS and sitemap isolated in both host directions', 
   skip: process.env.FEED_EDGE_OFFLINE === '1',
 }, async t => {
   const local = { port: 0 };
-  const edge = setup(t, local);
+  const edge = await setup(t, local);
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'https://' + req.headers.host);
@@ -336,7 +441,7 @@ test('loopback gateway keeps RSS and sitemap isolated in both host directions', 
   assert.deepEqual(edge.trace, []);
   assert.equal((await get(newsRss, news.tag)).status, 304);
   assert.equal((await get(feedUrls.rss, feed.tag)).status, 304);
-  assert.deepEqual(edge.trace, ['current', 'manifest', 'cache:match', 'current']);
+  assert.deepEqual(edge.trace, ['current', 'fence', 'cache:match', 'current', 'fence']);
 
   edge.trace.length = 0;
   const n = await get(newsSitemap);
@@ -349,17 +454,17 @@ test('loopback gateway keeps RSS and sitemap isolated in both host directions', 
   assert.deepEqual(edge.trace, []);
 
   await assert.rejects(edge.purge(), /Purge unavailable/);
-  edge.state.status = 'offline';
+  edge.state.currentOffline = true;
   assert.equal((await get(feedUrls.rss, feed.tag)).status, 503);
-  edge.state.epoch++;
-  edge.state.status = 'withheld';
+  edge.state.currentOffline = false;
+  edge.install(feedUrls.rss, edge.withdrawal(feedUrls.rss));
   edge.restart();
   const deny = await get(feedUrls.rss, feed.tag);
   assert.equal(deny.status, 404);
   assert.equal(deny.body, '');
   assert.equal(deny.tag, undefined);
   assert.equal((await get(newsRss, feed.tag)).status, 200);
-  assert.deepEqual(edge.trace, ['current', 'current']);
+  assert.deepEqual(edge.trace, ['current', 'current', 'fence']);
   await edge.drain();
   assert.equal(edge.receipts.length, 1);
 });

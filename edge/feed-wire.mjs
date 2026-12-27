@@ -109,7 +109,8 @@ async function verifiedBytes(response, artifact, signal) {
 
 export function isFreshFeedDecision(value, url, nonce, now) {
   return value?.version === 1 && value.url === url && value.nonce === nonce &&
-    uuid.test(value.incarnation) && Number.isSafeInteger(value.epoch) && value.epoch > 0 &&
+    uuid.test(value.incarnation) && Number.isSafeInteger(value.generation) && value.generation > 0 &&
+    Number.isSafeInteger(value.epoch) && value.epoch > 0 &&
     hexDigest.test(value.policyDigest) && Number.isSafeInteger(value.issuedAt) &&
     Number.isSafeInteger(value.expiresAt) && value.issuedAt <= now + 100 && value.expiresAt > now &&
     value.expiresAt > value.issuedAt && value.expiresAt - value.issuedAt <= 2_000;
@@ -138,7 +139,7 @@ function currentPublication(value, nonce, now, mirrorIds, representation) {
       !value.availableMirrors.every(id => mirrorIds.has(id))) return null;
 
   const identity = {
-    version: 1, url: representation.url, incarnation: value.incarnation, epoch: value.epoch,
+    version: 1, url: representation.url, incarnation: value.incarnation, generation: value.generation, epoch: value.epoch,
     policyDigest: value.policyDigest, releaseId: value.releaseId,
     manifestCid: value.manifestCid, manifestDigest: value.manifestDigest,
     variant: representation.variant, cid: artifact.cid, digest: artifact.digest, bytes: artifact.bytes,
