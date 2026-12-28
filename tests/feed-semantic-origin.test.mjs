@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
+import { Socket } from 'node:net';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
-import { createFeedSemanticOriginGate, feedSemanticOriginParams } from '../lib/feed-semantic-origin.mjs';
-import { denyFeedRequest } from '../edge/feed-wire.mjs';
+import { createFeedArtifactOriginGate, createFeedSemanticOriginGate, feedArtifactOriginParams, feedSemanticOriginParams } from '../lib/feed-semantic-origin.mjs';
+import { denyFeedRequest, feedNoStoreHeaders } from '../edge/feed-wire.mjs';
 import { parseBriefingCursor } from '../lib/briefing-cursor.ts';
 import { semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
 
@@ -38,7 +40,9 @@ function setup(feedSemanticOriginParams, overrides = {}) {
     watchRss: () => assert.fail('Unexpected RSS'),
     servedFeedProbe: { read() { assert.fail('Unexpected probe'); }, remember() { assert.fail('Unexpected probe'); } },
     feedSemanticOriginParams,
+    feedArtifactOriginParams,
     denyFeedRequest,
+    feedNoStoreHeaders,
     ...overrides,
   };
   const names = [...routeSource.matchAll(/^import \{([\w,]+)\} from '[^']+';$/gm)]
@@ -49,10 +53,10 @@ function setup(feedSemanticOriginParams, overrides = {}) {
   return {
     calls, callbacks,
     get(request, asset = 'semantic.json') { return get(request, {params: Promise.resolve({ asset: [asset] })}); },
-    async drain() {
+    async drain(expected = 0) {
       const queued = callbacks.splice(0);
       await Promise.all(queued.map(callback => callback()));
-      assert.equal(queued.length, 0);
+      assert.equal(queued.length, expected);
     },
   };
 }
@@ -243,4 +247,242 @@ test('authenticated filtered map preserves its approved graph and first-value fi
   assert.equal(reads.length, 2);
   assert.deepEqual(route.calls, []);
   await route.drain();
+});
+
+const artifacts = ['wire.json', 'rss.xml'];
+const artifactTargets = Object.fromEntries(artifacts.map(path => [path, 'https://origin.fixture.invalid/watch-wire/' + path]));
+const artifactExternal = path => 'https://feed.bittrees.org/' + path;
+
+function artifactFixture(protectedAssets = [], options = {}) {
+  const calls = [];
+  const proofs = new WeakMap();
+  const stories = [{ id: 'a'.repeat(64), title: 'Pinned fixture headline' }];
+  const page = { stories, next: null, appearances: [{ id: stories[0].id }] };
+  const rss = '<rss><channel><title>Pinned fixture</title></channel></rss>';
+  const artifactGate = createFeedArtifactOriginGate({
+    protectedAssets, targets: artifactTargets, clock: () => now,
+    verify: async request => proofs.get(request) ?? null,
+    ...options,
+  });
+  const route = setup(feedSemanticOriginParams, {
+    feedArtifactOriginParams: artifactGate,
+    createHash(algorithm) { calls.push(['etag']); return createHash(algorithm); },
+    async watchSnapshot(source) { calls.push(['snapshot', source]); return page; },
+    watchRss(value) { assert.deepEqual(value, stories); calls.push(['rss']); return rss; },
+    async recordBriefingAppearances(releases) {
+      assert.deepEqual(releases, page.appearances);
+      calls.push(['appearance']);
+    },
+    servedFeedProbe: { read() { assert.fail('Unexpected probe'); }, remember() { calls.push(['probe']); } },
+  });
+  function issue(request, originalUrl, replacements = {}) {
+    proofs.set(request, { originalUrl, targetUrl: request.url, method: request.method, expiresAt: now + 100,
+      ...replacements });
+    return request;
+  }
+  return { route, calls, issue, page, rss };
+}
+
+async function originDenied(response) {
+  await denied(response);
+  for (const [header, value] of Object.entries(feedNoStoreHeaders)) {
+    assert.equal(response.headers.get(header), value);
+  }
+  assert.equal(response.headers.get('location'), null);
+}
+
+test('selected Wire and RSS scopes deny the actual legacy handler before data, validators and callbacks', async t => {
+  for (const path of artifacts) {
+    await t.test(path, async () => {
+      const ext = artifactExternal(path);
+      const target = artifactTargets[path];
+      const old = artifactFixture();
+      const baseline = await old.route.get(new Request(ext, { headers: { Host: 'feed.bittrees.org' } }), path);
+      assert.equal(baseline.status, 200);
+      assert.equal(baseline.headers.get('vercel-cdn-cache-control'), 'public, s-maxage=2, must-revalidate');
+      assert.deepEqual(old.calls[0], ['snapshot', null]);
+      await old.route.drain(1);
+      assert(old.calls.some(([kind]) => kind === 'appearance'));
+      const oldTag = baseline.headers.get('etag');
+      assert(oldTag);
+      assert.equal((await old.route.get(new Request(ext, { headers: { 'If-None-Match': oldTag } }), path)).status, 304);
+      await old.route.drain();
+
+      const active = artifactFixture([path]);
+      const headers = { 'If-None-Match': oldTag, 'X-Original-URL': ext + '?source=port-test',
+        'X-Forwarded-Host': 'feed.bittrees.org' };
+      for (const method of ['GET', 'HEAD']) {
+        for (const href of [ext, target, target + '?source=port-test',
+          'https://news.bittrees.org/watch-wire/' + path,
+          'https://rollback.fixture.invalid/watch-wire/' + path,
+          'https://origin.fixture.invalid/watch-wire/%2e/' + path]) {
+          await originDenied(await active.route.get(new Request(href, { method, headers }), path));
+        }
+      }
+
+      for (const original of [ext, ext + '?ignored=one', ext + '?source=&source=port-test',
+        ext.replace('feed.bittrees.org/', 'feed.bittrees.org:443/') + '?source=port-test',
+        ext.replace('/' + path, '/wire/../' + path) + '?source=port-test',
+        ext + '/?source=port-test', artifactExternal(path === 'wire.json' ? 'rss.xml' : 'wire.json') + '?source=port-test']) {
+        await originDenied(await active.route.get(active.issue(new Request(target, { headers }), original), path));
+      }
+      const filtered = ext + '?source=port-test';
+      await originDenied(await active.route.get(active.issue(new Request(target, {
+        headers: { ...headers, Range: 'bytes=0-8' },
+      }), filtered), path));
+      await originDenied(await active.route.get(active.issue(new Request(target, { method: 'POST' }), filtered), path));
+      for (const replacements of [{ expiresAt: now }, { method: 'HEAD' }, { targetUrl: target + '?x=1' }]) {
+        await originDenied(await active.route.get(active.issue(new Request(target, { headers }), filtered, replacements), path));
+      }
+      const unavailable = artifactFixture([path], { verify() { throw Error('Fixture verifier unavailable'); } });
+      await originDenied(await unavailable.route.get(new Request(target, { headers }), path));
+      await unavailable.route.drain();
+      assert.deepEqual(unavailable.calls, []);
+
+      const controller = new AbortController();
+      const verifying = Promise.withResolvers();
+      const pending = artifactFixture([path], { verify() { verifying.resolve(); return new Promise(() => {}); } });
+      const aborted = pending.route.get(new Request(target, { signal: controller.signal }), path);
+      await verifying.promise;
+      controller.abort();
+      await originDenied(await aborted);
+      assert.deepEqual(pending.calls, []);
+      await pending.route.drain();
+      assert.deepEqual(active.calls, []);
+      assert.deepEqual(active.route.calls, []);
+      await active.route.drain();
+    });
+  }
+});
+
+test('one protected artifact keeps authenticated filtered semantics while the other route stays legacy', async t => {
+  for (const path of artifacts) {
+    await t.test(path, async () => {
+      const other = path === 'wire.json' ? 'rss.xml' : 'wire.json';
+      const original = artifactExternal(path) + '?%73ource=port-test&source=&unused=1';
+      const target = artifactTargets[path] + '?source=rewritten-only';
+      const old = artifactFixture();
+      const oldResponse = await old.route.get(new Request(original), path);
+      assert.equal(oldResponse.status, 200);
+      assert.deepEqual(old.calls[0], ['snapshot', 'port-test']);
+      const body = await oldResponse.text();
+      await old.route.drain(1);
+
+      const active = artifactFixture([path]);
+      const request = active.issue(new Request(target), original);
+      const accepted = await active.route.get(request, path);
+      assert.equal(accepted.status, 200);
+      assert.equal(await accepted.text(), body);
+      assert.equal(accepted.headers.get('etag'), oldResponse.headers.get('etag'));
+      for (const [header, value] of Object.entries(feedNoStoreHeaders)) {
+        assert.equal(accepted.headers.get(header), value);
+      }
+      assert.deepEqual(active.calls[0], ['snapshot', 'port-test']);
+      await active.route.drain(1);
+      const tag = accepted.headers.get('etag');
+
+      const conditional = active.issue(new Request(target, { headers: { 'If-None-Match': tag } }), original);
+      const notModified = await active.route.get(conditional, path);
+      assert.equal(notModified.status, 304);
+      assert.equal(notModified.headers.get('vercel-cdn-cache-control'), 'no-store');
+      await active.route.drain();
+
+      const head = await active.route.get(active.issue(new Request(target, { method: 'HEAD' }), original), path);
+      assert.equal(head.status, 200);
+      await active.route.drain();
+
+      const beforeUnknown = active.calls.length;
+      const unknown = await active.route.get(active.issue(new Request(target),
+        artifactExternal(path) + '?source=unsupported&source=port-test'), path);
+      assert.equal(unknown.status, 404);
+      assert.equal(unknown.headers.get('vercel-cdn-cache-control'), 'no-store');
+      assert.equal(active.calls.length, beforeUnknown);
+      assert.equal(unknown.headers.get('etag'), null);
+
+      const legacy = await active.route.get(new Request(artifactExternal(other)), other);
+      assert.equal(legacy.status, 200);
+      assert.equal(legacy.headers.get('vercel-cdn-cache-control'), 'public, s-maxage=2, must-revalidate');
+      await active.route.drain(1);
+    });
+  }
+});
+
+test('actual Feed-host and internal origin HTTP requests cannot reuse a pre-barrier validator', {
+  skip: process.env.FEED_EDGE_OFFLINE === '1',
+}, async t => {
+  const prior = artifactFixture();
+  const blocked = artifactFixture(artifacts);
+  let reader = prior.route;
+  let port = 0;
+  let outbound = 0;
+  const failExternal = () => { outbound++; throw Error('External or SQL I/O is forbidden'); };
+  const connect = Socket.prototype.connect;
+  t.mock.method(globalThis, 'fetch', failExternal);
+  t.mock.method(Socket.prototype, 'connect', function (...args) {
+    const [target] = Array.isArray(args[0]) ? args[0] : args;
+    if (port && target?.host === '127.0.0.1' && Number(target.port) === port && !target.path) {
+      return Reflect.apply(connect, this, args);
+    }
+    return failExternal();
+  });
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL('https://' + req.headers.host + req.url);
+      // The fixture resolves the known public rewrite and direct origin forms
+      // before invoking the tracked handler. It does not model a provider cache.
+      const asset = url.hostname === 'feed.bittrees.org' ? url.pathname.slice(1)
+        : url.pathname.replace(/^\/watch-wire\//, '');
+      assert(artifacts.includes(asset));
+      const response = await reader.get(new Request(url, { method: req.method, headers: req.headers }), asset);
+      res.writeHead(response.status, Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
+    } catch { res.writeHead(500).end(); }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  port = server.address().port;
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  function send(host, path, headers = {}, method = 'GET') {
+    return new Promise((resolve, reject) => {
+      const request = httpRequest({ host: '127.0.0.1', port, path, method, headers: { Host: host, ...headers },
+        agent: false }, response => {
+        const chunks = [];
+        response.on('data', chunk => chunks.push(chunk));
+        response.once('error', reject);
+        response.once('end', () => resolve({ status: response.statusCode, headers: response.headers,
+          body: Buffer.concat(chunks).toString('utf8') }));
+      });
+      request.once('error', reject);
+      request.setTimeout(4000, () => request.destroy(new Error('Loopback request timed out')));
+      request.end();
+    });
+  }
+  for (const asset of artifacts) {
+    reader = prior.route;
+    const warm = await send('feed.bittrees.org', '/' + asset);
+    assert.equal(warm.status, 200);
+    assert(warm.headers.etag);
+    await prior.route.drain(1);
+
+    reader = blocked.route;
+    for (const [host, path, method] of [
+      ['feed.bittrees.org', '/' + asset, 'GET'],
+      ['news.bittrees.org', '/watch-wire/' + asset, 'HEAD'],
+      ['rollback.fixture.invalid', '/watch-wire/' + asset + '?source=port-test', 'GET'],
+    ]) {
+      const result = await send(host, path, { 'If-None-Match': warm.headers.etag }, method);
+      assert.equal(result.status, 404);
+      assert.equal(result.headers.etag, undefined);
+      assert.equal(result.body, '');
+      for (const [header, value] of Object.entries(feedNoStoreHeaders)) {
+        assert.equal(result.headers[header.toLowerCase()], value);
+      }
+    }
+  }
+  assert.deepEqual(blocked.calls, []);
+  assert.deepEqual(blocked.route.calls, []);
+  await blocked.route.drain();
+  assert.equal(outbound, 0);
 });

@@ -54,11 +54,16 @@ async function setupRoute() {
   const trackedRoute=tracked('app/watch-wire/[[...asset]]/route.ts');
   const names=[...trackedRoute.matchAll(/^import \{([\w,]+)\} from '[^']+';$/gm)].flatMap(match=>match[1].split(','));
   if (names.includes('feedSemanticOriginParams') || names.includes('denyFeedRequest')) {
-    const [{feedSemanticOriginParams},{denyFeedRequest}]=await Promise.all([
+    const [origin,wire]=await Promise.all([
       import(pathToFileURL(join(repo,'lib/feed-semantic-origin.mjs')).href),
       import(pathToFileURL(join(repo,'edge/feed-wire.mjs')).href),
     ]);
-    Object.assign(inputs,{feedSemanticOriginParams,denyFeedRequest});
+    for (const [name,value] of Object.entries({
+      feedSemanticOriginParams:origin.feedSemanticOriginParams,feedArtifactOriginParams:origin.feedArtifactOriginParams,
+      denyFeedRequest:wire.denyFeedRequest,feedNoStoreHeaders:wire.feedNoStoreHeaders,
+    })) {
+      if(names.includes(name))inputs[name]=value;
+    }
   }
   assert.deepEqual(names.sort(),Object.keys(inputs).sort());
   const js=stripTypeScriptTypes(trackedRoute.replace(/^import .*;$/gm,'').replace(/^export /gm,''));

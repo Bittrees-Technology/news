@@ -12,18 +12,18 @@ const hexDigest = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const fileCid = /^bafybei[a-z2-7]{52}$/;
 const encoder = new TextEncoder();
-const noStore = {
+const noStore = Object.freeze({
   'Cache-Control': 'private, no-store, no-transform',
   'CDN-Cache-Control': 'no-store',
   'Cloudflare-CDN-Cache-Control': 'no-store',
   'Vercel-CDN-Cache-Control': 'no-store',
-};
+});
 
 const unavailable = () => new Response(null, {
   status: 503, headers: { ...noStore, 'Retry-After': '10' },
 });
 export const denyFeedRequest = () => new Response(null, { status: 404, headers: noStore });
-export { unavailable as unavailableFeedRequest };
+export { noStore as feedNoStoreHeaders, unavailable as unavailableFeedRequest, within as withinFeedDeadline };
 
 async function sha256(bytes) {
   return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
