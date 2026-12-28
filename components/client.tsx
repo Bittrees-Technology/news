@@ -63,7 +63,7 @@ export function Header() {
       </Link>
       <nav aria-label="Main navigation">
         <a href="https://feed.bittrees.org/">Feed</a>
-        {inBriefings?<a href="/briefings" aria-label="Refresh to the most recent briefing">Refresh</a>:<Link href="/briefings">Briefings</Link>}
+        {inBriefings?<a href="/briefings" aria-label="Refresh to the most recent briefing">Refresh</a>:<Link prefetch={false} href="/briefings">Briefings</Link>}
         {signed && (
           <>
             <Link href="/saved">Saved</Link>
