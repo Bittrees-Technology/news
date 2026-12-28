@@ -244,3 +244,49 @@ Fixture tests use the published reader and its synthetic PostgreSQL approvals,
 then separately exercise two private byte stores and the existing signed
 observer, atomic fence and listing reader. These tests establish no production
 mirror, approval journal, staging capability or serving contract.
+
+## Source mutation journal and guarded install rehearsal
+
+The journal adapter is dormant. Its journal and install DDL lives only in the disposable
+PostgreSQL check and is absent from application migrations. A singleton row
+serializes committed mutations and stores the last exact install. A bounded operation ledger prevents a later plan from reusing a historic install ID. An event
+records a stable operation ID, a content-bound source revision, sorted affected
+item IDs, a monotonic position, and a conservative closed-approval marker. The
+reviewed caller derives the intent digest from its complete inputs, including
+the original revision, lease or decision. The journal carries no source text.
+A committed mutation, its position and its journal record share one transaction.
+A repeated identical operation returns its receipt without applying the source
+write again. Conflicting reuse fails. The rehearsal holds after 4,096 committed
+events; a single cut reads at most 128 consecutive events and 128 distinct IDs.
+Gaps, stale checkpoints and larger cuts fail closed. No compaction or retention
+change is included.
+
+Mutation requires an exact pending **withheld** plan from the same independent
+store used by the shared fence. The source transaction binds the plan to the
+incarnation, previously installed generation and source revision, mutation
+operation and next revision. It writes the editorial mutation and marker
+together. While that operation is pending, the independent fence cannot return
+serving authority. The held install reconciles only after current PostgreSQL
+readback confirms the same operation. Publication then uses a separate exact
+pending plan for the installed source cut. A receipt from an older cut, a
+different manifest or operation, or a restored older database cannot reopen the
+fence. The eventual transport must supply the authenticated linearizable
+pending-plan read. The fixture uses an independent in-memory compare-and-swap
+store and a separate real PostgreSQL database for source state.
+
+| Writer seam | Current qualification and remaining work |
+|---|---|
+| `briefing-semantic-review.ts` `reviewBriefingSemantics` | Disposable test uses the real fingerprint, row locks, decision and audit SQL on the journal transaction. The normal route still uses its existing transaction. A production caller must bind the full reviewed decision to the exact pending operation after site authorization. |
+| `translation-review.ts` `reviewTranslation` | Disposable test runs the real translation fingerprint, result lock, decision and audit SQL. Production needs a bounded exact reverse mapping from a translation key to every affected current and archived item, including classification and retranslation. |
+| `translation.ts` result settlement, lease defer/expiry and stale/failed disposition | Unwired. Compare exact before-and-after deliverable visibility and affected translation keys under the result transaction. `quality-review.ts` diagnostic writes also use the translation review key and can replace a decision. |
+| `collect.ts` `storeItems` and direct item writes | Unwired. Include affected item IDs for changes in source evidence, metadata and visibility, and for current document reset or removal. Include updates and deletes from maintenance or operator routes that can change reader output. |
+| `story-documents.ts` `saveStory`, `saveStoryCid` | Unwired. Journal the exact leased draft, pin and immutable archive row in their owning transactions. A CID or timestamp change need not equal a new editorial decision. |
+| Archive/history operations on Acer or database maintenance | Unwired. Protect archived fallback and aliases during replacement, cleanup, restoration and cutover. No archive or cleanup scripts were run for this check. |
+| `editor-worker.ts`, `publish.ts`, `coverage-store.ts` and source or display policy | Unwired. Track any effect on approved display and ordering, including translation keys and future time boundaries. Policy version changes require new qualification; refresh must never renew an obsolete decision. |
+| `reviewed-publication.ts` | Private newspaper authority. It is outside this anonymous listing journal. |
+
+Real writer installation still needs full coverage, lock-order and latency
+review, safe capacity/retention with restart reconciliation, and an independent
+production fence and mirror. A conservative rewind keeps the independent gate
+closed. If a restored source is behind a pending operation, reconcile the
+current source and independent state before permitting any recovery write.

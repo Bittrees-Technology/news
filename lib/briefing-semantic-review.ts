@@ -67,9 +67,9 @@ export async function briefingSemanticReviewQueue() {
    held:r.category==='briefing_rejected'&&r.note?.slice(0,64)===r.fingerprint&&r.note?.slice(0,64)===r.fingerprint,
    failed:isFeedFailure(r.source_context?.trim()||r.excerpt)}));
 }
-export async function reviewBriefingSemantics(actor:string,input:unknown) {
+export async function reviewBriefingSemantics(actor:string,input:unknown,transaction:typeof tx=tx) {
  const b=z.object({id:z.string().regex(/^[a-f0-9]{64}$/),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),decision:z.enum(['approve','reject']),note:z.string().trim().min(15).max(1500)}).strict().parse(input);
- return tx(async d=>{
+ return transaction(async d=>{
   const row=(await d.query(`SELECT i.id,i.title,i.source_context,i.excerpt,s.document,${briefingFingerprintSql('i','s.document')} AS fingerprint FROM story_documents s JOIN items i ON i.id=s.item_id WHERE i.id=$1 AND i.owner_id IS NULL AND s.document IS NOT NULL FOR UPDATE OF i,s`,[b.id])).rows[0];
   if(!row)throw new HttpError(404,'Briefing is unavailable for review');
   if(row.fingerprint!==b.fingerprint)throw new HttpError(409,'The source or briefing changed. Reload before reviewing.');

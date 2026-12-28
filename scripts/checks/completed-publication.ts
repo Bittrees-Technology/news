@@ -13,6 +13,7 @@ import {watchRss,watchStories} from '../../lib/watch-desk';
 import {translationFingerprint} from '../../lib/translation-review';
 import {briefingApprovedSql,briefingFingerprintSql,englishSourceIds,firstDraftPolicy} from '../../lib/briefing-semantic-review';
 import {publisherFamily} from '../../lib/diversity-shadow';
+import {checkBriefingListingJournal} from './briefing-listing-journal';
 
 if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable local PostgreSQL database');
 const p=new Pool({connectionString:process.env.DATABASE_URL}),d=await p.connect();
@@ -203,4 +204,5 @@ try{
  assert.match(watchRss(stopStories),/<category>Breaking<\/category>/);
  assert.equal(watchStories(publishedStop,Date.parse(event.endTime))[0].breaking,null);
  console.log('PASS: completed publication, bounded pagination, dense held backlog, snapshot and privacy, category and publisher balance.');
+ await checkBriefingListingJournal(p);
 }finally{await d.query('ROLLBACK');d.release();await p.end();delete (globalThis as any).newsPool;}

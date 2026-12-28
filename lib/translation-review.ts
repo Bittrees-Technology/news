@@ -54,9 +54,9 @@ export async function translationReviewQueue() {
   }));
 }
 
-export async function reviewTranslation(actor:string,input:unknown) {
+export async function reviewTranslation(actor:string,input:unknown,transaction:typeof tx=tx) {
   const b=translationDecisionSchema.parse(input);
-  return tx(async db=>{
+  return transaction(async db=>{
     const row=(await db.query("SELECT key,payload,result FROM translations WHERE key=$1 AND status='done' FOR UPDATE",[b.key])).rows[0];
     if(!row || !row.result) throw new HttpError(404,'Translation is unavailable for review');
     if(translationFingerprint(row.key,row.payload,row.result)!==b.fingerprint)

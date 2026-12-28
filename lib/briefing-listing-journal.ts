@@ -1,0 +1,216 @@
+import {createHash} from 'node:crypto';
+import type {PoolClient} from 'pg';
+import {briefingListingBounds,type BriefingListingCut} from './briefing-listing-compiler';
+import {briefingListingUrl} from './news-briefing-listing.mjs';
+import {canonical} from './news-publication-authority.mjs';
+
+const journalLimit=4096;
+const cutLimit=128;
+const sha=/^[a-f0-9]{64}$/;
+const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const match=(pattern:RegExp,value:string)=>typeof value==='string'&&pattern.exec(value)?.[0]===value;
+const positive=(n:number)=>Number.isSafeInteger(n)&&n>0;
+const unavailable=()=>Error('Briefing listing source state is unavailable');
+const equal=(a:unknown,b:unknown)=>canonical(a)===canonical(b);
+
+type Head={incarnation:string;generation:number;epoch:number;policyDigest:string}&(
+ {status:'withheld';releaseId:null;manifest:null}|
+ {status:'published';releaseId:string;manifest:{cid:string;digest:string;bytes:number}});
+type Heads=Record<string,Head>;
+type Plan={operationId:string;expectedSourceRevision:string;expectedGeneration:number;sourceRevision:string;heads:Heads};
+type Install={operationId:string;sourceRevision:string;heads:Heads};
+type State={origin_revision:string;source_revision:string;position:number;installed:Install};
+type Marker={position:number;source_revision:string;affected_ids:string[];closes_approval:boolean};
+type Db=Pick<PoolClient,'query'>;
+type Transaction=<T>(fn:(db:PoolClient)=>Promise<T>)=>Promise<T>;
+type Mutation={operationId:string;intentDigest:string;affectedIds:readonly string[]};
+// A caller can consume this only as a compiler checkpoint, not a read authority.
+type CompilerBase={position:number;sourceRevision:string;sequence:number;policyDigest:string};
+
+// Deliberately separate from lib/db schema and every application startup path.
+export const briefingListingJournalFixtureSchema=`
+ CREATE TABLE news_briefing_listing_source (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  origin_revision text NOT NULL CHECK (origin_revision ~ '^[0-9a-f]{64}$'),
+  source_revision text NOT NULL CHECK (source_revision ~ '^[0-9a-f]{64}$'),
+  position integer NOT NULL CHECK (position BETWEEN 0 AND ${journalLimit}),
+  installed jsonb NOT NULL
+ );
+ CREATE TABLE news_briefing_listing_installs (
+  operation_id uuid PRIMARY KEY,
+  generation integer NOT NULL UNIQUE CHECK (generation BETWEEN 1 AND ${2*journalLimit+1})
+ );
+ CREATE TABLE news_briefing_listing_mutations (
+  position integer PRIMARY KEY CHECK (position BETWEEN 1 AND ${journalLimit}),
+  operation_id uuid NOT NULL UNIQUE,
+  source_revision text NOT NULL UNIQUE CHECK (source_revision ~ '^[0-9a-f]{64}$'),
+  affected_ids text[] NOT NULL CHECK (cardinality(affected_ids) BETWEEN 1 AND ${briefingListingBounds.changes}),
+  closes_approval boolean NOT NULL
+ );
+`;
+
+function normalize(input:Mutation){
+ if(!match(uuid,input.operationId)||!match(sha,input.intentDigest)||
+    !input.affectedIds.length||input.affectedIds.length>briefingListingBounds.changes||
+    !input.affectedIds.every(id=>match(sha,id))||new Set(input.affectedIds).size!==input.affectedIds.length)throw unavailable();
+ return {...input,affectedIds:[...input.affectedIds].sort()};
+}
+
+// The reviewed writer supplies intentDigest for the full input, including its
+// revision/lease/decision. No input text or credentials are kept in the journal.
+export function briefingListingMutationRevision(input:Mutation){
+ const {operationId,intentDigest,affectedIds}=normalize(input);
+ return createHash('sha256').update(canonical(['news-briefing-listing-mutation-v1',operationId,intentDigest,affectedIds])).digest('hex');
+}
+
+async function state(db:Db,lock=false){
+ const result=await db.query<State>(`SELECT origin_revision,source_revision,position,installed
+  FROM news_briefing_listing_source WHERE singleton${lock?' FOR UPDATE':''}`);
+ const row=result.rows[0];
+ if(!row||!match(sha,row.origin_revision)||!match(sha,row.source_revision)||
+    !Number.isSafeInteger(row.position)||row.position<0||row.position>journalLimit||
+    !match(uuid,row.installed?.operationId)||!match(sha,row.installed?.sourceRevision))throw unavailable();
+ head(row.installed.heads);
+ return row;
+}
+
+function head(heads:Heads){
+ const current=heads?.[briefingListingUrl];
+ if(!current||Object.keys(heads).length!==1||!match(uuid,current.incarnation)||
+    !positive(current.generation)||!positive(current.epoch)||!match(sha,current.policyDigest))throw unavailable();
+ return current;
+}
+
+function follows(row:State,plan:Plan){
+ const prior=head(row.installed.heads),target=head(plan.heads);
+ return plan.expectedGeneration===prior.generation&&plan.expectedSourceRevision===row.installed.sourceRevision&&
+  target.generation===prior.generation+1&&target.incarnation===prior.incarnation&&
+  (target.status==='withheld' ? target.epoch>prior.epoch&&target.manifest===null&&target.releaseId===null :
+   target.status==='published'&&target.epoch>=prior.epoch&&target.releaseId!==prior.releaseId);
+}
+
+// Call in the same repeatable-read transaction as the approved source rows.
+// position counts committed mutations; sequence counts compiled views and can
+// advance once for many mutations. A missing checkpoint never yields a suffix.
+export async function readBriefingListingCut(db:Db,base:CompilerBase|null,policyDigest:string){
+ if(!match(sha,policyDigest))throw unavailable();
+ const row=await state(db);
+ const {snapshot}=(await db.query<{snapshot:Date}>('SELECT transaction_timestamp() AS snapshot')).rows[0];
+ let changedIds:string[]|null=null,invalidateRetained=false;
+ if(base){
+  if(!match(sha,base.sourceRevision)||!positive(base.sequence)||
+    !Number.isSafeInteger(base.position)||base.position<0||base.position>row.position||
+    base.policyDigest!==policyDigest)throw unavailable();
+  const prior=base.position===0?row.origin_revision:(await db.query<Marker>(
+   'SELECT source_revision FROM news_briefing_listing_mutations WHERE position=$1',[base.position])).rows[0]?.source_revision;
+  if(prior!==base.sourceRevision)throw unavailable();
+  if(base.position===row.position){
+   if(row.source_revision!==prior)throw unavailable();
+   return null;
+  }
+  if(row.position-base.position>cutLimit)throw Error('Briefing listing cut exceeds journal bounds');
+  const changes=(await db.query<Marker>(`SELECT position,source_revision,affected_ids,closes_approval
+   FROM news_briefing_listing_mutations WHERE position>$1 AND position<=$2 ORDER BY position LIMIT $3`,
+   [base.position,row.position,cutLimit])).rows;
+  if(changes.length!==row.position-base.position||changes.some((change,index)=>change.position!==base.position+index+1)||
+     changes.at(-1)?.source_revision!==row.source_revision)throw unavailable();
+  changedIds=[...new Set(changes.flatMap(change=>change.affected_ids))].sort();
+  if(changedIds.length>briefingListingBounds.changes||!changedIds.every(id=>match(sha,id)))throw unavailable();
+  invalidateRetained=changes.some(change=>change.closes_approval);
+ }
+ const cut:BriefingListingCut={snapshot:snapshot.toISOString(),sequence:(base?.sequence??0)+1,
+  sourceRevision:row.source_revision,priorSourceRevision:base?.sourceRevision??null,changedIds,policyDigest,invalidateRetained};
+ return {position:row.position,cut};
+}
+
+// readPending is an authenticated linearizable read from the same independent
+// store used by createPublicationFence. It only returns an exact pending plan.
+// It is not a cache, a signed assertion from a request, or the publisher DB.
+export function createBriefingListingJournal({transaction,readPending}:{
+ transaction:Transaction;readPending(operationId:string,signal:AbortSignal):Promise<Plan|null>;
+}){
+ async function pendingPlan(operationId:string,signal:AbortSignal){
+  const deadline=AbortSignal.any([signal,AbortSignal.timeout(1500)]);
+  let deny=()=>{};
+  try{
+   deadline.throwIfAborted();
+   const expired=new Promise<never>((_,reject)=>{
+    deny=()=>reject(unavailable());
+    deadline.addEventListener('abort',deny,{once:true});
+   });
+   const pending=await Promise.race([readPending(operationId,deadline),expired]);
+   deadline.throwIfAborted();
+   return pending;
+  }finally{deadline.removeEventListener('abort',deny);}
+ }
+ async function guardedState(db:PoolClient,signal:AbortSignal){
+  signal.throwIfAborted();
+  await db.query("SELECT set_config('lock_timeout','2000',true),set_config('statement_timeout','5000',true)");
+  const row=await state(db,true);
+  signal.throwIfAborted();
+  return row;
+ }
+ return {
+  // All candidate mutations conservatively close authority before SQL starts.
+  // The trusted callback uses this connection only and has no external effects.
+  mutate(input:Mutation,mutateSource:(db:PoolClient)=>Promise<unknown>,signal:AbortSignal){
+   const mutation=normalize(input);
+   const revision=briefingListingMutationRevision(mutation);
+   return transaction(async db=>{
+    const row=await guardedState(db,signal);
+    const previous=(await db.query<Marker>(`SELECT position,source_revision,affected_ids,closes_approval
+     FROM news_briefing_listing_mutations WHERE operation_id=$1`,[mutation.operationId])).rows[0];
+    if(previous){
+     if(previous.source_revision!==revision||!previous.closes_approval||!equal(previous.affected_ids,mutation.affectedIds))throw unavailable();
+     return {position:previous.position,sourceRevision:revision,replayed:true};
+    }
+    const plan=await pendingPlan(mutation.operationId,signal);
+    signal.throwIfAborted();
+    if(!plan||plan.operationId!==mutation.operationId||plan.sourceRevision!==revision||head(plan.heads).status!=='withheld'||
+       !follows(row,plan)||row.source_revision!==row.installed.sourceRevision||row.position>=journalLimit)throw unavailable();
+    const position=row.position+1;
+    await mutateSource(db);
+    signal.throwIfAborted();
+    await db.query(`INSERT INTO news_briefing_listing_mutations(position,operation_id,source_revision,affected_ids,closes_approval)
+      VALUES($1,$2,$3,$4,true)`,[position,mutation.operationId,revision,mutation.affectedIds]);
+    await db.query('UPDATE news_briefing_listing_source SET position=$1,source_revision=$2 WHERE singleton',[position,revision]);
+    return {position,sourceRevision:revision,replayed:false};
+   });
+  },
+  source:{
+   readCurrentInstall({operationId,signal}:{operationId:string;signal:AbortSignal}){
+    return transaction(async db=>{
+     signal.throwIfAborted();
+     const row=await state(db);
+     signal.throwIfAborted();
+     return row.installed.operationId===operationId&&row.source_revision===row.installed.sourceRevision?row.installed:null;
+    });
+   },
+   installIfCurrent({plan:input,signal}:{plan:Plan;signal:AbortSignal}){
+    const plan=structuredClone(input);
+    return transaction(async db=>{
+     const row=await guardedState(db,signal);
+     const pending=await pendingPlan(plan.operationId,signal);
+     signal.throwIfAborted();
+     if(!pending||!equal(pending,plan)||row.source_revision!==plan.sourceRevision)return false;
+     const receipt:Install={operationId:plan.operationId,sourceRevision:plan.sourceRevision,heads:plan.heads};
+     if(row.installed.operationId===plan.operationId)return equal(row.installed,receipt);
+     if(!follows(row,plan))return false;
+     const target=head(plan.heads);
+     if(target.status==='published'&&row.installed.sourceRevision!==row.source_revision)return false;
+     if(target.status==='withheld'){
+      const mutation=(await db.query<{operation_id:string;closes_approval:boolean}>(`SELECT operation_id,closes_approval
+       FROM news_briefing_listing_mutations WHERE position=$1 AND source_revision=$2`,[row.position,plan.sourceRevision])).rows[0];
+      if(mutation?.operation_id!==plan.operationId||!mutation.closes_approval)return false;
+     }
+     signal.throwIfAborted();
+     const operation=await db.query(`INSERT INTO news_briefing_listing_installs(operation_id,generation)
+      VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING operation_id`,[plan.operationId,target.generation]);
+     if(operation.rowCount!==1)return false;
+     await db.query('UPDATE news_briefing_listing_source SET installed=$1 WHERE singleton',[JSON.stringify(receipt)]);
+     return true;
+    });
+   },
+  },
+ };
+}
