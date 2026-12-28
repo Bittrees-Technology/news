@@ -13,16 +13,16 @@ function listingReaderProbe(event:string,mode:string){
 listingReaderProbe('module','shared');`,
   ],
   [
-   " useEffect(()=>{\n  let active=true,version=0;",
-   " useEffect(()=>{\n  const probeMode=listingId?'release':'legacy';listingReaderProbe('readingEffect',probeMode);\n  let active=true,version=0;",
+   " useEffect(()=>{\n  let active=true,version=0,pending=false;",
+   " useEffect(()=>{\n  const probeMode=listingId?'release':'legacy';listingReaderProbe('readingEffect',probeMode);\n  let active=true,version=0,pending=false;",
   ],
   [
-   "const session=await call('session');const value=await loadReading(!!session.account);if(active&&request===version){setSigned",
+   "const session=await call('session');const value=await loadReading(!!session.account);\n    if(active&&request===version){setSigned",
    "listingReaderProbe('sessionStart',probeMode);const session=await call('session');listingReaderProbe('sessionComplete',probeMode);const value=await loadReading(!!session.account);listingReaderProbe('readingComplete',probeMode);if(active&&request===version){listingReaderProbe('readingCommit',probeMode);setSigned",
   ],
   [
-   "catch{if(active){setError('Could not load read and save controls.');setReady(false);}}",
-   "catch{listingReaderProbe('readingError',probeMode);if(active){setError('Could not load read and save controls.');setReady(false);}}",
+   "catch{if(active&&request===version){setError('Could not load read and save controls.');setReady(false);}}",
+   "catch{listingReaderProbe('readingError',probeMode);if(active&&request===version){setError('Could not load read and save controls.');setReady(false);}}",
   ],
   [
    " async function advance(id:string,mark:boolean){",
