@@ -4,6 +4,8 @@ on:
     paths:
       - 'components/client.tsx'
       - 'app/page.tsx'
+      - 'components/briefing-reader.tsx'
+      - 'lib/reading-sync.ts'
       - 'tests/news-home-link.browser.mjs'
       - '.github/workflows/news-home-link-browser.yml'
   push:
@@ -11,6 +13,8 @@ on:
     paths:
       - 'components/client.tsx'
       - 'app/page.tsx'
+      - 'components/briefing-reader.tsx'
+      - 'lib/reading-sync.ts'
       - 'tests/news-home-link.browser.mjs'
       - '.github/workflows/news-home-link-browser.yml'
 permissions:
@@ -35,5 +39,5 @@ jobs:
           test -x "$CHROMIUM_EXECUTABLE"
           npm exec --yes --package=playwright@1.63.0 -- sh -eu -c '
             export PLAYWRIGHT_MODULE="$(dirname "$(readlink -f "$(command -v playwright)")")"
-            node tests/news-home-link.browser.mjs
+            xvfb-run -a node tests/news-home-link.browser.mjs
           '

@@ -49,6 +49,21 @@ try {
   ]) {
     await put(file.replace(/\.tsx?$/, '.js'), compile(await readFile(join(repo, file), 'utf8'), file));
   }
+  const reader = await readFile(join(repo, 'components/briefing-reader.tsx'), 'utf8');
+  const defer = 'watchReading(()=>void load(),{deferHiddenStorage:true})';
+  assert.equal(reader.split(defer).length, 2);
+  await put('components/reader-baseline.js', compile(
+    reader.replace(defer, 'watchReading(()=>void load())'), 'briefing-reader.tsx'));
+  await put('components/reader-candidate.js', compile(reader, 'briefing-reader.tsx'));
+  await put('components/briefing-reader.js', `
+    "use client";
+    import { BriefingReader as Baseline } from './reader-baseline';
+    import { BriefingReader as Candidate } from './reader-candidate';
+    export function BriefingReader(props) {
+      const Reader = props.initial.fixtureWatcher === 'baseline' ? Baseline : Candidate;
+      return <Reader {...props}/>;
+    }
+  `);
   await put('components/client.js', 'export * from "./candidate";');
   await put('package.json', '{"name":"news-home-link-fixture","private":true}');
   await put('jsconfig.json', '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./*"]}}}');
@@ -62,11 +77,17 @@ try {
   await put('components/shell.js', `
     "use client";
     import { usePathname } from 'next/navigation';
+    import { useEffect } from 'react';
+    import { call } from '../lib/browser-api';
     import { Header as Baseline } from './baseline';
     import { Header as Candidate } from './candidate';
     import { Header as BriefingsBaseline } from './briefings-baseline';
     export function Shell({ children }) {
       const path = usePathname();
+      useEffect(() => {
+        window.fixtureAuth = (path, body) => call(path, body);
+        return () => { delete window.fixtureAuth; };
+      }, []);
       const Header = path === '/briefings/baseline' ? Baseline
         : path === '/reader-shell-probe/baseline' ? BriefingsBaseline : Candidate;
       return <><Header/><main>{children}</main></>;
@@ -79,9 +100,13 @@ try {
   await put('app/saved/page.js', 'export default function Page(){return <h1>Saved fixture item</h1>}');
   await put('app/api/session/route.js', `
     import { cookies } from 'next/headers';
-    export async function GET() {
-      const signed = (await cookies()).get('fixture-session')?.value === 'signed';
-      return Response.json({ account: signed ? { id: 'fixture', role: 'member' } : null,
+    import { track } from '../../../lib/briefings-fixture';
+    export async function GET(request) {
+      const value = (await cookies()).get('fixture-session')?.value;
+      const observer = request.headers.get('x-fixture-observer');
+      if (observer && value) track('session lookup', { observer });
+      const role = value === 'editor' ? 'editor' : value === 'signed' ? 'member' : null;
+      return Response.json({ account: role ? { id: 'fixture', role } : null,
         emailReady: true }, { headers: { 'cache-control': 'no-store' } });
     }
   `);
@@ -106,6 +131,7 @@ try {
     }
   `);
   await writeBriefingsFixture();
+  await writeSessionFixture();
   await put('home-executions', '');
   execFileSync(process.execPath, [next, 'build', '--webpack'], { cwd: fixture, env, stdio: 'inherit', timeout: 120_000 });
   await writeFile(trace, '');
@@ -205,6 +231,7 @@ try {
   assert.equal(briefingsBefore.appearanceWrites, briefingsAfter.appearanceWrites);
   assert.equal(briefingsBefore.sessionRequests, briefingsAfter.sessionRequests);
   console.log('Briefings header link', { briefingsBefore, briefingsAfter });
+  await qualifySessionScheduling(chromium);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null) {
@@ -238,12 +265,14 @@ async function writeBriefingsFixture() {
     }
   `);
   await put('lib/briefing-feed.js', `
+    import { cookies } from 'next/headers';
     import { briefingCursor } from './briefing-cursor';
     import { fixtureEntries, snapshot, track } from './briefings-fixture';
     export async function latestReader() {
       const entries = await fixtureEntries();
       track('latest', {id: entries[0].id});
-      return {snapshot, entries: entries.slice(0, 5), next: briefingCursor(entries[4])};
+      return {snapshot, entries: entries.slice(0, 5), next: briefingCursor(entries[4]),
+        fixtureWatcher: (await cookies()).get('fixture-watcher')?.value};
     }
     export async function briefingBatch(before, story, at) {
       const entries = await fixtureEntries();
@@ -279,7 +308,7 @@ async function writeBriefingsFixture() {
     import { readFileSync } from 'node:fs';
     import { fixtureEntries, track } from '../../../lib/briefings-fixture';
     export async function GET() {
-      if ((await cookies()).get('fixture-session')?.value !== 'signed')
+      if (!['signed','editor'].includes((await cookies()).get('fixture-session')?.value))
         return Response.json({error: 'Sign in'}, {status: 401});
       const ids = new Set((await fixtureEntries()).map(item => item.id));
       const rows = new Map();
@@ -291,7 +320,7 @@ async function writeBriefingsFixture() {
       return Response.json([...rows.values()], {headers: {'cache-control':'no-store'}});
     }
     export async function POST(request) {
-      if ((await cookies()).get('fixture-session')?.value !== 'signed')
+      if (!['signed','editor'].includes((await cookies()).get('fixture-session')?.value))
         return Response.json({error: 'Sign in'}, {status: 401});
       track('reading write', await request.json());
       return Response.json({ok: true});
@@ -424,4 +453,187 @@ async function waitUntil(check, label) {
     await delay(50);
   }
   throw Error('Unsettled browser evidence: ' + label);
+}
+
+async function writeSessionFixture() {
+  for (const [action, value] of [['auth/verify','editor'],['auth/logout',''],['session/role','signed']]) {
+    const cookie = 'fixture-session=' + value + '; Path=/; HttpOnly; SameSite=Lax' + (value ? '' : '; Max-Age=0');
+    await put('app/api/' + action + '/route.js',
+      'export function POST(){return Response.json({ok:true},{headers:{"set-cookie":' + JSON.stringify(cookie) + '}})}');
+  }
+  await put('app/api/staff/flags/route.js', 'export function GET(){return Response.json({flagged:false})}');
+}
+
+async function qualifySessionScheduling(chromium) {
+  const ui = await chromium.launch({
+    headless: false, executablePath: process.env.CHROMIUM_EXECUTABLE,
+    args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+  });
+  const issued = [];
+  try {
+    for (const cookie of ['', 'signed', 'stale']) {
+      const baseline = await hiddenReadingLane(ui, 'baseline', cookie);
+      const candidate = await hiddenReadingLane(ui, 'candidate', cookie);
+      assert.equal(baseline.hiddenSession, 3);
+      assert.equal(candidate.hiddenSession, 0);
+      assert.equal(baseline.totalSession, 3);
+      assert.equal(candidate.totalSession, 1);
+      assert.equal(baseline.hiddenCookieLookups, cookie ? 3 : 0);
+      assert.equal(candidate.hiddenCookieLookups, 0);
+      if (cookie === 'signed') {
+        assert.equal(baseline.hiddenReading, 3);
+        assert.equal(candidate.hiddenReading, 0);
+      }
+      issued.push({ cookie: cookie || 'guest', baseline, candidate });
+    }
+    await authSessionLane(ui, false);
+    await authSessionLane(ui, true);
+    console.log('Native tab reading/session scheduling', JSON.stringify(issued));
+  } finally { await ui.close(); }
+}
+
+async function browserContext(ui, label, mode, cookie) {
+  const context = await ui.newContext({ viewport: {width: 390, height: 844} });
+  await context.route('**/*', async route => {
+    if (new URL(route.request().url()).origin === fixtureOrigin) return route.continue();
+    await route.abort();
+    assert.fail('Unexpected external request in session fixture');
+  });
+  const cookies = [
+    {name: 'fixture-watcher', value: mode, url: fixtureOrigin, httpOnly: true},
+  ];
+  if (cookie) cookies.push({name: 'fixture-session', value: cookie, url: fixtureOrigin, httpOnly: true});
+  await context.addCookies(cookies);
+  const reader = await context.newPage();
+  await reader.setExtraHTTPHeaders({'x-fixture-observer': label});
+  await reader.addInitScript(() => {
+    const realNow = Date.now.bind(Date);
+    let elapsed = 0;
+    Date.now = () => realNow() + elapsed;
+    window.advanceSessionTime = by => { elapsed += by; };
+    window.fixtureStorageCount = 0;
+    addEventListener('storage', event => {
+      if (event.key === 'tbn-reading-change') window.fixtureStorageCount++;
+    });
+    const setInterval = window.setInterval.bind(window);
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay === 30000) window.fixtureSessionPoll = callback;
+      return setInterval(callback, delay, ...args);
+    };
+  });
+  reader.setDefaultTimeout(10000);
+  return {context, reader};
+}
+
+function observedRequests(page) {
+  const records = [];
+  page.on('response', response => {
+    const request = response.request();
+    records.push({path: new URL(request.url()).pathname, method: request.method(), status: response.status()});
+  });
+  return records;
+}
+
+async function hiddenReadingLane(ui, mode, cookie) {
+  const label = mode + '-' + (cookie || 'guest');
+  const {context, reader} = await browserContext(ui, label, mode, cookie);
+  try {
+    const requests = observedRequests(reader);
+    const count = (path, from = 0) => requests.slice(from).filter(row => row.path === path && row.method === 'GET').length;
+    await reader.goto(fixtureOrigin + '/briefings');
+    const toolbar = reader.locator('.briefing-toolbar');
+    const signed = cookie === 'signed';
+    await toolbar.getByRole('button', {name: signed ? '☆ Save' : 'Mark as read & next'}).waitFor();
+    assert.equal(count('/api/session'), 1);
+    const start = requests.length;
+    const traceStart = (await briefingsTrace()).length;
+    const writer = await context.newPage();
+    await writer.goto(fixtureOrigin + '/briefings');
+    await writer.bringToFront();
+    await waitUntil(() => reader.evaluate(() => document.hidden), 'native hidden reader tab');
+    const writerToolbar = writer.locator('.briefing-toolbar');
+    for (let i = 1; i <= 3; i++) {
+      await reader.evaluate(() => window.advanceSessionTime(31000));
+      await writerToolbar.getByRole('button', {
+        name: signed ? (i % 2 ? '☆ Save' : '★ Saved') : 'Mark as read & next',
+        exact: true,
+      }).click();
+      if (!signed) await writer.getByRole('heading', {name:'Fixture briefing ' + (i + 1), exact:true}).waitFor();
+      await waitUntil(
+        () => reader.evaluate(expected => window.fixtureStorageCount >= expected, i), 'native cross-tab reading notification');
+      if (mode === 'baseline') {
+        await waitUntil(() => count('/api/session', start) === i, 'expired hidden session read');
+        if (signed) await waitUntil(() => count('/api/reading', start) === i, 'hidden signed reading state');
+      }
+    }
+    await delay(250);
+    const hiddenSession = count('/api/session', start);
+    const hiddenReading = count('/api/reading', start);
+    const hiddenCookieLookups = (await briefingsTrace()).slice(traceStart)
+      .filter(row => row.name === 'session lookup' && row.observer === label).length;
+
+    await reader.bringToFront();
+    await waitUntil(() => reader.evaluate(() => !document.hidden), 'native visible reader tab');
+    if (mode === 'candidate') await waitUntil(() => count('/api/session', start) === 1, 'visible session refresh');
+    if (signed) await toolbar.getByRole('button', {name: '★ Saved', exact: true}).waitFor();
+    else await toolbar.getByRole('button', {name: 'Mark as read & next', exact: true}).waitFor({state: 'hidden'});
+    await delay(250);
+    const totalSession = count('/api/session', start);
+    return {hiddenSession, hiddenReading, hiddenCookieLookups, totalSession};
+  } finally { await context.close(); }
+}
+
+async function authSessionLane(ui, missBroadcast) {
+  const {context, reader} = await browserContext(ui, 'auth-' + Number(missBroadcast), 'candidate', '');
+  try {
+    if (missBroadcast) await reader.addInitScript(() => { delete window.BroadcastChannel; });
+    const records = observedRequests(reader);
+    await reader.goto(fixtureOrigin + '/briefings');
+    const toolbar = reader.locator('.briefing-toolbar');
+    const save = toolbar.getByRole('button', {name: '☆ Save', exact: true});
+    const flag = toolbar.getByRole('button', {name: 'Flag for editorial review', exact: true});
+    await toolbar.getByRole('button', {name: 'Mark as read & next'}).waitFor();
+    const writer = await context.newPage();
+    await writer.goto(fixtureOrigin + '/reader-shell-probe/candidate');
+    await writer.waitForFunction(() => window.fixtureAuth);
+    await writer.evaluate(() => window.fixtureAuth('auth/verify', {}));
+    if (missBroadcast) {
+      await reader.bringToFront();
+      await reader.evaluate(() => {
+        window.advanceSessionTime(31000);
+        window.fixtureSessionPoll();
+        window.dispatchEvent(new Event('focus'));
+      });
+    }
+    await save.waitFor();
+    await flag.waitFor();
+    await writer.evaluate(() => window.fixtureAuth('session/role', {}));
+    if (missBroadcast) {
+      await reader.evaluate(() => {
+        window.advanceSessionTime(31000);
+        window.fixtureSessionPoll();
+        window.dispatchEvent(new Event('focus'));
+      });
+    }
+    await flag.waitFor({state: 'hidden'});
+    await save.waitFor();
+    await writer.evaluate(() => window.fixtureAuth('auth/logout', {}));
+    if (missBroadcast) {
+      await reader.evaluate(() => {
+        window.advanceSessionTime(31000);
+        window.fixtureSessionPoll();
+        window.dispatchEvent(new Event('focus'));
+      });
+    }
+    await save.waitFor({state: 'hidden'});
+    const denied = await reader.evaluate(async () => {
+      const response = await fetch('/api/reading', {
+        method: 'POST', headers: {'content-type': 'application/json'},
+        body: JSON.stringify({id: 'b'.repeat(63) + '0', field: 'saved', value: true}),
+      });
+      return response.status;
+    });
+    assert.equal(denied, 401);
+    assert(records.some(row => row.path === '/api/session' && row.status === 200));
+  } finally { await context.close(); }
 }

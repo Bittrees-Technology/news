@@ -20,7 +20,7 @@ export function BriefingReader({initial,archiveBefore=initial.selectedId?initial
  useEffect(()=>{
   let active=true,version=0;
   const load=async()=>{const request=++version;try{const session=await call('session');const value=await loadReading(!!session.account);if(active&&request===version){setSigned(!!session.account);setReviewAllowed(canApprove(session.account?.role));setReading(value);setReady(true);setError('');}}catch{if(active){setError('Could not load read and save controls.');setReady(false);}}};
-  void load();const stop=watchReading(()=>void load());window.addEventListener('news-auth',load);
+  void load();const stop=watchReading(()=>void load(),{deferHiddenStorage:true});window.addEventListener('news-auth',load);
   return()=>{active=false;stop();window.removeEventListener('news-auth',load);};
  },[]);
  const loadMore=useCallback(()=>{
