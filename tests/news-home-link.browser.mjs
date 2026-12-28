@@ -505,6 +505,9 @@ async function browserContext(ui, label, mode, cookie) {
   if (cookie) cookies.push({name: 'fixture-session', value: cookie, url: fixtureOrigin, httpOnly: true});
   await context.addCookies(cookies);
   const reader = await context.newPage();
+  const cdp = await context.newCDPSession(reader);
+  await cdp.send('Emulation.setFocusEmulationEnabled', {enabled:false});
+  await cdp.detach();
   await reader.setExtraHTTPHeaders({'x-fixture-observer': label});
   await reader.addInitScript(() => {
     const realNow = Date.now.bind(Date);
@@ -547,8 +550,10 @@ async function hiddenReadingLane(ui, mode, cookie) {
     assert.equal(count('/api/session'), 1);
     const start = requests.length;
     const traceStart = (await briefingsTrace()).length;
-    const writer = await context.newPage();
-    await writer.goto(fixtureOrigin + '/briefings');
+    const opened = context.waitForEvent('page');
+    await reader.evaluate(url => { window.open(url, '_blank'); }, fixtureOrigin + '/briefings');
+    const writer = await opened;
+    await writer.waitForLoadState('domcontentloaded');
     await writer.bringToFront();
     await waitUntil(() => reader.evaluate(() => document.hidden), 'native hidden reader tab');
     const writerToolbar = writer.locator('.briefing-toolbar');
