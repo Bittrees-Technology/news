@@ -30,7 +30,8 @@
     "deploymentEnabled": {
       "perf/health-edition-metadata": false,
       "perf/archive-edition-metadata": false,
-      "perf/public-shell-prefetch": false
+      "perf/public-shell-prefetch": false,
+      "perf/briefing-appearance-projection": false
     }
   }
 }
