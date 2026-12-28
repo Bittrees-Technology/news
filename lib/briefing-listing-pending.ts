@@ -1,3 +1,4 @@
+import type {TranslationClockAuthority} from './briefing-listing-translation-schedule';
 import type {createBriefingListingJournal} from './briefing-listing-journal';
 import {exactBriefingClock,publicBriefingClock} from './briefing-listing-clock';
 import {briefingListingUrl} from './news-briefing-listing.mjs';
@@ -116,6 +117,19 @@ export function createBriefingListingPending({store,source,verifyPublished}:{
    if(row.value.operation?.operationId!==operationId)throw unavailable();
    if(row.value.phase==='current')return 'current';
    return fence(row.value.evidence).reconcile(operationId,signal);
+  },
+  // The publisher scheduler needs the exact historical activation record even
+  // when its time window has elapsed. This lookup cannot serve a public reply.
+  async readTranslationClockAuthority(signal:AbortSignal):Promise<TranslationClockAuthority|null>{
+   const row=await read(signal),value=row.value;
+   if(value.phase!=='current'||!value.operation||!value.evidence)return null;
+   const head=value.heads[briefingListingUrl],evidence=value.evidence;
+   if(head?.status!=='published'||!equal(value.heads,value.operation.heads)||
+      value.sourceRevision!==value.operation.sourceRevision)return null;
+   windowFor(value.operation,evidence);
+   return {installOperation:value.operation.operationId,incarnation:head.incarnation,generation:head.generation,
+    epoch:head.epoch,policyDigest:head.policyDigest,manifestDigest:head.manifest.digest,sourceRevision:value.sourceRevision,
+    sourcePosition:evidence.sourcePosition,selectionThrough:evidence.selectionThrough,nextBoundary:evidence.nextBoundary};
   },
   async readFence(request:{url:string;signal:AbortSignal}){
    const row=await read(request.signal);

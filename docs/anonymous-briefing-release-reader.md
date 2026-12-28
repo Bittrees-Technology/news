@@ -468,3 +468,49 @@ sequence. Full public-source enrollment, a controlled historical cohort
 reconciliation, and an operator wake/retention policy are required before
 replacing existing producers. No automatic replay, backfill, model access,
 or change to live approval rules is added by this branch.
+
+### Time-driven translation wakes and writer ownership
+
+The dormant scheduler reads the exact installed release operation and
+source-cut evidence through the independent current-control adapter. The
+scheduler can observe a recorded activation after its public time window
+has expired. That observation cannot authorize a public response. A
+pending, withdrawn, mismatched or unproved control state cannot schedule.
+The journal locks the same source singleton as other candidate mutations
+and rechecks the control state before committing scheduling metadata.
+
+A sweep freezes one PostgreSQL microsecond interval and pages over at most
+sixteen distinct item IDs at a time. It records the frozen endpoint and
+cursor through a restart, persists the exact operation receipt with its
+wakes, and checks prior generation, incarnation and source position before
+resuming from a newer release. A newer release cannot jump the last fully
+swept interval. A wake that is already due keeps its original place in
+the queue. Unknown translation origins are recorded as held for the exact
+interval. The producer's authoritative source checks still decide whether
+to create a translation job. No claim, approval, edition, or release pointer
+is written by the temporal sweep. A held race after the final verification
+can leave only scheduling metadata. The separate producer still needs
+the exact new fenced transaction to create queue work.
+
+All candidate production writers should enter through the existing
+authenticated handler, derive their affected IDs from exact current data,
+close or verify independent authority as appropriate, and commit their SQL
+and operation receipt on one source connection. A later receipt readback
+is required before reopening publication. Source transactions are not
+authorized by a result body, browser read, lease UUID alone, or restored DB.
+
+| Callable writer | Candidate and remaining activation work |
+| --- | --- |
+| `api /editor/story/claim` → `claimStory` | Existing selector, per-lane fairness and ledger are exercised. Candidate dispatch still needs an exact selected-ID plan and durable lease delivery receipt before a run may be acknowledged or replayed. |
+| `api /editor/story/retry` → `retryStory` | Candidate uses the real retry SQL with exact artifact, source digest, phase and active lease. Outcome and backoff commit with the operation receipt. The live handler still needs authenticated routing through the journal. |
+| `api /editor/story/result` and `/pinned` | Candidate draft and exact pin adapters exist. Route enrollment must retain server-derived evidence, lease and independent verified CID custody. |
+| Semantic review, translation review and diagnostic review | Reviewer capability and exact current fingerprint remain mandatory. Semantic decision wakes inside the candidate transaction. Diagnostics use a separate record. All live review entry points need routing before the switch. |
+| `jobs/collect`, `scheduleCatalogSources`, `storeItems` and source fixes | Exact public source/evidence upsert and invalidating reset have a candidate. Catalogue scheduler state alone is administrative. Source language, visibility, trusted content policy, attribution and manual repairs need a reviewed policy-digest update and before-write withdrawal rule. |
+| Editor/fallback, per-reader enqueues and delivery | Existing adapter coverage is as above. Candidate public SQL is compiler input only. Scope-specific owners must remove pooled request writes, route necessary publisher events, and keep private/account/delivery objects outside the public release. |
+| Historical reconcile, backfills and restore | Proved queue origins only. A rollback of source, policy or fence identity cannot reauthorize an older release. Operator duties, durable receipts and restart integration remain gated by verified recovery. |
+
+No process or schedule is enabled. Qualify the boundary-query plans and
+receipt retirement at realistic scale before an actual binding. The first
+production proof still needs one authenticated News-owned current-control
+and pin path, independent readback of approved bytes, real withdrawal and
+outage behavior before cache, and verified rollback. MyCloud remains private.

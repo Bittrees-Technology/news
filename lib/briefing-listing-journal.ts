@@ -6,6 +6,8 @@ import {canonical} from './news-publication-authority.mjs';
 import {claimTranslation} from './translation';
 import {briefingListingClock,exactBriefingClock} from './briefing-listing-clock';
 import type {BriefingListingEvidence} from './briefing-listing-pending';
+import {listingTranslationScheduleSchema,sweepListingTranslationClock,validTranslationClockAuthority,
+ type TranslationClockAuthority} from './briefing-listing-translation-schedule';
 
 const journalLimit=4096;
 const cutLimit=128;
@@ -32,6 +34,7 @@ type CompilerBase={position:number;sourceRevision:string;sequence:number;policyD
 
 // Deliberately separate from lib/db schema and every application startup path.
 export const briefingListingJournalFixtureSchema=`
+ ${listingTranslationScheduleSchema}
  CREATE TABLE news_briefing_translation_origins (
   translation_key text PRIMARY KEY REFERENCES translations(key) ON DELETE CASCADE,
   item_id text NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -168,10 +171,11 @@ export async function verifyBriefingListingCut(db:Db,evidence:BriefingListingEvi
 // readPending is an authenticated linearizable read from the same independent
 // store used by createPublicationFence. It only returns an exact pending plan.
 // It is not a cache, a signed assertion from a request, or the publisher DB.
-export function createBriefingListingJournal({transaction,readPending}:{
+export function createBriefingListingJournal({transaction,readPending,readTranslationClockAuthority}:{
  transaction:Transaction;readPending(operationId:string,signal:AbortSignal):Promise<Plan|null>;
+ readTranslationClockAuthority?:(signal:AbortSignal)=>Promise<TranslationClockAuthority|null>;
 }){
- async function pendingPlan(operationId:string,signal:AbortSignal){
+ async function observe<T>(read:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal){
   const deadline=AbortSignal.any([signal,AbortSignal.timeout(1500)]);
   let deny=()=>{};
   try{
@@ -180,10 +184,13 @@ export function createBriefingListingJournal({transaction,readPending}:{
     deny=()=>reject(unavailable());
     deadline.addEventListener('abort',deny,{once:true});
    });
-   const pending=await Promise.race([readPending(operationId,deadline),expired]);
+   const result=await Promise.race([read(deadline),expired]);
    deadline.throwIfAborted();
-   return pending;
+   return result;
   }finally{deadline.removeEventListener('abort',deny);}
+ }
+ function pendingPlan(operationId:string,signal:AbortSignal){
+  return observe(deadline=>readPending(operationId,deadline),signal);
  }
  async function guardedState(db:PoolClient,signal:AbortSignal){
   signal.throwIfAborted();
@@ -193,6 +200,25 @@ export function createBriefingListingJournal({transaction,readPending}:{
   return row;
  }
  return {
+  // Administrative scheduling only. Use the same singleton as publication
+  // changes, and never reconstruct current authority from a restored database.
+  sweepTranslationClock(operationId:string,expectedInstall:string,signal:AbortSignal){
+   if(!match(uuid,operationId)||!match(uuid,expectedInstall)||!readTranslationClockAuthority)throw unavailable();
+   return transaction(async db=>{
+    const row=await guardedState(db,signal);
+    const current=head(row.installed.heads);
+    const authority=await observe(readTranslationClockAuthority,signal);
+    if(!authority||!validTranslationClockAuthority(authority)||current.status!=='published'||
+       expectedInstall!==authority.installOperation||row.installed.operationId!==expectedInstall||
+       row.source_revision!==authority.sourceRevision||row.installed.sourceRevision!==authority.sourceRevision||
+       row.position!==authority.sourcePosition||current.incarnation!==authority.incarnation||
+       current.generation!==authority.generation||current.epoch!==authority.epoch||
+       current.policyDigest!==authority.policyDigest||current.manifest.digest!==authority.manifestDigest)throw unavailable();
+    return sweepListingTranslationClock(db,operationId,authority,async()=>{
+     if(!equal(await observe(readTranslationClockAuthority,signal),authority))throw unavailable();
+    });
+   });
+  },
   // An empty scheduler turn is only administrative when the real SQL
   // finds no claim and no expiries. Otherwise its entire transaction rolls
   // back and the caller must plan the exact affected IDs behind the fence.

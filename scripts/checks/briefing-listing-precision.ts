@@ -214,6 +214,10 @@ export async function checkBriefingListingPrecision(pool:Pool) {
 
   clock=noDisplayBoundary;
   await assert.rejects(current(),/unavailable/);
+  const scheduleAuthority=await control.readTranslationClockAuthority(signal);
+  assert.equal(scheduleAuthority?.installOperation,op);
+  assert.equal(scheduleAuthority?.selectionThrough,proof.selectionThrough);
+  assert.equal(scheduleAuthority?.nextBoundary,noDisplayBoundary);
   now=exact('004200');
   const sameDisplayCut=(await capture(checkpoint(source)))!;
   assert.equal(sameDisplayCut.nextBoundary,scheduled);
@@ -236,6 +240,7 @@ export async function checkBriefingListingPrecision(pool:Pool) {
   const denyPlan:Plan={operationId:withdraw.operationId,sourceRevision:revision,expectedGeneration:2,
    expectedSourceRevision:origin,heads:{[briefingListingUrl]:denied}};
   assert.equal(await control.begin(denyPlan,undefined,signal),'pending');
+  assert.equal(await control.readTranslationClockAuthority(signal),null);
   await journal.mutate(withdraw,db=>db.query('DELETE FROM items WHERE id=$1',[id(4)]),signal);
   const withdrawn=(await capture(checkpoint(dateChange)))!;
   assert.equal(withdrawn.cut.selectionThrough,dateChange.cut.selectionThrough);

@@ -9,11 +9,12 @@ type Due={item_id:string;wake_operation:string};
 
 // The trusted source writer calls this in the journal transaction. Only IDs
 // and the exact wake operation are stored. No request path calls this helper.
-export async function wakeListingTranslations(db:PoolClient,operationId:string,ids:readonly string[]){
+export async function wakeListingTranslations(db:PoolClient,operationId:string,ids:readonly string[],preserveDue=false){
  await db.query(`INSERT INTO news_briefing_translation_due(item_id,wake_operation)
   SELECT id,$1 FROM items WHERE id=ANY($2::text[]) AND owner_id IS NULL AND source_id NOT LIKE 'private:%'
   ON CONFLICT(item_id) DO UPDATE SET wake_operation=EXCLUDED.wake_operation,state='due',queued_at=now()
-  WHERE news_briefing_translation_due.wake_operation<>EXCLUDED.wake_operation`,[operationId,ids]);
+  WHERE news_briefing_translation_due.wake_operation<>EXCLUDED.wake_operation
+   AND (NOT $3 OR news_briefing_translation_due.state='waiting_for_briefing')`,[operationId,ids,preserveDue]);
 }
 
 export async function dueListingTranslations(db:PoolClient,lock=false){

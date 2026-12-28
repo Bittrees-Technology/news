@@ -16,6 +16,7 @@ import {publisherFamily} from '../../lib/diversity-shadow';
 import {checkBriefingListingJournal} from './briefing-listing-journal';
 import {checkBriefingListingPrecision} from './briefing-listing-precision';
 import {checkBriefingListingEnrollment} from './briefing-listing-enrollment';
+import {checkBriefingListingTranslationClock} from './briefing-listing-translation-clock';
 
 if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable local PostgreSQL database');
 const p=new Pool({connectionString:process.env.DATABASE_URL}),d=await p.connect();
@@ -215,4 +216,5 @@ try{
  await checkBriefingListingJournal(p);
  await checkBriefingListingPrecision(p);
  await checkBriefingListingEnrollment(p);
+ await checkBriefingListingTranslationClock(p);
 }finally{await d.query('ROLLBACK');d.release();await p.end();delete (globalThis as any).newsPool;}

@@ -15,7 +15,7 @@ import {qualityReviewSchema} from './quality-review';
 import {translationFingerprint} from './translation-review';
 import {publicJob} from './job-contract';
 import {storeItems} from './collect';
-import {saveStory,saveStoryCid} from './story-documents';
+import {retryStory,saveStory,saveStoryCid,storyRetrySchema} from './story-documents';
 import {claimTranslation,saveTranslation,translationClaimJournalLimit,translationResultSchema} from './translation';
 import {canonical} from './news-publication-authority.mjs';
 
@@ -216,6 +216,23 @@ export function prepareListingFallbackEdition(operationId:string,input:{
   if(job.rowCount!==1)throw Error('Fallback edition attempt changed before commit');
   await settleEditionInputs(db,result.items,pods,affectedIds);
   await writeFallbackEdition(db,slot,result,pods,stats,true);
+ });
+}
+
+export function prepareListingStoryRetry(operationId:string,input:{
+ id:string;lease:string;sourceRevision:string;phase:'generation'|'archive';busy?:boolean;error:string;
+}){
+ const retry=storyRetrySchema.parse(input);
+ const {sourceRevision,phase}=input;
+ if(phase!=='generation'&&phase!=='archive')throw Error('Unknown briefing claim phase');
+ return writer(operationId,'public-briefing-retry',itemIds([retry.id]),{retry,sourceRevision,phase},async db=>{
+  const item=await lockPublicEvidence(db,retry.id,sourceRevision);
+  const claim=publicJob('briefing',retry.id,[item.title,item.source_context||item.excerpt],retry.lease);
+  const proof=await db.query(`SELECT 1 FROM public_job_claims
+   WHERE lease=$1 AND task='briefing' AND artifact_id=$2 AND content_revision=$3 AND phase=$4`,
+   [retry.lease,retry.id,claim.contentRevision,phase]);
+  if(proof.rowCount!==1)throw Error('Briefing lease has no matching public source claim');
+  await retryStory(retry,fn=>fn(db));
  });
 }
 

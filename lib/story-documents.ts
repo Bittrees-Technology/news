@@ -23,7 +23,7 @@ export function completeReaderBriefing(document:{version?:number;briefing?:unkno
  if(document.version===1)return !!cid&&archivedV1Schema.safeParse(document.briefing).success;
  return briefingSchema.safeParse(document.briefing).success;
 }
-export async function claimStory(input:unknown={}){const {phase}=z.object({phase:z.enum(['generation','archive','both']).default('both')}).parse(input);return tx(async d=>{
+export async function claimStory(input:unknown={},transaction:typeof tx=tx){const {phase}=z.object({phase:z.enum(['generation','archive','both']).default('both')}).parse(input);return transaction(async d=>{
  // Serialize the slot decision and advance only after a real claim in this transaction.
  const scheduler='scheduler-briefing-slots';
  await d.query("INSERT INTO worker_state(id) VALUES($1) ON CONFLICT DO NOTHING",[scheduler]);
@@ -48,8 +48,9 @@ export async function claimStory(input:unknown={}){const {phase}=z.object({phase
  const job=await recordClaim(d,publicJob('briefing',row.item_id,[row.title,row.source_context||row.excerpt],claim.lease,row.dispatch_priority),row.document?'archive':'generation');
  return {...row,queue_wait_ms:row.enqueued_at?Math.max(0,Date.now()-new Date(row.enqueued_at).getTime()):null,lease:claim.lease,job};
  });}
-export async function retryStory(input:unknown){return tx(async d=>{
- const b=z.object({id:z.string().regex(/^[a-f0-9]{64}$/),lease:z.uuid(),busy:z.boolean().default(false),error:z.string().max(100)}).parse(input);
+export const storyRetrySchema=z.object({id:z.string().regex(/^[a-f0-9]{64}$/),lease:z.uuid(),busy:z.boolean().default(false),error:z.string().max(100)});
+export async function retryStory(input:unknown,transaction:typeof tx=tx){return transaction(async d=>{
+ const b=storyRetrySchema.parse(input);
  const r=await d.query("UPDATE story_documents SET claimed_at=NULL,lease=NULL,attempts=greatest(0,attempts-CASE WHEN $3 THEN 1 ELSE 0 END),available_at=now()+CASE WHEN $3 THEN interval '30 seconds' ELSE interval '5 minutes'*least(attempts,12) END,error=$4 WHERE item_id=$1 AND lease=$2 AND cid IS NULL AND claimed_at>now()-interval '30 minutes' RETURNING item_id,attempts,document",[b.id,b.lease,b.busy,b.error]);
  if(!r.rowCount)throw new HttpError(409,'Briefing lease is no longer active');await recordOutcome(d,b.lease,b.busy?'deferred':!r.rows[0].document&&r.rows[0].attempts>=3?'review':'retry');return {ok:true};
  });}
