@@ -165,56 +165,192 @@ test('admitted legacy uses only the proven original query and retains first-valu
   await route.drain();
 });
 
-test('actual History preserves microseconds, filtered order and immutable page bytes', async () => {
-  const first = '2026-12-27T18:00:00.123900Z~' + 'f'.repeat(64);
-  const a = '2026-12-27T18:00:00.123800Z~' + 'e'.repeat(64);
-  const b = '2026-12-27T18:00:00.123700Z~' + 'd'.repeat(64);
-  const older = '2026-12-26T18:00:00.000100Z~' + 'c'.repeat(64);
-  const story = (order, title) => {
-    const {id, time} = parseBriefingCursor(order);
-    return {id, order, title, summary:'Approved fixture text', source:'Port', published:new Date(time).toISOString(),
-      url:'https://news.bittrees.org/story/'+id, original:'https://source.invalid/'+id, terms:['Port'], thread:id};
-  };
-  const page = {stories:[story(a,'Port arrivals'),story(b,'Port departures')],next:b};
-  const terminal = {stories:[story(older,'Older port briefing')],next:null};
-  const pages = new Map([[first,page],[b,terminal]]);
+function loadHistoryFixtureModule(path, bindings, names) {
+  const code = stripTypeScriptTypes(readSourceFixture(path)
+    .replace(/^import .*;$/gm, '').replace(/^export /gm, ''));
+  return new Function(...Object.keys(bindings), code + '\nreturn {' + names.join(',') + '};')(...Object.values(bindings));
+}
+
+test('actual History retains tuple paging, approved page bytes, and arbitrary valid bookmarks', async t => {
+  const catalog = JSON.parse(readSourceFixture('lib/catalog.json'));
+  for (const id of ['nasa', 'esa']) assert.ok(catalog.some(source => source.id === id && !source.retired), id);
+  const boundary = '2026-12-27T18:00:00.123900Z~' + 'f'.repeat(64);
+  const row = (n, time, source = 'nasa') => ({
+    id: n.toString(16).padStart(64, '0'), source_id: source, publication_ready: true,
+    title: 'Synthetic story ' + n, document: { briefing: { overview: 'Fixture summary' } },
+    owner_id: null, published_at: '2026-12-23T00:00:00.000Z', briefing_published_at: time,
+    url: 'https://source.invalid/' + n, publication: source.toUpperCase(),
+  });
+  const held = { ...row(251, '2026-12-27T18:00:00.123800Z'), quality_issue: 'fixture hold' };
+  const sibling = row(250, '2026-12-27T18:00:00.123800Z', 'esa');
+  const current = Array.from({ length: 100 }, (_, i) =>
+    row(100 - i, '2026-12-27T18:00:00.' + (i < 50 ? '123800' : '123700') + 'Z'));
+  let rows = [held, sibling, ...current];
+  const stamp = item => item.briefing_published_at + '~' + item.id;
   const reads = [];
   let unavailable = false;
-  const route = setup(feedSemanticOriginParams, {
-    parseBriefingCursor,
-    async watchPage(before, source) {
-      reads.push([before, source]);
-      if (unavailable) throw Error('Fixture history authority unavailable');
-      const value = pages.get(before);
-      assert(value);
-      return {...value, appearances:[{id:value.stories[0].id}]};
+  const watchDesk = loadHistoryFixtureModule('lib/watch-desk.ts', {
+    briefingPath: item => '/story/' + item.id, sourceLicense: () => undefined,
+    siteUrl: 'https://news.bittrees.org', semanticTerms: () => ({}), articleTags: () => ['Science'],
+    semanticGroup: () => 'Words and phrases', termKey: value => value.toLowerCase(),
+  }, ['eligibleForWatch', 'watchStories']);
+  const { briefingBatch } = loadHistoryFixtureModule('lib/briefing-feed.ts', {
+    firstDraftSql: () => 'true', noBriefingReviewRequiredSql: () => 'true', englishSourceIds: ['nasa','esa'],
+    boundedPublicCache: () => undefined, parseBriefingCursor, briefingCursor: stamp,
+    eligibleForWatch: watchDesk.eligibleForWatch, publishedBriefingEntries: async entries => entries,
+    async publicReaderSnapshot(read) {
+      if (unavailable) throw Error('Fixture history snapshot unavailable');
+      let window = [];
+      return read({ async query(sql, values) {
+        if (sql.startsWith('DECLARE ')) {
+          assert.match(sql, /\(publication_time,id\)<\(\$2,\$3::text\)/);
+          assert.match(sql, /ORDER BY publication_time DESC,id DESC LIMIT \$5/);
+          const [, time, id, , limit, source] = values;
+          assert.equal(/AND source_id=\$6/.test(sql), source !== undefined);
+          reads.push([time + '~' + id, source]);
+          window = rows.filter(item => stamp(item) < time + '~' + id && (!source || item.source_id === source))
+            .slice(0, limit);
+          return { rows: [] };
+        }
+        const fetch = /^FETCH FORWARD (\d+) FROM reader_window$/.exec(sql);
+        assert.ok(fetch, sql);
+        return { rows: window.splice(0, Number(fetch[1])) };
+      } });
     },
-  });
-  const href = cursor => 'https://feed.bittrees.org/history.json?' + new URLSearchParams({before:cursor,source:'port-test'});
-  const request = (cursor, headers) => route.get(new Request(href(cursor), {headers}), 'history.json');
+  }, ['briefingBatch']);
+  const { watchPage } = loadHistoryFixtureModule('lib/watch-snapshot.ts', {
+    unstable_cache: handler => handler, briefingBatch, watchStories: watchDesk.watchStories,
+    reviewedCoverage: async entries => entries,
+    Date: class extends Date { constructor() { super(now); } },
+  }, ['watchPage']);
+  const route = setup(feedSemanticOriginParams, { allSources: catalog, parseBriefingCursor, watchPage });
+  const href = (before, source = 'nasa') => artifactExternal('history.json') + '?' + new URLSearchParams({ before, source });
+  const request = (url, etag) => route.get(new Request(url, { headers: etag ? { 'If-None-Match': etag } : {} }), 'history.json');
 
-  const response = await request(first);
-  assert.equal(response.status, 200);
-  assert.equal(await response.text(), JSON.stringify(page));
-  assert.equal(parseBriefingCursor(page.next).time, '2026-12-27T18:00:00.123700Z');
-  const etag = response.headers.get('etag');
-  assert.equal(etag, '"' + createHash('sha256').update(JSON.stringify(page)).digest('hex') + '"');
-  const unchanged = await request(first, {'If-None-Match':'W/'+etag});
+  async function page(url, expected, next, oldTag) {
+    const response = await request(url, oldTag);
+    assert.equal(response.status, 200);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const artifact = await describeFile(bytes);
+    const etag = response.headers.get('etag');
+    assert.equal(etag, '"' + artifact.digest + '"');
+    const expectedBody = JSON.stringify({ stories: watchDesk.watchStories(expected, now), next });
+    assert.equal(Buffer.compare(bytes, Buffer.from(expectedBody)), 0, 'Body must match the exact legacy projection');
+    return { artifact, etag, cursor: next };
+  }
+
+  const first = await page(href(boundary), current.slice(0, 48), stamp(current[47]));
+  assert.equal(parseBriefingCursor(first.cursor).time, '2026-12-27T18:00:00.123800Z');
+  const second = await page(href(first.cursor), current.slice(48, 96), stamp(current[95]));
+  const tail = await page(href(second.cursor), current.slice(96), null);
+  const fromOtherSource = await page(href(boundary, 'esa'), [sibling], null);
+  assert.notEqual(fromOtherSource.artifact.cid, first.artifact.cid);
+
+  const repeated = artifactExternal('history.json') + '?%62efore=' + encodeURIComponent(boundary)
+    + '&before=bad&%73ource=%6Easa&source=esa&ignored=1';
+  assert.deepEqual(await page(repeated, current.slice(0, 48), first.cursor), first);
+  const count = reads.length;
+  const unchanged = await request(repeated, '"miss", W/' + first.etag);
   assert.equal(unchanged.status, 304);
   assert.equal(await unchanged.text(), '');
-  assert.deepEqual(reads, [[first,'port-test'],[first,'port-test']]);
-  assert.deepEqual(await (await request(page.next)).json(), terminal);
-  assert.equal((await request(first.replace('123900Z','123Z'))).status, 400);
-  assert.equal(reads.length, 3);
+  assert.deepEqual(reads.slice(count), [[boundary, 'nasa']]);
+  const unfiltered = artifactExternal('history.json') + '?' + new URLSearchParams({ before: boundary });
+  await page(unfiltered, [sibling, ...current.slice(0,47)], stamp(current[46]));
+  assert.deepEqual(reads.at(-1), [boundary, undefined]);
+
+  const invalidReads = reads.length;
+  for (const [query, status] of [
+    ['before=&before=' + encodeURIComponent(boundary), 400],
+    ['before=' + encodeURIComponent(boundary.replace('123900Z','123Z')), 400],
+    ['before=' + current[0].id, 400],
+    ['before=' + encodeURIComponent(boundary) + '&source=&source=nasa', 404],
+    ['before=bad&source=unknown&source=nasa', 404],
+  ]) {
+    const bad = await request(artifactExternal('history.json') + '?' + query, first.etag);
+    assert.equal(bad.status, status);
+    assert.equal(bad.headers.get('etag'), null);
+  }
+  assert.equal(reads.length, invalidReads);
+
+  // A withdrawal on the last page changes just that artifact in this fixture.
+  rows = rows.filter(item => item !== current[98]);
+  const afterRemoval = await page(href(second.cursor), [current[96], current[97], current[99]], null, tail.etag);
+  assert.notEqual(afterRemoval.etag, tail.etag);
+  assert.notEqual(afterRemoval.artifact.cid, tail.artifact.cid);
+  assert.deepEqual(await page(href(boundary), current.slice(0, 48), first.cursor), first);
+  assert.deepEqual(await page(href(first.cursor), current.slice(48, 96), second.cursor), second);
+
+  // The anchor is an ordering position, so removing its row changes nothing below it.
+  rows = rows.filter(item => item !== current[47]);
+  const afterAnchorWithdrawal = await request(href(first.cursor), second.etag);
+  assert.equal(afterAnchorWithdrawal.status, 304);
+  assert.equal(await afterAnchorWithdrawal.text(), '');
+  const between = '2026-12-27T18:00:00.123750Z~' + '0'.repeat(64);
+  await page(href(between), current.slice(50,98), stamp(current[97]));
+  const floor = await page(href(stamp(current[99])), [], null);
+  assert.notEqual(floor.artifact.cid, tail.artifact.cid);
+
+  const retained = rows;
+  rows = current.map(item => ({ ...item, document: { briefing: { overview: 'Fixture summary '.repeat(64) } } }));
+  const large = await request(href(boundary));
+  assert.equal(large.status, 200);
+  const largeBytes = new Uint8Array(await large.arrayBuffer());
+  assert.ok(largeBytes.length > 60_000);
+  await assert.rejects(describeFile(largeBytes), 'The current shared one-file bound cannot admit this exact page');
+  rows = retained;
 
   unavailable = true;
-  const failed = await request(first, {'If-None-Match':etag});
+  const failed = await request(href(second.cursor), afterRemoval.etag);
   assert.equal(failed.status, 503);
   assert.equal(failed.headers.get('cache-control'), 'no-store');
   assert.equal(failed.headers.get('etag'), null);
-  assert.deepEqual(reads[3], [first,'port-test']);
   assert.deepEqual(route.calls, []);
   await route.drain();
+
+  const initial = [first, second, tail].map(value => value.artifact);
+  assert.equal(new Set(initial.map(artifact => artifact.cid)).size, 3);
+  assert.ok(initial.every(artifact => artifact.bytes < 60_000));
+  t.diagnostic('History page fixture has 3 distinct files / ' + initial.reduce((sum, file) => sum + file.bytes, 0)
+    + ' B, one older-row withdrawal adds 1 replacement file / ' + afterRemoval.artifact.bytes
+    + ' B, oversized exact legacy page / ' + largeBytes.length + ' B');
+});
+
+test('unregistered History never masquerades as an admitted edge scope', async () => {
+  const url = artifactExternal('history.json') + '?' + new URLSearchParams({
+    before: '2026-12-27T18:00:00.123800Z~' + 'a'.repeat(64), source: 'nasa',
+  });
+  let calls = 0;
+  let dispatches = 0;
+  const unavailable = () => { calls++; throw Error('Synthetic transport unavailable'); };
+  const authority = { readCurrent: unavailable, readFence: unavailable, readManifest: unavailable };
+  const cacheStorage = { open: unavailable };
+  const gateway = createFeedGateway({
+    authority, mirrors: new Map([['primary', unavailable], ['secondary', unavailable]]),
+    cacheStorage, recordFirstServe: unavailable,
+  });
+  const ingress = createFeedIngressGateway({
+    originHostnames: ['origin.fixture.invalid'],
+    dispatch(request, context) { dispatches++; return gateway(request, context); },
+  });
+  const context = { waitUntil: unavailable };
+  const headers = { 'If-None-Match': '"previous-history-validator"' };
+  const request = (originalUrl, protectedTarget, effective = url) => ingress(new Request(effective,{headers}),
+    { originalUrl, targetsProtectedOrigin: protectedTarget }, context);
+
+  assert.throws(() => publicationRoute(url));
+  await assert.rejects(createPublicationObserver({ ...authority, url }));
+  assert.equal(await request(url, false), null, 'Existing public History is separately routed as legacy');
+  assert.equal(await gateway(new Request(url, {headers}), context), null, 'There is no production History reader');
+  const alias = url.replace('?before=', '?ignored=1&%62efore=');
+  for (const [originalUrl, effective] of [[url, url], [alias, alias], [url, 'https://origin.fixture.invalid/watch-wire/history.json']]) {
+    const denied = await request(originalUrl, true, effective);
+    await originDenied(denied);
+  }
+  const unknown = await request(undefined, undefined);
+  assert.equal(unknown.status, 503);
+  assert.equal(await unknown.text(), '');
+  assert.equal(unknown.headers.get('etag'), null);
+  assert.deepEqual({ calls, dispatches }, { calls: 0, dispatches: 0 });
 });
 
 test('authenticated filtered map preserves its approved graph and first-value filters', async () => {
