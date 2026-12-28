@@ -4,10 +4,10 @@ import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { Socket } from 'node:net';
 import test from 'node:test';
-import { createFeedGateway, createFeedIngressGateway, createFeedSemanticArchiveGateway, feedPayloadCacheName, legacySemanticArchiveParams } from '../edge/feed-gateway.mjs';
+import { createFeedGateway, createFeedIngressGateway, createFeedSourceIngressGateway, createFeedSemanticArchiveGateway, feedPayloadCacheName, legacySemanticArchiveParams } from '../edge/feed-gateway.mjs';
 import { feedUrls } from '../edge/feed-wire.mjs';
 import { semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
-import { canonical, describeFile, digest, domains, publicationRoute } from '../lib/news-publication-authority.mjs';
+import { canonical, createFeedSourcePublicationScope, describeFile, digest, domains, publicationRoute } from '../lib/news-publication-authority.mjs';
 
 const keys = generateKeyPairSync('ed25519');
 const otherKeys = generateKeyPairSync('ed25519');
@@ -64,7 +64,7 @@ function networkGuard(t, local = null) {
   });
 }
 
-async function setup(t, local, receiptHooks) {
+async function setup(t, local, receiptHooks, sourcePublications) {
   networkGuard(t, local);
   const trace = [];
   const current = new Map();
@@ -82,11 +82,12 @@ async function setup(t, local, receiptHooks) {
     replay: false, untrusted: false, onMirror: null, onCache: null, onFence: null,
   };
 
+  const feedScope = sourcePublications && createFeedSourcePublicationScope(sourcePublications);
   function scope(url) {
-    return { version: 1, issuer: 'https://news.bittrees.org', ...publicationRoute(url) };
+    return { version: 1, issuer: 'https://news.bittrees.org', ...publicationRoute(url, feedScope) };
   }
 
-  async function stage(url, { manifestChange = {}, signer, generation = (current.get(url)?.generation ?? 0) + 1,
+  async function stage(url, { manifestChange = {}, signer, selectedBody, generation = (current.get(url)?.generation ?? 0) + 1,
     epoch = current.get(url)?.epoch ?? 1, validThrough = state.now + 5_000 } = {}) {
     const route = scope(url);
     const identity = {
@@ -94,7 +95,7 @@ async function setup(t, local, receiptHooks) {
       generation, epoch, policyDigest: 'a'.repeat(64), releaseId: randomUUID(),
       ...(url === semanticArchiveUrl ? { validThrough } : {}),
     };
-    const body = bodies[route.variant];
+    const body = selectedBody ?? bodies[route.variant];
     const artifact = await describeFile(body);
     const bytes = seal(domains.manifest, { ...route, ...identity, kind: 'news-publication-manifest',
       artifact, custody: mirrors, ...manifestChange }, signer);
@@ -181,6 +182,9 @@ async function setup(t, local, receiptHooks) {
   const context = { waitUntil(task) { tasks.push(task); } };
   let dispatch = createFeedGateway(deps);
   const semantic = createFeedSemanticArchiveGateway(deps);
+  const sourceIngress = sourcePublications && createFeedSourceIngressGateway({
+    ...deps, sourcePublications, originHostnames: ['origin.fixture.invalid'],
+  });
   const request = (url, init) => dispatch(new Request(url, init), context);
   async function entry(request) {
     const answer = await dispatch(request, context);
@@ -195,12 +199,105 @@ async function setup(t, local, receiptHooks) {
   }
   return { state, trace, cached, receipts, entry, request, current, fence, stage, install, withdrawal,
     dispatch: req => dispatch(req, context),
+    sourceIngress: sourcePublications ? (request, facts) => sourceIngress(request, facts, context) : undefined,
     semanticRequest: (url, original, init) => semantic(new Request(url, init), original, context),
     async purge() { throw Error('Purge unavailable'); },
     restart() { dispatch = createFeedGateway(deps); },
     drain: () => Promise.all(tasks),
   };
 }
+
+test('filtered signed Wire/RSS stays scoped through the armed ingress', async t => {
+  const edge = await setup(t, undefined, undefined, {
+    publicSourceIds: ['nasa', 'esa', 'cisa-kev'], registeredSourceIds: ['nasa', 'cisa-kev'],
+  });
+  const request = (url, headers, facts = { originalUrl: url, targetsProtectedOrigin: false }) =>
+    edge.sourceIngress(new Request(url, { headers }), facts);
+  const oldHeads = new Map();
+  for (const [variant, base] of Object.entries(feedUrls)) {
+    const url = base + '?source=nasa';
+    const alias = base + '?ignored=1&%73ource=%6Easa&source=esa';
+    const body = variant === 'wire' ? Buffer.from('{"stories":[],"next":null}') : Buffer.from(
+      bodies.rss.toString().replace('<title>', '<title>Filtered fixture '));
+    const head = await edge.stage(url, { selectedBody: body });
+    edge.install(url, head);
+    const global = await request(base);
+    const first = await request(alias, { 'If-None-Match': global.headers.get('etag') });
+    assert.equal(first.status, 200);
+    assert.deepEqual(Buffer.from(await first.arrayBuffer()), body);
+    const tag = first.headers.get('etag');
+    assert.notEqual(tag, global.headers.get('etag'));
+    await edge.drain();
+
+    edge.trace.length = 0;
+    const warm = await request(url, { 'If-None-Match': 'W/' + tag });
+    assert.equal(warm.status, 304);
+    assert.equal(await warm.text(), '');
+    assert.deepEqual(edge.trace, ['current', 'fence', 'cache:match', 'current', 'fence']);
+    await edge.drain();
+    assert.equal(edge.receipts.filter(event => event.url === url).length, 1);
+    oldHeads.set(url, { head, tag, body });
+
+    edge.trace.length = 0;
+    for (const query of ['source=&source=nasa', 'source=unknown&source=nasa', 'source=esa&source=nasa']) {
+      const bad = await request(base + '?' + query, { 'If-None-Match': tag });
+      assert.equal(bad.status, 404);
+      assert.equal(bad.headers.get('etag'), null);
+      assert.equal(await bad.text(), '');
+    }
+    const rewrote = await request(base, { 'If-None-Match': tag },
+      { originalUrl: alias, targetsProtectedOrigin: true });
+    assert.equal(rewrote.status, 404);
+    const direct = await request('https://origin.fixture.invalid/watch-wire' + new URL(base).pathname,
+      { 'If-None-Match': tag },
+      { originalUrl: alias, targetsProtectedOrigin: true });
+    assert.equal(direct.status, 404);
+    const unknown = await request(alias, { 'If-None-Match': tag }, {});
+    assert.equal(unknown.status, 404);
+    const unclassified = await request(alias, { 'If-None-Match': tag }, { originalUrl: alias });
+    assert.equal(unclassified.status, 503);
+    assert.deepEqual(edge.trace, []);
+  }
+
+  const [wire, rss] = oldHeads.keys();
+  const wireTag = oldHeads.get(wire).tag;
+  assert.equal((await request(rss, { 'If-None-Match': wireTag })).status, 200);
+
+  const secondSource = feedUrls.wire + '?source=cisa-kev';
+  edge.install(secondSource, await edge.stage(secondSource, { selectedBody: oldHeads.get(wire).body }));
+  const acrossSource = await request(secondSource, { 'If-None-Match': wireTag });
+  assert.equal(acrossSource.status, 200);
+  assert.notEqual(acrossSource.headers.get('etag'), wireTag);
+  assert.deepEqual(Buffer.from(await acrossSource.arrayBuffer()), oldHeads.get(wire).body);
+
+  // Only an independently approved mirror can replace a cold copy.
+  edge.cached.clear();
+  edge.trace.length = 0;
+  edge.state.unavailable.add(mirrors[0]);
+  const recovered = await request(wire);
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(Buffer.from(await recovered.arrayBuffer()), oldHeads.get(wire).body);
+  assert.ok(edge.trace.includes('mirror:' + mirrors[1]));
+  edge.state.unavailable.add(mirrors[1]);
+  assert.equal((await request(wire, { 'If-None-Match': wireTag })).status, 503);
+  edge.state.unavailable.clear();
+  edge.state.fenceOffline = true;
+  assert.equal((await request(wire, { 'If-None-Match': wireTag })).status, 503);
+  edge.state.fenceOffline = false;
+  assert.equal((await request(rss, { 'If-None-Match': oldHeads.get(rss).tag })).status, 304);
+
+  await assert.rejects(edge.purge());
+  for (const [url, { head, tag }] of oldHeads) {
+    edge.install(url, edge.withdrawal(url));
+    const gone = await request(url, { 'If-None-Match': tag });
+    assert.equal(gone.status, 404);
+    assert.equal(gone.headers.get('etag'), null);
+    assert.equal(await gone.text(), '');
+    edge.install(url, head, { independent: false });
+    assert.equal((await request(url, { 'If-None-Match': tag })).status, 503);
+  }
+  await edge.drain();
+});
 
 test('an unbound gateway rejects Feed requests without accepting an injected observer', async t => {
   networkGuard(t);

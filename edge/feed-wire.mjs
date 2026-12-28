@@ -163,10 +163,9 @@ function currentPublication(value, nonce, now, mirrorIds, representation) {
 // shouldRetryFirstServe is opt-in. The source-owned sink must be durable and
 // replay-safe on operationId before classifying a failed delivery as retryable.
 // Bind cache to a dedicated, named Cache that cannot answer the public URL directly.
-function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, shouldRetryFirstServe, clock = Date.now }, representation) {
+function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, shouldRetryFirstServe, clock = Date.now, pendingReceipts = new Set() }, representation) {
   const approvedMirrors = new Map(mirrors);
   let flight;
-  const pendingReceipts = new Set();
 
   async function current(signal) {
     const nonce = crypto.randomUUID();
@@ -280,12 +279,12 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
   };
 }
 
-export function createFeedWireHandler(dependencies) {
-  return createFeedArtifactHandler(dependencies, wire);
+export function createFeedWireHandler(dependencies, url = wire.url) {
+  return createFeedArtifactHandler(dependencies, { ...wire, url });
 }
 
-export function createFeedRssHandler(dependencies) {
-  return createFeedArtifactHandler(dependencies, rss);
+export function createFeedRssHandler(dependencies, url = rss.url) {
+  return createFeedArtifactHandler(dependencies, { ...rss, url });
 }
 
 export function createFeedSemanticArchiveHandler(dependencies) {

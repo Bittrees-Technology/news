@@ -391,7 +391,7 @@ const artifacts = ['wire.json', 'rss.xml'];
 const artifactTargets = Object.fromEntries(artifacts.map(path => [path, 'https://origin.fixture.invalid/watch-wire/' + path]));
 const artifactExternal = path => 'https://feed.bittrees.org/' + path;
 
-function artifactFixture(protectedAssets = [], options = {}) {
+function artifactFixture(protectedAssets = [], options = {}, allSources = [{ id: 'port-test', name: 'Port' }]) {
   const calls = [];
   const proofs = new WeakMap();
   const stories = [{ id: 'a'.repeat(64), title: 'Pinned fixture headline' }];
@@ -403,6 +403,7 @@ function artifactFixture(protectedAssets = [], options = {}) {
     ...options,
   });
   const route = setup(feedSemanticOriginParams, {
+    allSources,
     feedArtifactOriginParams: artifactGate,
     createHash(algorithm) { calls.push(['etag']); return createHash(algorithm); },
     async watchSnapshot(source) { calls.push(['snapshot', source]); return page; },
@@ -541,6 +542,42 @@ test('one protected artifact keeps authenticated filtered semantics while the ot
       assert.equal(legacy.status, 200);
       assert.equal(legacy.headers.get('vercel-cdn-cache-control'), 'public, s-maxage=2, must-revalidate');
       await active.route.drain(1);
+    });
+  }
+});
+
+test('the actual legacy artifact handler blocks registered sources before validators and callbacks', async t => {
+  const sourcePublications = { publicSourceIds: ['port-test', 'esa'], registeredSourceIds: ['port-test'] };
+  assert.throws(() => createFeedArtifactOriginGate({
+    protectedAssets: ['wire.json'], targets: artifactTargets, sourcePublications,
+  }));
+  const protectedAssets = Object.keys(artifactTargets);
+  for (const asset of protectedAssets) {
+    await t.test(asset, async () => {
+      const catalog = [{ id: 'port-test', name: 'Port' }, { id: 'esa', name: 'ESA' }];
+      const legacy = artifactFixture([], {}, catalog);
+      const old = await legacy.route.get(new Request(artifactExternal(asset) + '?source=port-test'), asset);
+      assert.equal(old.status, 200);
+      const tag = old.headers.get('etag');
+      await legacy.route.drain(1);
+
+      const active = artifactFixture(protectedAssets, { sourcePublications }, catalog);
+      const target = artifactTargets[asset] + '?source=esa';
+      const original = artifactExternal(asset) + '?%73ource=port-test&source=esa';
+      for (const method of ['GET', 'HEAD']) {
+        const input = new Request(target, { method, headers: { 'If-None-Match': tag } });
+        await originDenied(await active.route.get(active.issue(input, original), asset));
+      }
+      const unrelated = new Request(target);
+      const stillLegacy = await active.route.get(active.issue(unrelated,
+        artifactExternal(asset) + '?source=esa&source=port-test'), asset);
+      assert.equal(stillLegacy.status, 200);
+      assert.equal(stillLegacy.headers.get('cache-control'), feedNoStoreHeaders['Cache-Control']);
+      await active.route.drain(1);
+      const expected = asset === 'rss.xml'
+        ? [['snapshot', 'esa'], ['rss'], ['etag'], ['appearance']]
+        : [['snapshot', 'esa'], ['etag'], ['appearance']];
+      assert.deepEqual(active.calls, expected);
     });
   }
 });
