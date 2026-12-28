@@ -63,12 +63,13 @@ export function createFeedGateway(dependencies) {
   return bindFeedGateway(dependencies);
 }
 
-function bindFeedGateway(dependencies, feedSourceScope) {
+function bindFeedGateway(dependencies, feedSourceScope, semanticArchiveEnabled = false) {
   const reader = bindFeedReader(dependencies, feedSourceScope);
   const routes = new Map([
     [feedUrls.wire, reader(feedUrls.wire, 'wire')],
     [feedUrls.rss, reader(feedUrls.rss, 'rss')],
   ]);
+  if (semanticArchiveEnabled) routes.set(semanticArchiveUrl, bindSemanticArchiveResponse(dependencies));
   return async function dispatch(request, context) {
     let handler = routes.get(request.url);
     if (!handler) {
@@ -89,8 +90,12 @@ function bindFeedGateway(dependencies, feedSourceScope) {
 // Explicit entry for a provider-identified semantic request. The router must
 // supply the original external URL out of band, before normalization and cache.
 // Missing provenance and any publication decision are terminal at this entry.
+function bindSemanticArchiveResponse(dependencies) {
+  return bindFeedReader({ ...dependencies, recordFirstServe: undefined })(semanticArchiveUrl, 'semantic-archive-overview');
+}
+
 export function createFeedSemanticArchiveGateway(dependencies) {
-  const read = bindFeedReader({ ...dependencies, recordFirstServe: undefined })(semanticArchiveUrl, 'semantic-archive-overview');
+  const read = bindSemanticArchiveResponse(dependencies);
   return async function dispatchSemanticArchive(request, verifiedOriginalUrl, context) {
     const route = selectSemanticArchiveRequest(verifiedOriginalUrl, { routesToSemanticOrigin: true });
     if (route.kind === 'deny' || request.url !== new URL(verifiedOriginalUrl).href || !matchesRequestHost(request)) {
@@ -109,6 +114,7 @@ const feedPublications = new Set(Object.values(feedUrls));
 const feedIngressStatuses = new Set([200, 304, 404, 405, 503]);
 const artifactPath = /^\/(?:wire\.json|rss\.xml)(?:$|[\/;])/i;
 const historyPath = /^\/history\.json(?:$|[\/;])/i;
+const semanticPath = /^\/semantic\.json(?:$|[\/;])/i;
 const historyUrl = 'https://feed.bittrees.org/history.json';
 const internalPath = /^\/(?:__feed-byte-cache|watch-wire)(?:$|[\/;])/i;
 
@@ -124,7 +130,7 @@ function ingressUrl(raw) {
   }
 }
 
-function protectedFeedPath(ingress, origins, historyEnabled) {
+function protectedFeedPath(ingress, origins, publicationPaths) {
   if (!ingress) return false;
   const host = ingress.url.hostname.replace(/\.+$/, '');
   const feedOrOrigin = host === feedHostname || origins.has(host);
@@ -137,7 +143,7 @@ function protectedFeedPath(ingress, origins, historyEnabled) {
       const path = paths[index].replaceAll('\\', '/').replace(/\/{2,}/g, '/');
       const resolved = new URL('https://feed.bittrees.org' + path).pathname;
       if ([path, resolved].some(p => internalPath.test(p) ||
-          (feedOrOrigin && (artifactPath.test(p) || (historyEnabled && historyPath.test(p)))))) return true;
+          (feedOrOrigin && publicationPaths.some(pattern => pattern.test(p))))) return true;
       try {
         paths[index] = decodeURIComponent(path);
       } catch {
@@ -158,20 +164,25 @@ export function createFeedIngressGateway(options) {
 }
 
 // Dormant entry for a route owner who has installed both sides of the source scope.
-export function createFeedSourceIngressGateway({ sourcePublications, originHostnames, ...dependencies }) {
+export function createFeedSourceIngressGateway({ sourcePublications, originHostnames, semanticArchiveEnabled = false, ...dependencies }) {
   const scope = createFeedSourcePublicationScope(sourcePublications);
-  return bindFeedIngress({ dispatch: bindFeedGateway(dependencies, scope), originHostnames }, scope,
-    (sourcePublications.registeredHistoryUrls?.length ?? 0) > 0);
+  const historyEnabled = (sourcePublications.registeredHistoryUrls?.length ?? 0) > 0;
+  return bindFeedIngress({ dispatch: bindFeedGateway(dependencies, scope, semanticArchiveEnabled), originHostnames },
+    scope, { historyEnabled, semanticArchiveEnabled });
 }
 
-function bindFeedIngress({ dispatch, originHostnames = [] } = {}, feedSourceScope, historyEnabled = false) {
+function bindFeedIngress({ dispatch, originHostnames = [] } = {}, feedSourceScope,
+  { historyEnabled = false, semanticArchiveEnabled = false } = {}) {
   const origins = new Set(originHostnames.map(host => host.toLowerCase().replace(/\.+$/, '')));
+  const publicationPaths = [artifactPath];
+  if (historyEnabled) publicationPaths.push(historyPath);
+  if (semanticArchiveEnabled) publicationPaths.push(semanticPath);
   return async function select(request, facts, context) {
     const original = ingressUrl(facts?.originalUrl);
     const effective = ingressUrl(request.url);
     const classified = typeof facts?.targetsProtectedOrigin === 'boolean';
     const protectedRoute = feedPublications.has(request.url) || facts?.targetsProtectedOrigin === true ||
-      protectedFeedPath(original, origins, historyEnabled) || protectedFeedPath(effective, origins, historyEnabled);
+      protectedFeedPath(original, origins, publicationPaths) || protectedFeedPath(effective, origins, publicationPaths);
     if (!protectedRoute) {
       return classified && original && effective && original.url.href === effective.url.href
         ? null : unavailableFeedRequest();
@@ -188,7 +199,13 @@ function bindFeedIngress({ dispatch, originHostnames = [] } = {}, feedSourceScop
       // separately authenticated legacy origin. A selected publication never may.
       if (selected.kind === 'unregistered' && facts.targetsProtectedOrigin === false) return null;
     }
-    const canonicalUrl = selected?.url ?? (feedPublications.has(facts.originalUrl) ? facts.originalUrl : null);
+    const semantic = semanticArchiveEnabled ? selectSemanticArchiveRequest(facts.originalUrl) : null;
+    if (semantic?.kind === 'legacy') {
+      if (!classified) return unavailableFeedRequest();
+      return facts.targetsProtectedOrigin === false ? null : denyFeedRequest();
+    }
+    const canonicalUrl = semantic?.kind === 'publication' ? semantic.url
+      : selected?.url ?? (feedPublications.has(facts.originalUrl) ? facts.originalUrl : null);
     if (!canonicalUrl) return denyFeedRequest();
     if (!classified || typeof dispatch !== 'function') return unavailableFeedRequest();
     try {

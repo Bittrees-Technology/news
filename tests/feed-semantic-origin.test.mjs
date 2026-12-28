@@ -148,6 +148,45 @@ test('publication-class URLs, normalized spellings, expired or failing proof nev
   await throwing.drain();
 });
 
+test('the actual legacy map resumes only verified pair cursor reads and bounds pending provenance', async t => {
+  const id = 'a'.repeat(64);
+  const cursor = '2026-12-27T11:00:00.123456Z~' + id;
+  const older = { id, url: 'https://news.bittrees.org/story/' + id };
+  const expected = { terms: [{key:'docks', label:'Docks' }], evidence: [older], nextEvidence: cursor };
+  const calls = [];
+  const { route, issue } = fixture({
+    parseBriefingCursor,
+    semanticMap: async (...args) => { calls.push(args); return expected; },
+  });
+  const retained = external + '?term=docks&related=freight&source=port-test&source=&window=72h&window=all&before='
+    + encodeURIComponent(cursor) + '&before=bad';
+  const request = new Request(originRequest);
+  const response = await route.get(issue(request, { originalUrl: retained }));
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), JSON.stringify(expected));
+  assert.deepEqual(calls, [['port-test','','docks','freight','',cursor,true,false,'72h']]);
+  assert.equal((await route.get(issue(new Request(originRequest), { originalUrl:
+    retained.replace('123456Z','123Z'),
+  }))).status, 400);
+  const unsafe = issue(new Request(originRequest, { headers:{ Range:'bytes=0-8' } }), { originalUrl:retained });
+  await denied(await route.get(unsafe));
+  assert.equal(calls.length, 1);
+  await route.drain();
+
+  let verifiedSignal;
+  const delayed = setup(createFeedSemanticOriginGate({ enabled: true, target, verify: async (_, signal) => {
+    verifiedSignal = signal;
+    return new Promise(() => {});
+  } }));
+  // AbortSignal.timeout does not keep the host event loop alive on its own.
+  const keepAlive = setTimeout(() => {}, 1_000);
+  t.after(() => clearTimeout(keepAlive));
+  await denied(await delayed.get(new Request(originRequest)));
+  assert.equal(verifiedSignal?.aborted, true);
+  assert.deepEqual(delayed.calls, []);
+  await delayed.drain();
+});
+
 test('admitted legacy uses only the proven original query and retains first-value semantics', async () => {
   const { route, issue } = fixture();
   const accepted = await route.get(issue(new Request(originRequest, { headers: fixtureHeaders })));
