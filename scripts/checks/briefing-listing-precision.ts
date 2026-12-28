@@ -226,7 +226,7 @@ export async function checkBriefingListingPrecision(pool:Pool) {
   const dateChange=(await capture(checkpoint(sameDisplayCut)))!;
   assert.deepEqual(dateChange.cut.changedIds,[id(5)]);
   assert.equal(dateChange.entries[0].briefing_published_at,scheduled);
-  const replacement=await compileBriefingListing(dateChange,render,compiled.state);
+  const replacement=await compileBriefingListing(dateChange,render,sameDisplay.state);
   assert.equal(replacement.state.views.length,1);
   assert.notDeepEqual(replacement.artifact,compiled.artifact);
 
