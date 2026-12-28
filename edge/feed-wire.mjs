@@ -23,6 +23,7 @@ const unavailable = () => new Response(null, {
   status: 503, headers: { ...noStore, 'Retry-After': '10' },
 });
 export const denyFeedRequest = () => new Response(null, { status: 404, headers: noStore });
+export { unavailable as unavailableFeedRequest };
 
 async function sha256(bytes) {
   return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));

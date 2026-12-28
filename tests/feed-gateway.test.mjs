@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { Socket } from 'node:net';
 import test from 'node:test';
-import { createFeedGateway, createFeedSemanticArchiveGateway, feedPayloadCacheName, legacySemanticArchiveParams } from '../edge/feed-gateway.mjs';
+import { createFeedGateway, createFeedIngressGateway, createFeedSemanticArchiveGateway, feedPayloadCacheName, legacySemanticArchiveParams } from '../edge/feed-gateway.mjs';
 import { feedUrls } from '../edge/feed-wire.mjs';
 import { semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
 import { canonical, describeFile, digest, domains, publicationRoute } from '../lib/news-publication-authority.mjs';
@@ -194,6 +194,7 @@ async function setup(t, local, receiptHooks) {
       ? new Response(null, { status: 304, headers }) : new Response(bytes, { headers });
   }
   return { state, trace, cached, receipts, entry, request, current, fence, stage, install, withdrawal,
+    dispatch: req => dispatch(req, context),
     semanticRequest: (url, original, init) => semantic(new Request(url, init), original, context),
     async purge() { throw Error('Purge unavailable'); },
     restart() { dispatch = createFeedGateway(deps); },
@@ -653,4 +654,179 @@ test('journal failures retry only on explicit replay-safe authorization and at m
       assert.ok(deliveries.every(event => event === deliveries[0]));
     });
   }
+});
+
+test('trusted outer intake keeps unverified targets and internal paths terminal', async t => {
+  const edge = await setup(t);
+  const outer = createFeedIngressGateway({
+    dispatch: edge.dispatch,
+    originHostnames: ['feed-origin.fixture.invalid'],
+  });
+  const denied = [
+    ['/wire.json', undefined],
+    ['/rss.xml', { originalUrl: 'https://feed.bittrees.org/./rss.xml', targetsProtectedOrigin: false }],
+    ['/wire.json', { originalUrl: 'https://feed.bittrees.org/wire.json?source=one&source=two', targetsProtectedOrigin: false }],
+    ['/outside', { originalUrl: 'https://feed.bittrees.org/outside', targetsProtectedOrigin: true }],
+    ['https://unlisted-deployment.fixture.invalid/watch-wire/rss.xml', {
+      originalUrl: 'https://unlisted-deployment.fixture.invalid/watch-wire/rss.xml', targetsProtectedOrigin: false,
+    }],
+    ['https://unlisted-deployment.fixture.invalid/rss.xml', {
+      originalUrl: 'https://unlisted-deployment.fixture.invalid/rss.xml', targetsProtectedOrigin: true,
+    }],
+    ['https://feed-origin.fixture.invalid/rss.xml', {
+      originalUrl: 'https://feed-origin.fixture.invalid/rss.xml', targetsProtectedOrigin: false,
+    }],
+  ];
+  for (const [url, facts] of denied) {
+    const response = await outer(new Request(new URL(url, 'https://feed.bittrees.org'), {
+      headers: { 'X-Original-URL': feedUrls.rss, 'X-Forwarded-Host': 'feed.bittrees.org' },
+    }), facts);
+    assert.equal(response?.status, 404, url);
+    assert.equal(response.headers.get('Vercel-CDN-Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('etag'), null);
+  }
+
+  const unrelated = 'https://news.bittrees.org/rss.xml?source=one&source=two';
+  assert.equal(await outer(new Request(unrelated), {
+    originalUrl: unrelated,
+    targetsProtectedOrigin: false,
+  }), null);
+  assert.equal((await outer(new Request(unrelated), { originalUrl: unrelated })).status, 503);
+  assert.equal((await outer(new Request(unrelated), {
+    originalUrl: unrelated.replace('source=one&source=two', 'source=two&source=one'),
+    targetsProtectedOrigin: false,
+  })).status, 503);
+  assert.deepEqual(edge.trace, []);
+  await edge.drain();
+  assert.deepEqual(edge.receipts, []);
+});
+
+test('loopback outer intake never sends protected Wire or RSS to the legacy handler', {
+  skip: process.env.FEED_EDGE_OFFLINE === '1',
+}, async t => {
+  const local = { port: 0 };
+  const edge = await setup(t, local);
+  const legacyHits = [];
+  let workerInvocations = 0;
+  let mode = 'normal';
+  const options = { originHostnames: ['feed-origin.fixture.invalid'] };
+  const uninvoked = createFeedIngressGateway(options);
+  const active = createFeedIngressGateway({
+    ...options,
+    async dispatch(request) {
+      workerInvocations++;
+      if (mode === 'exception') throw Error('Fixture reader exception');
+      if (mode === 'unowned') return null;
+      if (mode === 'redirect') return Response.redirect('https://news.bittrees.org/watch-wire/rss.xml');
+      return edge.dispatch(request);
+    },
+  });
+  const server = createServer(async (req, res) => {
+    try {
+      // The loopback server models trusted ingress. No client header can supply
+      // the original URL classification or toggle the fixture's quota state.
+      const originalUrl = 'https://' + req.headers.host + req.url;
+      const request = new Request(originalUrl, { method: req.method, headers: req.headers });
+      const facts = { originalUrl, targetsProtectedOrigin: false };
+      const response = await (['no-route', 'quota-denied'].includes(mode) ? uninvoked : active)(request, facts);
+      const answer = response ?? (() => {
+        legacyHits.push(originalUrl);
+        return new Response('Existing unrelated handler');
+      })();
+      res.writeHead(answer.status, Object.fromEntries(answer.headers)).end(Buffer.from(await answer.arrayBuffer()));
+    } catch { res.writeHead(500).end(); }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  local.port = server.address().port;
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  function get(path, headers = {}, host = 'feed.bittrees.org') {
+    return new Promise((resolve, reject) => {
+      const request = httpRequest({ host: '127.0.0.1', port: local.port, path, headers: { Host: host, ...headers },
+        agent: false }, response => {
+        const chunks = [];
+        response.on('data', chunk => chunks.push(chunk));
+        response.once('error', reject);
+        response.once('end', () => resolve({
+          status: response.statusCode, tag: response.headers.etag, cache: response.headers['cdn-cache-control'],
+          redirect: response.headers.location, body: Buffer.concat(chunks).toString('utf8'),
+        }));
+      });
+      request.once('error', reject);
+      request.setTimeout(4000, () => request.destroy(new Error('Loopback request timed out')));
+      request.end();
+    });
+  }
+
+  const wireAnswer = await get('/wire.json');
+  const rssAnswer = await get('/rss.xml');
+  assert.equal(wireAnswer.status, 200);
+  assert.equal(wireAnswer.body, bodies.wire.toString('utf8'));
+  assert.equal(rssAnswer.status, 200);
+  assert.equal(rssAnswer.body, bodies.rss.toString('utf8'));
+  const validator = { 'If-None-Match': rssAnswer.tag };
+  assert.equal((await get('/rss.xml', validator)).status, 304);
+
+  const previous = workerInvocations;
+  edge.trace.length = 0;
+  for (const [path, host] of [
+    ['/wire.json?source=first&source=second'],
+    ['/rss.xml?'],
+    ['/rss.xml/'],
+    ['/rss.xml;fixture'],
+    ['/x/%2e%2e/rss.xml'],
+    ['/%72ss.xml'],
+    ['/%2572ss.xml'],
+    ['/%2fwatch-wire%2frss.xml'],
+    ['/watch-wire/wire.json', 'news.bittrees.org'],
+    ['/watch-wire/rss.xml', 'feed-origin.fixture.invalid'],
+    ['/rss.xml', 'feed-origin.fixture.invalid'],
+    ['/rss.xml', 'feed.bittrees.org:443'],
+    ['/__feed-byte-cache/' + 'a'.repeat(64)],
+  ]) {
+    const response = await get(path, validator, host);
+    assert.equal(response.status, 404, path);
+    assert.equal(response.cache, 'no-store');
+    assert.equal(response.tag, undefined);
+    assert.equal(response.body, '');
+  }
+  assert.equal(workerInvocations, previous);
+  assert.deepEqual(edge.trace, []);
+  assert.equal((await get('/rss.xml', { ...validator, Range: 'bytes=0-8' })).status, 404);
+  assert.deepEqual(edge.trace, []);
+
+  edge.state.currentOffline = true;
+  const offline = await get('/rss.xml', validator);
+  assert.equal(offline.status, 503);
+  assert.equal(offline.tag, undefined);
+  assert.equal(offline.body, '');
+  edge.state.currentOffline = false;
+  edge.install(feedUrls.rss, edge.withdrawal(feedUrls.rss));
+  const withdrawn = await get('/rss.xml', validator);
+  assert.equal(withdrawn.status, 404);
+  assert.equal(withdrawn.tag, undefined);
+  assert.equal(withdrawn.body, '');
+  assert.equal(edge.cached.size, 2);
+
+  for (const outcome of ['no-route', 'quota-denied', 'exception', 'unowned', 'redirect']) {
+    mode = outcome;
+    const before = workerInvocations;
+    const response = await get('/rss.xml', validator);
+    assert.equal(response.status, 503, outcome);
+    assert.equal(response.cache, 'no-store');
+    assert.equal(response.tag, undefined);
+    assert.equal(response.redirect, undefined);
+    assert.equal(response.body, '');
+    assert.equal(workerInvocations, before + Number(!['no-route', 'quota-denied'].includes(outcome)));
+  }
+  assert.deepEqual(legacyHits, []);
+  mode = 'normal';
+  assert.equal((await get('/rss.xml?source=first&source=second', validator, 'news.bittrees.org')).status, 200);
+  assert.equal((await get('/sitemap.xml', validator)).status, 200);
+  assert.deepEqual(legacyHits, ['https://news.bittrees.org/rss.xml?source=first&source=second',
+    'https://feed.bittrees.org/sitemap.xml']);
+  await edge.drain();
+  assert.deepEqual(edge.receipts.map(receipt => receipt.variant).sort(), ['rss', 'wire']);
 });

@@ -1,6 +1,6 @@
 import { createPublicationObserver } from '../lib/news-publication-authority.mjs';
 import { selectSemanticArchiveRequest, semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
-import { createFeedRssHandler, createFeedSemanticArchiveHandler, createFeedWireHandler, denyFeedRequest, feedUrls } from './feed-wire.mjs';
+import { createFeedRssHandler, createFeedSemanticArchiveHandler, createFeedWireHandler, denyFeedRequest, feedUrls, unavailableFeedRequest } from './feed-wire.mjs';
 
 export const feedPayloadCacheName = 'bittrees-feed-payload-v1';
 
@@ -35,9 +35,8 @@ function matchesRequestHost(request) {
   return !host || host === routedHost || host === routedHost + ':443';
 }
 
-// Standalone integration for trusted HTTP routing. An unowned URL returns null so the
-// edge owner can route it separately. A selected URL never falls back to another origin.
-// HTTP response caching must not run ahead of this gateway.
+// Exact artifact dispatcher. Use the ingress guard before routing a null result
+// to another handler. HTTP response caching must not run ahead of either gate.
 export function createFeedGateway(dependencies) {
   const reader = bindFeedReader(dependencies);
   const routes = new Map([
@@ -70,3 +69,75 @@ export function createFeedSemanticArchiveGateway(dependencies) {
 }
 
 export { legacySemanticArchiveParams } from '../lib/feed-semantic-origin.mjs';
+
+const feedHostname = 'feed.bittrees.org';
+const feedPublications = new Set(Object.values(feedUrls));
+const feedIngressStatuses = new Set([200, 304, 404, 405, 503]);
+const artifactPath = /^\/(?:wire\.json|rss\.xml)(?:$|[\/;])/i;
+const internalPath = /^\/(?:__feed-byte-cache|watch-wire)(?:$|[\/;])/i;
+
+function ingressUrl(raw) {
+  if (typeof raw !== 'string' || raw.length > 8192 || /[\x00-\x20#]/.test(raw)) return null;
+  const target = /^https?:\/\/[^/\\?]+([/\\][^?]*)?/i.exec(raw);
+  if (!target) return null;
+  try {
+    const url = new URL(raw);
+    return { url, rawPath: target[1] || '/' };
+  } catch {
+    return null;
+  }
+}
+
+function protectedFeedPath(ingress, origins) {
+  if (!ingress) return false;
+  const host = ingress.url.hostname.replace(/\.+$/, '');
+  const feedOrOrigin = host === feedHostname || origins.has(host);
+
+  // This is a denial recognizer. Never use a decoded path to select content.
+  // Provider target classification covers normalizations outside this recognizer.
+  const paths = [ingress.rawPath, ingress.url.pathname];
+  for (let depth = 0; depth < 3; depth++) {
+    for (let index = 0; index < paths.length; index++) {
+      const path = paths[index].replaceAll('\\', '/').replace(/\/{2,}/g, '/');
+      const resolved = new URL('https://feed.bittrees.org' + path).pathname;
+      if ([path, resolved].some(p => internalPath.test(p) || (feedOrOrigin && artifactPath.test(p)))) return true;
+      try {
+        paths[index] = decodeURIComponent(path);
+      } catch {
+        if (feedOrOrigin) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Bind at trusted ingress before cache, normalization or any origin fallback.
+// originalUrl and targetsProtectedOrigin are provider facts for this request,
+// never derived from Host, Forwarded or an application header. The latter is
+// the provider's classification of the resolved target, including aliases.
+// A null result delegates only an affirmatively unrelated, unchanged request.
+export function createFeedIngressGateway({ dispatch, originHostnames = [] } = {}) {
+  const origins = new Set(originHostnames.map(host => host.toLowerCase().replace(/\.+$/, '')));
+  return async function select(request, facts, context) {
+    const original = ingressUrl(facts?.originalUrl);
+    const effective = ingressUrl(request.url);
+    const classified = typeof facts?.targetsProtectedOrigin === 'boolean';
+    const protectedRoute = feedPublications.has(request.url) || facts?.targetsProtectedOrigin === true ||
+      protectedFeedPath(original, origins) || protectedFeedPath(effective, origins);
+    if (!protectedRoute) {
+      return classified && original && effective && original.url.href === effective.url.href
+        ? null : unavailableFeedRequest();
+    }
+
+    if (!original || !feedPublications.has(facts.originalUrl) || request.url !== facts.originalUrl ||
+        !matchesRequestHost(request)) return denyFeedRequest();
+    if (!classified || typeof dispatch !== 'function') return unavailableFeedRequest();
+    try {
+      const result = await dispatch(request, context);
+      // The exact dispatcher has no approved redirect or origin-fallback outcome.
+      return result instanceof Response && feedIngressStatuses.has(result.status) ? result : unavailableFeedRequest();
+    } catch {
+      return unavailableFeedRequest();
+    }
+  };
+}
