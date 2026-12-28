@@ -58,6 +58,7 @@ export async function checkBriefingListingPrecision(pool:Pool) {
  await pool.query(`CREATE SCHEMA "${namespace}"`);
  try{
   const scheduled='2026-12-27T18:00:01.000499Z';
+  const noDisplayBoundary=exact('004199');
   await transaction(async db=>{
    await db.query(schema.replace('REVOKE ALL ON SCHEMA public FROM PUBLIC;',''));
    await db.query(briefingListingJournalFixtureSchema);
@@ -70,10 +71,11 @@ export async function checkBriefingListingPrecision(pool:Pool) {
     const briefing={overview:'Researchers describe a controlled experiment and its reported outcome.',
      points:['The report includes the outcome of an experiment.'],context:'The experiment used a controlled research setting.',
      limitations:'The experiment describes only a single sample.'};
-    const document={version:2,id:source.id,title:source.title,kind:source.kind,source:{url:source.url,authors:[]},
+    const document={version:2,id:source.id,title:source.title,kind:source.kind,generatedAt:firstSecond+'000Z',source:{url:source.url,authors:[]},
      evidence:sourceEvidence(source),briefing};
     await db.query(`INSERT INTO items(id,source_id,topic,kind,title,url,excerpt,summary_kind,published_at,fetched_at)
-     VALUES($1,$2,'Science',$3,$4,$5,$6,'excerpt',$7,$7)`,[source.id,source.source_id,source.kind,source.title,source.url,source.excerpt,exact(at)]);
+     VALUES($1,$2,'Science',$3,$4,$5,$6,'excerpt',$7,$8)`,
+     [source.id,source.source_id,source.kind,source.title,source.url,source.excerpt,number===5?noDisplayBoundary:exact(at),exact(at)]);
     if(number!==5){
      await db.query('INSERT INTO story_documents(item_id,document,generated_at) VALUES($1,$2,$3)',[source.id,JSON.stringify(document),exact(at)]);
     }else{
@@ -106,14 +108,14 @@ export async function checkBriefingListingPrecision(pool:Pool) {
 
   now=exact('001100');
   const source=(await capture(null))!;
-  assert.equal(source.nextBoundary,scheduled);
+  assert.equal(source.nextBoundary,noDisplayBoundary);
   const compiled=await compileBriefingListing(source,render);
   const primary=new Map(compiled.emitted),mirror=new Map(compiled.emitted);
   const reader=(name:string,files:typeof primary)=>({id:name,async read(file:{cid:string}){return files.get(file.cid)??null;}});
   const custody=[reader('fixture-primary',primary),reader('fixture-independent',mirror)] as const;
   const pair=generateKeyPairSync('ed25519');
   const keyId=await digest(pair.publicKey.export({format:'der',type:'spki'}));
-  const identity={incarnation,generation:2,epoch:2,policyDigest,releaseId:compiled.state.views[0].registry.id};
+  const identity={incarnation,generation:2,epoch:2,policyDigest,releaseId:compiled.releaseId};
   const value={...compiled.manifestScope,...identity,custody:custody.map(store=>store.id)};
   const signedInput=Buffer.from(domains.manifest+canonical(value));
   const signature=sign(null,signedInput,pair.privateKey).toString('base64');
@@ -193,7 +195,7 @@ export async function checkBriefingListingPrecision(pool:Pool) {
   const deadlineStore:Store={
    async read(){return structuredClone({...pendingAtDeadline,observedAt:deadlineNow});},
    async compareAndSwap({window}){
-    deadlineNow=scheduled;
+    deadlineNow=noDisplayBoundary;
     if(window?.until===deadlineNow)return false;
     deadlineWrites++;
     return true;
@@ -201,7 +203,7 @@ export async function checkBriefingListingPrecision(pool:Pool) {
   };
   const expiring=makeController(deadlineStore).control;
   await assert.rejects(expiring.reconcile(op,signal),/unavailable/);
-  assert.equal(deadlineNow,scheduled);
+  assert.equal(deadlineNow,noDisplayBoundary);
   assert.equal(deadlineWrites,0);
   lostCurrent=true;
   await assert.rejects(control.reconcile(op,signal),/Lost current ACK/);
@@ -210,10 +212,18 @@ export async function checkBriefingListingPrecision(pool:Pool) {
   assert.equal(installWrites,1);
   assert.deepEqual(await current(),plan.heads[briefingListingUrl]);
 
-  clock=scheduled;
+  clock=noDisplayBoundary;
   await assert.rejects(current(),/unavailable/);
+  now=exact('004200');
+  const sameDisplayCut=(await capture(checkpoint(source)))!;
+  assert.equal(sameDisplayCut.nextBoundary,scheduled);
+  const sameDisplay=await compileBriefingListing(sameDisplayCut,render,compiled.state);
+  assert.deepEqual(sameDisplay.artifact,compiled.artifact);
+  assert.notEqual(sameDisplay.releaseId,compiled.releaseId);
+  assert.equal(sameDisplay.metrics.emittedBytes,0);
   now='2026-12-27T18:00:01.000500Z';
-  const dateChange=(await capture(checkpoint(source)))!;
+  clock='2026-12-27T18:00:01.001000Z';
+  const dateChange=(await capture(checkpoint(sameDisplayCut)))!;
   assert.deepEqual(dateChange.cut.changedIds,[id(5)]);
   assert.equal(dateChange.entries[0].briefing_published_at,scheduled);
   const replacement=await compileBriefingListing(dateChange,render,compiled.state);
@@ -253,7 +263,7 @@ export async function checkBriefingListingPrecision(pool:Pool) {
   await assert.rejects(current(),/unavailable/);
   assert(checkedCustody>0);
   console.log('Listing precision and pending recovery fixture passed',JSON.stringify({
-   exactCut:start.cut.selectionThrough,millisecondSnapshot:start.cut.snapshot,sameMillisecondAdded:1,
+   exactCut:start.cut.selectionThrough,millisecondSnapshot:start.cut.snapshot,sameMillisecondAdded:1,unchangedViewReusesAllBytes:true,
    timedReplacementReads:replacement.metrics.displayReads,publishedSourceInstalls:installWrites-1,
    lostPendingAck:true,lostSourceAck:true,lostCurrentAck:true,partialMirrorDenied:true,
    deadlineCasDenied:true,concurrentRestoreDenied:true,

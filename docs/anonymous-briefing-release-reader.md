@@ -359,8 +359,9 @@ The dormant compiler uses the PostgreSQL transaction's UTC microsecond
 timestamp for eligibility, ordering and the source checkpoint. The exposed
 snapshot keeps the existing millisecond ceiling. Crossing a stored eligibility
 time can produce an incremental cut under the same journal revision, even when
-the public timestamp stays the same. A replacement retires the preceding
-view. The planner also records the next known boundary and stops if the
+the public timestamp stays the same. Each cut gets a distinct signed release
+identity even when it reuses every prior view and content byte. A replacement
+retires the preceding view. The planner also records the next known boundary and stops if the
 crossed changes exceed its bound or translation provenance is missing.
 No scheduled activity is added. Before binding a real source, qualify the
 clock query with realistic indexes and historical data, and enroll all source

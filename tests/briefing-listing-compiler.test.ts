@@ -39,6 +39,7 @@ test('complete cut is deterministic, uses exact microsecond/tie order and keeps 
  const compiled=await compileBriefingListing({cut:cut(1,null),entries},render);
  const repeat=await compileBriefingListing({cut:cut(1,null),entries:entries.slice().reverse()},render);
  assert.deepEqual(compiled.artifact,repeat.artifact);
+ assert.equal(compiled.releaseId,repeat.releaseId);
  assert.deepEqual(new Map(compiled.emitted),new Map(repeat.emitted));
  const files=compiled.emitted,{listings:[now]}=readJSON(files,compiled.artifact),first=readJSON(files,now.first);
  assert.deepEqual(first.rows.map((r:any)=>r.id),[1,10,9,8,7,6,5,4].map(id));
@@ -77,6 +78,7 @@ test('same-clock promotion is a new revision, unchanged display bytes reuse, cha
  assert.equal(add.state.entries.get(id(11))?.row.revision,2);
  const unchanged=await compileBriefingListing({cut:cut(3,[id(11)]),entries:[display(11)]},render,add.state);
  assert.deepEqual(unchanged.artifact,add.artifact);
+ assert.notEqual(unchanged.releaseId,add.releaseId);
  assert.equal(unchanged.metrics.emittedBytes,0);
  assert.equal(unchanged.metrics.pagesRendered,0);
  const replacement={...display(11),summary:'The reviewed English summary was corrected.'};
@@ -150,7 +152,7 @@ test('two-store readback, install fence and real reader reject stale restoration
   signature:sign(null,Buffer.from(domain+canonical(value)),pair.privateKey).toString('base64')}));
  const incarnation='5cb969e6-894c-4c40-a459-78667b321a13';
  async function makeHead(compiled:Compilation,generation:number){
-  const identity={incarnation,generation,epoch:generation,policyDigest,releaseId:compiled.state.views[0].registry.id};
+  const identity={incarnation,generation,epoch:generation,policyDigest,releaseId:compiled.releaseId};
   const bytes=seal(domains.manifest,{...compiled.manifestScope,...identity,custody:receipt.custody});
   const manifest=await describeFile(bytes);
   primary.set(manifest.cid,bytes);mirror.set(manifest.cid,bytes);

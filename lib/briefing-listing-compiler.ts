@@ -179,8 +179,10 @@ export async function compileBriefingListing(snapshot:SourceSnapshot,render:Rend
  const required=new Map(views.flatMap(view=>view.files.map(ref=>[ref.cid,ref] as const)));
  required.set(artifact.cid,artifact);
  if([...required.values()].reduce((total,ref)=>total+ref.bytes,0)>briefingListingBounds.bytes)throw allocationError();
+ const releaseId=stableId(await digest(jsonBytes(['briefing-listing-release-v1',cut.sourceRevision,cut.sequence,
+  cut.policyDigest,cut.selectionThrough])));
  return {
-  state:{cut,entries,views,artifact},artifact,required:[...required.values()],emitted,
+  state:{cut,entries,views,artifact},releaseId,artifact,required:[...required.values()],emitted,
   metrics:{displayReads,reusedSteps:reusedSteps+entries.size-seen.size,newSteps,pagesRendered,emittedBytes},
   manifestScope:{version:1,issuer:'https://news.bittrees.org',...publicationRoute(briefingListingUrl),
    kind:'news-publication-manifest',artifact},
