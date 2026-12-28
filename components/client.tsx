@@ -78,7 +78,7 @@ export function Header() {
             <button disabled={loggingOut} onClick={()=>void logout()}>{loggingOut?'Logging out…':'Log out'}</button>
             {logoutError&&<span role="alert">{logoutError}</span>}
           </div>
-        </details>:<Link className="account-link" href="/account">Sign in / Sign up</Link>}
+        </details>:<Link prefetch={false} className="account-link" href="/account">Sign in / Sign up</Link>}
       </nav>
     </header>
   );
@@ -91,9 +91,9 @@ export function Footer() {
         <a href="https://bittrees.org/">Bittrees</a>
         <a href="https://index.bittrees.org/">Ecosystem</a>
         <a href="/rss.xml">RSS</a>
-        <Link href="/about">About & sources</Link>
-        <Link href="/privacy">Privacy</Link>
-        <Link href="/terms">Terms</Link>
+        <Link prefetch={false} href="/about">About & sources</Link>
+        <Link prefetch={false} href="/privacy">Privacy</Link>
+        <Link prefetch={false} href="/terms">Terms</Link>
         <a href="https://github.com/Bittrees-Technology/news">Source code</a>
       </div>
     </footer>
