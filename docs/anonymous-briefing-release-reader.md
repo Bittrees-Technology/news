@@ -632,3 +632,26 @@ responses through their tracked handoff, and acknowledge only when the drain
 is complete. If that cannot be established, the gate stays closed and drain
 remains unconfirmed. Already delivered bytes and bytes buffered outside the
 server's control cannot be recalled. No drain or D1 binding is mounted here.
+
+### Binary custody and restore capacity
+
+The dormant custody adapter models the documented D1 Workers binding
+conversion: an exact ArrayBuffer parameter is stored as a BLOB and read
+back as an array of bytes. The disposable SQLite tests use the same
+parameterized statements and model only that boundary conversion. Readback
+checks the complete CID, digest and length before permitting the caller to
+use the bytes. A 60,000-byte BLOB needs 120,003 SQL characters as a bare hex
+literal even before adding the statement, beyond D1's 100,000-byte SQL
+statement limit. The earlier 49-byte console test provides no evidence for
+that transport. The shared reader limit stays 60,000 bytes. A valid
+61,440-byte legacy UnixFS block is still outside this adapter's scope.
+
+Budget each custodian separately for the distinct union of all manifest
+and artifact CIDs in active, staged and last-safe rollback views. Count an
+identical reference once per store, charge explicit per-file overhead, add
+actual other storage and reserve space. Measure real database page/index
+and backup overhead separately and take a fresh provider usage reading
+before any use. Serialize admissions so two staging operations cannot
+independently spend the same headroom. The forecast neither creates a store
+nor deletes data. Keeping old bytes for rollback does not authorize them
+after a withdrawal or superseded generation.

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import {generateKeyPairSync, randomUUID, sign} from 'node:crypto';
 import test, {after} from 'node:test';
+import {DatabaseSync} from 'node:sqlite';
+import {verifyReleaseFile} from '../../lib/briefing-release-block.ts';
+import {createNewsBinaryCustody, custodyFixtureSchema, planNewsCustodyRetention} from '../../lib/news-publication-custody.mjs';
 import {briefingReleaseFixture, inlineRelease} from '../../tests/briefing-release-fixture.ts';
 import {finalBriefingResponse} from '../../lib/briefing-final-response.ts';
 import {bindPermalinkAuthority, canonical, createPublicationObserver, describeFile, digest, domains, publicationRoute} from '../../lib/news-publication-authority.mjs';
@@ -139,7 +142,7 @@ test('the buffered permalink requires the common decision before releasing bytes
   assert.doesNotMatch(await withdrawn.text(), /Synthetic approved English briefing/);
 });
 
-test('a paused permalink with a stale session and warm offsite bytes is denied by the independent withdrawal fence', async () => {
+test('a paused permalink with a stale session and warm offsite bytes is denied by the independent withdrawal fence', async t => {
   const inner = briefingReleaseFixture();
   const url = `https://news.bittrees.org/briefings/${inner.shortId}`;
   const {transport} = inner.dependency;
@@ -148,6 +151,12 @@ test('a paused permalink with a stale session and warm offsite bytes is denied b
   const manifest = await transport.pinnedFile(ref.manifestCid, {releaseId: ref.releaseId, epoch: ref.epoch},
     {maximumBytes: 8192, signal});
   const f = await fixture(url, manifest, ref.releaseId, 41);
+  const {store} = binaryCustody(t);
+  const entry = JSON.parse(manifest).value.entry;
+  const display = await transport.pinnedFile(entry.displayCid, {releaseId: ref.releaseId, epoch: ref.epoch},
+    {maximumBytes: entry.fileBytes, signal});
+  const displayRef = await describeFile(display);
+  await store.stage(displayRef, display, signal);
   f.state.unavailable.add(mirrors[0]);
   const observe = await f.observer();
   const mirrorRead = Promise.withResolvers(), resume = Promise.withResolvers();
@@ -155,12 +164,15 @@ test('a paused permalink with a stale session and warm offsite bytes is denied b
   const generations = [];
   const legacy = {...transport, async pinnedFile(cid, lease, options) {
     assert.deepEqual(options.availableMirrors, [mirrors[1]]);
-    const bytes = await transport.pinnedFile(cid, lease, options);
     if (cid !== ref.manifestCid) {
+      assert.equal(cid, displayRef.cid);
+      assert.equal(options.maximumBytes, displayRef.bytes);
+      const bytes = await store.read(displayRef, options.signal);
       bodyReads++;
       if (hold) { mirrorRead.resolve(); await resume.promise; }
+      return Buffer.from(bytes);
     }
-    return bytes;
+    return transport.pinnedFile(cid, lease, options);
   }};
   const serve = () => finalBriefingResponse(new Request(url, {headers: {'If-None-Match': '"stale-41"'}}), inner.shortId,
     {...inner.dependency, transport: bindPermalinkAuthority(url, observe, legacy)}, true);
@@ -196,4 +208,90 @@ test('a paused permalink with a stale session and warm offsite bytes is denied b
     assert.equal(bodyReads, 2);
     assert.equal(inner.records.length, 0, 'No first-serve work scheduled by a withheld response');
   } finally { resume.resolve(); }
+});
+
+function binaryCustody(t) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(custodyFixtureSchema);
+  const stats = {writes: 0, reads: 0, rowsChanged: 0, mutate: row => row};
+  const store = createNewsBinaryCustody({prepare(sql) {
+    assert.ok(Buffer.byteLength(sql) < 200, 'No payload expansion inside the SQL statement');
+    return {bind(...args) {
+      return {
+        async run() {
+          stats.writes++;
+          assert.ok(args[3] instanceof ArrayBuffer, 'D1 write BLOB parameter shape');
+          const result = db.prepare(sql).run(...args.slice(0, 3), new Uint8Array(args[3]));
+          stats.rowsChanged += result.changes;
+          return {success: true};
+        },
+        async first() {
+          stats.reads++;
+          const row = db.prepare(sql).get(...args);
+          return row ? stats.mutate({...row, body: Array.from(row.body)}) : null;
+        },
+      };
+    }};
+  }});
+  return {store, db, stats};
+}
+
+test('binary custody round-trips NUL and non-ASCII at 60,000 bytes without a hex SQL literal', async t => {
+  const {store, db, stats} = binaryCustody(t), signal = new AbortController().signal;
+  const bytes = Uint8Array.from({length: 60_000}, (_, i) => i % 256);
+  const expected = await describeFile(bytes);
+  const block = inlineRelease(Buffer.from(bytes));
+  assert.equal(block.cid, expected.cid);
+  assert.equal(Buffer.byteLength("X''") + bytes.length * 2, 120_003);
+  await store.stage(expected, bytes, signal);
+  await store.stage(expected, bytes, signal);
+  assert.equal(stats.rowsChanged, 1);
+  assert.deepEqual(await store.read(expected, signal), bytes);
+  assert.equal(db.prepare('SELECT typeof(body) AS encoding FROM news_exact_custody').get().encoding, 'blob');
+
+  const legacy = inlineRelease(Buffer.alloc(61_440, 0xff));
+  assert.equal(verifyReleaseFile(legacy.cid, legacy.body).length, 61_440);
+  await assert.rejects(describeFile(legacy.body), /unavailable/);
+  for (const length of [60_001, 61_440]) {
+    const tooBig = {...expected, bytes: length};
+    await assert.rejects(store.stage(tooBig, Buffer.alloc(length), signal), /unavailable/);
+    await assert.rejects(store.read(tooBig, signal), /unavailable/);
+  }
+  assert.equal(stats.writes, 2);
+  assert.equal(stats.reads, 3);
+});
+
+test('binary transport denies converted, malformed and corrupted BLOB responses and a mismatched CID', async t => {
+  const {store, stats} = binaryCustody(t), signal = new AbortController().signal;
+  const body = Uint8Array.of(0, 0xc3, 0xa9, 0xff);
+  const ref = await describeFile(body);
+  await store.stage(ref, body, signal);
+  for (const mutate of [
+    row => ({...row, body: '00c3a9ff'}),
+    row => ({...row, body: [0, 0xc3, 0xa9]}),
+    row => ({...row, body: [0, 0xc3, , 0xff]}),
+    row => ({...row, body: [0, 0xc3, 256, 0xff]}),
+    row => ({...row, body: [0, 0xc3, 0xa8, 0xff]}),
+    row => ({...row, bytes: 5}),
+    row => ({...row, digest: '0'.repeat(64)}),
+    row => ({...row, cid: 'bafybei' + 'a'.repeat(52)}),
+  ]) {
+    stats.mutate = mutate;
+    await assert.rejects(store.read(ref, signal), /unavailable/);
+  }
+  await assert.rejects(store.stage({...ref, cid: 'bafybei' + 'a'.repeat(52)}, body, signal), /unavailable/);
+  assert.equal(stats.rowsChanged, 1);
+});
+
+test('retention includes shared and distinct active, staged and last-safe files plus disk headroom', async () => {
+  const [a, b, c, d] = await Promise.all([10, 20, 30, 40].map(n => describeFile(new Uint8Array(n).fill(n))));
+  const policy = {active: [a, b], staged: [b, c], lastSafe: [a, d], occupiedOtherBytes: 150,
+    perFileOverheadBytes: 32, reserveBytes: 22};
+  const exact = planNewsCustodyRetention({...policy, limitBytes: 400});
+  assert.deepEqual(exact, {distinctFiles: 4, payloadBytes: 100, fileOverheadBytes: 128,
+    requiredBytes: 400, remainingBytes: 0, fits: true});
+  assert.equal(planNewsCustodyRetention({...policy, limitBytes: 399}).fits, false);
+  assert.throws(() => planNewsCustodyRetention({...policy, limitBytes: 400, lastSafe: [{...a, bytes: 11}]}), /unavailable/);
+  assert.throws(() => planNewsCustodyRetention({...policy, limitBytes: 400, occupiedOtherBytes: undefined}), /unavailable/);
 });
