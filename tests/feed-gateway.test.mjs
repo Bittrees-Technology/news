@@ -6,6 +6,7 @@ import { Socket } from 'node:net';
 import test from 'node:test';
 import { createFeedGateway, createFeedIngressGateway, createFeedSourceIngressGateway, createFeedSemanticArchiveGateway, feedPayloadCacheName, legacySemanticArchiveParams } from '../edge/feed-gateway.mjs';
 import { feedUrls } from '../edge/feed-wire.mjs';
+import { packFeedHistory } from '../lib/news-publication-history.mjs';
 import { semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
 import { canonical, createFeedSourcePublicationScope, describeFile, digest, domains, publicationRoute } from '../lib/news-publication-authority.mjs';
 
@@ -93,16 +94,19 @@ async function setup(t, local, receiptHooks, sourcePublications) {
     const identity = {
       incarnation: current.get(url)?.incarnation ?? randomUUID(),
       generation, epoch, policyDigest: 'a'.repeat(64), releaseId: randomUUID(),
-      ...(url === semanticArchiveUrl ? { validThrough } : {}),
+      ...(['semantic-archive-overview', 'history'].includes(route.variant) ? { validThrough } : {}),
     };
     const body = selectedBody ?? bodies[route.variant];
-    const artifact = await describeFile(body);
+    const multipart = route.variant === 'history' ? await packFeedHistory(body) : undefined;
+    const artifact = multipart?.index ?? await describeFile(body);
     const bytes = seal(domains.manifest, { ...route, ...identity, kind: 'news-publication-manifest',
       artifact, custody: mirrors, ...manifestChange }, signer);
     const manifest = await describeFile(bytes);
     for (const id of mirrors) {
       manifestCopies.get(id).set(manifest.cid, Buffer.from(bytes));
-      payloadCopies.get(id).set(artifact.cid, Buffer.from(body));
+      for (const file of multipart?.files ?? [{ ...artifact, body }]) {
+        payloadCopies.get(id).set(file.cid, Buffer.from(file.body));
+      }
     }
     return { ...identity, status: 'published', manifest };
   }
@@ -115,7 +119,7 @@ async function setup(t, local, receiptHooks, sourcePublications) {
   function withdrawal(url) {
     const old = current.get(url);
     return { ...old, generation: old.generation + 1, epoch: old.epoch + 1, status: 'withheld',
-      releaseId: null, manifest: null, ...(url === semanticArchiveUrl ? { validThrough: null } : {}) };
+      releaseId: null, manifest: null, ...(Object.hasOwn(old, 'validThrough') ? { validThrough: null } : {}) };
   }
 
   for (const url of Object.values(feedUrls)) install(url, await stage(url));
@@ -201,11 +205,109 @@ async function setup(t, local, receiptHooks, sourcePublications) {
     dispatch: req => dispatch(req, context),
     sourceIngress: sourcePublications ? (request, facts) => sourceIngress(request, facts, context) : undefined,
     semanticRequest: (url, original, init) => semantic(new Request(url, init), original, context),
+    payloadCopies,
     async purge() { throw Error('Purge unavailable'); },
     restart() { dispatch = createFeedGateway(deps); },
     drain: () => Promise.all(tasks),
   };
 }
+
+test('registered History assembles signed multipart bytes through Feed ingress', async t => {
+  const base = 'https://feed.bittrees.org/history.json';
+  const position = '2026-12-27T18:00:00.123900Z~' + 'a'.repeat(64);
+  const next = '2026-12-27T18:00:00.123899Z~' + 'b'.repeat(64);
+  const url = base + '?' + new URLSearchParams({ before: position, source: 'nasa' });
+  const alias = base + '?ignored=1&%73ource=nasa&source=esa&%62efore=' + encodeURIComponent(position) + '&before=bad';
+  const unmanaged = base + '?' + new URLSearchParams({ before: next, source: 'nasa' });
+  const edge = await setup(t, undefined, undefined, {
+    publicSourceIds: ['nasa', 'esa'], registeredSourceIds: ['nasa'], registeredHistoryUrls: [url],
+  });
+  const body = Buffer.from(JSON.stringify({ stories: [{
+    id: 'b'.repeat(64), order: next, title: 'Pinned history fixture', summary: 'é'.repeat(38_500),
+    published: '2026-12-27T18:00:00.123Z', url: 'https://news.bittrees.org/story/' + 'b'.repeat(64),
+  }], next }));
+  const files = (await packFeedHistory(body)).files;
+  assert.equal(files.length, 3);
+  const tag = '"' + await digest(body) + '"';
+  const head = await edge.stage(url, { selectedBody: body });
+  edge.install(url, head);
+  const request = (target, init, facts = { originalUrl: target, targetsProtectedOrigin: false }) =>
+    edge.sourceIngress(new Request(target, init), facts);
+  const validator = { 'If-None-Match': 'W/' + tag };
+  const expected = async (response, status) => {
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('cloudflare-cdn-cache-control'), 'no-store');
+    assert.equal(response.headers.get('vercel-cdn-cache-control'), 'no-store');
+    if (status === 200 || status === 304) assert.equal(response.headers.get('etag'), tag);
+    else assert.equal(response.headers.get('etag'), null);
+    return Buffer.from(await response.arrayBuffer());
+  };
+
+  assert.deepEqual(await expected(await request(alias, {headers: {'If-None-Match': '"old-identity"'}}), 200), body);
+  assert.deepEqual(edge.trace, ['current', 'manifest', 'fence',
+    ...files.map(() => 'mirror:' + mirrors[0]), 'current', 'fence']);
+  edge.trace.length = 0;
+  assert.equal((await expected(await request(url, {headers: validator}), 304)).length, 0);
+  assert.deepEqual(edge.trace, ['current', 'fence', ...files.map(() => 'mirror:' + mirrors[0]), 'current', 'fence']);
+  assert.equal((await expected(await request(url, {method: 'HEAD'}), 200)).length, 0);
+
+  edge.trace.length = 0;
+  assert.equal(await request(unmanaged, {headers: validator}), null);
+  const deniedCases = [
+    [base + '?before=&before=' + encodeURIComponent(position), {headers: validator}, undefined, 400],
+    [base + '?before=bad&source=&source=nasa', {headers: validator}, undefined, 404],
+    [base + '/?before=' + encodeURIComponent(position), {headers: validator}, undefined, 404],
+    [url, {headers: {...validator, Range: 'bytes=0-8'}}, undefined, 404],
+    [url, {headers: {...validator, Cookie: 'personal=fixture'}}, undefined, 404],
+    [url, {headers: validator}, { originalUrl: alias, targetsProtectedOrigin: true }, 404],
+    [url, {headers: validator}, { originalUrl: url }, 503],
+    [unmanaged, {headers: validator}, { originalUrl: unmanaged, targetsProtectedOrigin: true }, 404],
+    ['https://origin.fixture.invalid/watch-wire/history.json', {headers: validator},
+      { originalUrl: url, targetsProtectedOrigin: true }, 404],
+  ];
+  for (const [target, init, facts, status] of deniedCases) {
+    assert.equal((await expected(await request(target, init, facts), status)).length, 0);
+  }
+  assert.deepEqual(edge.trace, []);
+
+  // A corrupt primary part falls back only to the independently approved copy.
+  const part = files[2];
+  edge.payloadCopies.get(mirrors[0]).set(part.cid, Buffer.alloc(part.bytes));
+  assert.deepEqual(await expected(await request(url), 200), body);
+  assert.ok(edge.trace.includes('mirror:' + mirrors[1]));
+  edge.payloadCopies.get(mirrors[1]).delete(part.cid);
+  assert.equal((await expected(await request(url, {headers: validator}), 503)).length, 0);
+  assert.ok(edge.trace.every(event => !event.startsWith('cache:')));
+  edge.payloadCopies.get(mirrors[0]).set(part.cid, part.body);
+  edge.payloadCopies.get(mirrors[1]).set(part.cid, part.body);
+
+  edge.trace.length = 0;
+  edge.state.fenceOffline = true;
+  assert.equal((await expected(await request(url, {headers: validator}), 503)).length, 0);
+  assert.deepEqual(edge.trace, ['current','fence']);
+  edge.state.fenceOffline = false;
+  edge.state.now = head.validThrough;
+  edge.trace.length = 0;
+  assert.equal((await expected(await request(url, {headers: validator}), 503)).length, 0);
+  assert.deepEqual(edge.trace, ['current']);
+  edge.state.now = head.validThrough - 5_000;
+
+  const withheld = edge.withdrawal(url);
+  let onMirrorCalls = 0;
+  edge.state.onMirror = () => {
+    if (++onMirrorCalls === files.length) edge.install(url, withheld);
+  };
+  assert.equal((await expected(await request(url, {headers: validator}), 404)).length, 0);
+  edge.state.onMirror = null;
+  await assert.rejects(edge.purge());
+  edge.trace.length = 0;
+  assert.equal((await expected(await request(url, {headers: validator}), 404)).length, 0);
+  assert.deepEqual(edge.trace, ['current','fence']);
+  edge.install(url, head, {independent: false});
+  assert.equal((await expected(await request(url, {headers: validator}), 503)).length, 0);
+  await edge.drain();
+  assert.deepEqual(edge.receipts, []);
+});
 
 test('filtered signed Wire/RSS stays scoped through the armed ingress', async t => {
   const edge = await setup(t, undefined, undefined, {

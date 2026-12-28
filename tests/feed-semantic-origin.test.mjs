@@ -7,7 +7,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import { createFeedGateway, createFeedIngressGateway } from '../edge/feed-gateway.mjs';
 import { createPublicationObserver, describeFile, publicationRoute } from '../lib/news-publication-authority.mjs';
-import { createFeedArtifactOriginGate, createFeedSemanticOriginGate, feedArtifactOriginParams, feedSemanticOriginParams } from '../lib/feed-semantic-origin.mjs';
+import { createFeedArtifactOriginGate, createFeedHistoryOriginGate, createFeedSemanticOriginGate, feedArtifactOriginParams, feedHistoryOriginParams, feedSemanticOriginParams } from '../lib/feed-semantic-origin.mjs';
 import { denyFeedRequest, feedNoStoreHeaders } from '../edge/feed-wire.mjs';
 import { parseBriefingCursor } from '../lib/briefing-cursor.ts';
 import { semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
@@ -43,6 +43,7 @@ function setup(feedSemanticOriginParams, overrides = {}) {
     servedFeedProbe: { read() { assert.fail('Unexpected probe'); }, remember() { assert.fail('Unexpected probe'); } },
     feedSemanticOriginParams,
     feedArtifactOriginParams,
+    feedHistoryOriginParams,
     denyFeedRequest,
     feedNoStoreHeaders,
     ...overrides,
@@ -313,6 +314,60 @@ test('actual History retains tuple paging, approved page bytes, and arbitrary va
   t.diagnostic('History page fixture has 3 distinct files / ' + initial.reduce((sum, file) => sum + file.bytes, 0)
     + ' B, one older-row withdrawal adds 1 replacement file / ' + afterRemoval.artifact.bytes
     + ' B, oversized exact legacy page / ' + largeBytes.length + ' B');
+});
+
+test('the armed History origin denies registered pages before snapshots and preserves authenticated bookmarks', async () => {
+  const base = 'https://feed.bittrees.org/history.json';
+  const target = 'https://origin.fixture.invalid/watch-wire/history.json';
+  const position = '2026-12-27T18:00:00.123900Z~' + 'a'.repeat(64);
+  const older = '2026-12-27T18:00:00.123899Z~' + 'b'.repeat(64);
+  const pageUrl = before => base + '?' + new URLSearchParams({ before, source: 'port-test' });
+  const alias = base + '?%62efore=' + encodeURIComponent(position) + '&before=' + encodeURIComponent(older)
+    + '&%73ource=port-test&source=';
+  const reads = [];
+  const page = { stories: [], next: null };
+  const watchPage = async (...args) => { reads.push(args); return { ...page, appearances: ['unused'] }; };
+  const legacy = setup(feedSemanticOriginParams, { parseBriefingCursor, watchPage });
+  const prior = await legacy.get(new Request(pageUrl(position)), 'history.json');
+  assert.equal(prior.status, 200);
+  const tag = prior.headers.get('etag');
+  assert.deepEqual(reads.splice(0), [[position, 'port-test']]);
+  await legacy.drain();
+
+  const proofs = new WeakMap();
+  const gate = createFeedHistoryOriginGate({
+    target,
+    sourcePublications: {
+      publicSourceIds: ['port-test'], registeredSourceIds: ['port-test'], registeredHistoryUrls: [pageUrl(position)],
+    },
+    clock: () => now,
+    verify: async req => proofs.get(req) ?? null,
+  });
+  const active = setup(feedSemanticOriginParams, { parseBriefingCursor, watchPage, feedHistoryOriginParams: gate });
+  function configured(originalUrl, method = 'GET', override = {}) {
+    const req = new Request(target + '?before=' + encodeURIComponent(older), {
+      method, headers: { 'If-None-Match': tag, 'X-Original-URL': pageUrl(older), 'X-Forwarded-Host': 'feed.bittrees.org' },
+    });
+    if (originalUrl) proofs.set(req, { originalUrl, targetUrl: req.url, method, expiresAt: now + 100, ...override });
+    return active.get(req, 'history.json');
+  }
+  for (const [original, method, override] of [
+    [pageUrl(position)], [alias, 'HEAD'], [null], [pageUrl(older), 'GET', { expiresAt: now }],
+    [pageUrl(older), 'GET', { targetUrl: target }], [pageUrl(older), 'GET', { method: 'HEAD' }],
+    [pageUrl(older).replace('https://feed.', 'https://news.')],
+  ]) {
+    await originDenied(await configured(original, method, override));
+  }
+  const bad = await configured(base + '?before=&before=' + encodeURIComponent(older));
+  assert.equal(bad.status, 400);
+  assert.equal(bad.headers.get('etag'), null);
+  assert.equal(bad.headers.get('cache-control'), feedNoStoreHeaders['Cache-Control']);
+  assert.deepEqual(reads, []);
+  const retained = await configured(pageUrl(older));
+  assert.equal(retained.status, 304);
+  assert.equal(retained.headers.get('cache-control'), feedNoStoreHeaders['Cache-Control']);
+  assert.deepEqual(reads, [[older, 'port-test']]);
+  await active.drain();
 });
 
 test('unregistered History never masquerades as an admitted edge scope', async () => {

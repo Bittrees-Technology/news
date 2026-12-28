@@ -60,6 +60,7 @@ async function setupRoute() {
     ]);
     for (const [name,value] of Object.entries({
       feedSemanticOriginParams:origin.feedSemanticOriginParams,feedArtifactOriginParams:origin.feedArtifactOriginParams,
+      feedHistoryOriginParams:origin.feedHistoryOriginParams,
       denyFeedRequest:wire.denyFeedRequest,feedNoStoreHeaders:wire.feedNoStoreHeaders,
     })) {
       if(names.includes(name))inputs[name]=value;

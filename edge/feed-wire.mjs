@@ -8,6 +8,8 @@ export const maximumFeedFileBytes = 60_000;
 const deadlineMs = 2_500;
 const mirrorDeadlineMs = 600;
 const receiptLimit = 32;
+const privateRequestHeaders = ['authorization', 'cookie', 'rsc', 'range', 'next-router-state-tree', 'next-router-prefetch'];
+export const hasNonPublicFeedHeaders = request => privateRequestHeaders.some(name => request.headers.has(name));
 const hexDigest = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const fileCid = /^bafybei[a-z2-7]{52}$/;
@@ -111,6 +113,18 @@ async function verifiedBytes(response, artifact, signal) {
   }
 }
 
+export async function readApprovedFeedBytes(mirrors, available, identity, signal) {
+  for (const id of available) {
+    try {
+      const mirrorSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
+      const copy = await within(mirrorSignal, () => mirrors.get(id)(identity, mirrorSignal));
+      const bytes = await verifiedBytes(copy, identity, mirrorSignal);
+      if (bytes) return bytes;
+    } catch { /* Try the next approved mirror for this exact identity. */ }
+  }
+  return null;
+}
+
 export function isFreshFeedDecision(value, url, nonce, now) {
   return value?.version === 1 && value.url === url && value.nonce === nonce &&
     uuid.test(value.incarnation) && Number.isSafeInteger(value.generation) && value.generation > 0 &&
@@ -182,19 +196,12 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
       if (bytes) return bytes;
     } catch { /* An unavailable or corrupt byte cache is a cache miss. */ }
 
-    for (const id of available) {
-      try {
-        const mirrorSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
-        const copy = await within(mirrorSignal, () => approvedMirrors.get(id)(identity, mirrorSignal));
-        const bytes = await verifiedBytes(copy, identity, mirrorSignal);
-        if (!bytes) continue;
-        const immutable = new Response(bytes, { headers: { 'Cache-Control': 'public, max-age=31536000, immutable' } });
-        const cacheSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
-        await within(cacheSignal, () => cache.put(key, immutable)).catch(() => {});
-        return bytes;
-      } catch { /* Try the next approved mirror for this exact identity. */ }
-    }
-    return null;
+    const bytes = await readApprovedFeedBytes(approvedMirrors, available, identity, signal);
+    if (!bytes) return null;
+    const immutable = new Response(bytes, { headers: { 'Cache-Control': 'public, max-age=31536000, immutable' } });
+    const cacheSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
+    await within(cacheSignal, () => cache.put(key, immutable)).catch(() => {});
+    return bytes;
   }
 
   async function bytesFor(publication, signal, context) {
@@ -243,8 +250,7 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response(null, { status: 405, headers: { ...noStore, Allow: 'GET, HEAD' } });
     }
-    if (['authorization', 'cookie', 'rsc', 'range', 'next-router-state-tree', 'next-router-prefetch']
-      .some(name => request.headers.has(name))) return denyFeedRequest();
+    if (hasNonPublicFeedHeaders(request)) return denyFeedRequest();
 
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(deadlineMs)]);
     try {

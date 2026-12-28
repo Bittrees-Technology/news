@@ -1,8 +1,28 @@
 import { createFeedSourcePublicationScope, createPublicationObserver, publicationRoute } from '../lib/news-publication-authority.mjs';
+import { createFeedHistoryResponse } from '../lib/news-publication-history.mjs';
 import { selectSemanticArchiveRequest, semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
-import { createFeedRssHandler, createFeedSemanticArchiveHandler, createFeedWireHandler, denyFeedRequest, feedUrls, unavailableFeedRequest } from './feed-wire.mjs';
+import { createFeedRssHandler, createFeedSemanticArchiveHandler, createFeedWireHandler, denyFeedRequest, feedNoStoreHeaders, feedUrls, hasNonPublicFeedHeaders, readApprovedFeedBytes, unavailableFeedRequest } from './feed-wire.mjs';
 
 export const feedPayloadCacheName = 'bittrees-feed-payload-v1';
+const artifactHandlers = {
+  wire: createFeedWireHandler, rss: createFeedRssHandler, 'semantic-archive-overview': createFeedSemanticArchiveHandler,
+};
+
+function bindHistoryResponse(authority, mirrors) {
+  let reader;
+  return async request => {
+    if (request.signal.aborted || hasNonPublicFeedHeaders(request)) return denyFeedRequest();
+    reader ??= createFeedHistoryResponse({
+      ...authority,
+      readFile: ({ descriptor, identity, availableMirrors, signal }) =>
+        readApprovedFeedBytes(mirrors, availableMirrors, { ...identity, ...descriptor, variant: 'history' }, signal),
+    });
+    const response = await (await reader)(request);
+    const headers = new Headers(response.headers);
+    for (const [header, value] of Object.entries(feedNoStoreHeaders)) headers.set(header, value);
+    return new Response(response.body, { status: response.status, headers });
+  };
+}
 
 function bindFeedReader({ authority = {}, mirrors, cacheStorage, recordFirstServe, shouldRetryFirstServe, clock = Date.now }, feedSourceScope) {
   const stores = new Map(mirrors);
@@ -19,14 +39,15 @@ function bindFeedReader({ authority = {}, mirrors, cacheStorage, recordFirstServ
     async match(key) { return (await cacheStorage.open(feedPayloadCacheName)).match(key); },
     async put(key, value) { await (await cacheStorage.open(feedPayloadCacheName)).put(key, value); },
   };
-  return function reader(url, createHandler) {
+  return function reader(url, variant) {
+    const binding = { url, publicKeySpki, mirrors: mirrorIds, clock, readCurrent, readFence, readManifest, feedSourceScope };
+    if (variant === 'history') return bindHistoryResponse(binding, stores);
     let observer;
     const observe = async request => {
-      observer ??= createPublicationObserver({ url, publicKeySpki, mirrors: mirrorIds, clock,
-        readCurrent, readFence, readManifest, feedSourceScope });
+      observer ??= createPublicationObserver(binding);
       return (await observer)(request);
     };
-    return createHandler({ observe, mirrors: stores, cache, recordFirstServe, shouldRetryFirstServe, clock, pendingReceipts }, url);
+    return artifactHandlers[variant]({ observe, mirrors: stores, cache, recordFirstServe, shouldRetryFirstServe, clock, pendingReceipts }, url);
   };
 }
 
@@ -45,8 +66,8 @@ export function createFeedGateway(dependencies) {
 function bindFeedGateway(dependencies, feedSourceScope) {
   const reader = bindFeedReader(dependencies, feedSourceScope);
   const routes = new Map([
-    [feedUrls.wire, reader(feedUrls.wire, createFeedWireHandler)],
-    [feedUrls.rss, reader(feedUrls.rss, createFeedRssHandler)],
+    [feedUrls.wire, reader(feedUrls.wire, 'wire')],
+    [feedUrls.rss, reader(feedUrls.rss, 'rss')],
   ]);
   return async function dispatch(request, context) {
     let handler = routes.get(request.url);
@@ -56,7 +77,7 @@ function bindFeedGateway(dependencies, feedSourceScope) {
       if (!matchesRequestHost(request)) return denyFeedRequest();
       // The shared selector bounds the number of registered routes per binding.
       const { variant } = publicationRoute(request.url, feedSourceScope);
-      handler = reader(request.url, variant === 'wire' ? createFeedWireHandler : createFeedRssHandler);
+      handler = reader(request.url, variant);
       routes.set(request.url, handler);
     }
     if (!matchesRequestHost(request)) return denyFeedRequest();
@@ -69,7 +90,7 @@ function bindFeedGateway(dependencies, feedSourceScope) {
 // supply the original external URL out of band, before normalization and cache.
 // Missing provenance and any publication decision are terminal at this entry.
 export function createFeedSemanticArchiveGateway(dependencies) {
-  const read = bindFeedReader({ ...dependencies, recordFirstServe: undefined })(semanticArchiveUrl, createFeedSemanticArchiveHandler);
+  const read = bindFeedReader({ ...dependencies, recordFirstServe: undefined })(semanticArchiveUrl, 'semantic-archive-overview');
   return async function dispatchSemanticArchive(request, verifiedOriginalUrl, context) {
     const route = selectSemanticArchiveRequest(verifiedOriginalUrl, { routesToSemanticOrigin: true });
     if (route.kind === 'deny' || request.url !== new URL(verifiedOriginalUrl).href || !matchesRequestHost(request)) {
@@ -87,6 +108,8 @@ const feedHostname = 'feed.bittrees.org';
 const feedPublications = new Set(Object.values(feedUrls));
 const feedIngressStatuses = new Set([200, 304, 404, 405, 503]);
 const artifactPath = /^\/(?:wire\.json|rss\.xml)(?:$|[\/;])/i;
+const historyPath = /^\/history\.json(?:$|[\/;])/i;
+const historyUrl = 'https://feed.bittrees.org/history.json';
 const internalPath = /^\/(?:__feed-byte-cache|watch-wire)(?:$|[\/;])/i;
 
 function ingressUrl(raw) {
@@ -101,7 +124,7 @@ function ingressUrl(raw) {
   }
 }
 
-function protectedFeedPath(ingress, origins) {
+function protectedFeedPath(ingress, origins, historyEnabled) {
   if (!ingress) return false;
   const host = ingress.url.hostname.replace(/\.+$/, '');
   const feedOrOrigin = host === feedHostname || origins.has(host);
@@ -113,7 +136,8 @@ function protectedFeedPath(ingress, origins) {
     for (let index = 0; index < paths.length; index++) {
       const path = paths[index].replaceAll('\\', '/').replace(/\/{2,}/g, '/');
       const resolved = new URL('https://feed.bittrees.org' + path).pathname;
-      if ([path, resolved].some(p => internalPath.test(p) || (feedOrOrigin && artifactPath.test(p)))) return true;
+      if ([path, resolved].some(p => internalPath.test(p) ||
+          (feedOrOrigin && (artifactPath.test(p) || (historyEnabled && historyPath.test(p)))))) return true;
       try {
         paths[index] = decodeURIComponent(path);
       } catch {
@@ -136,17 +160,18 @@ export function createFeedIngressGateway(options) {
 // Dormant entry for a route owner who has installed both sides of the source scope.
 export function createFeedSourceIngressGateway({ sourcePublications, originHostnames, ...dependencies }) {
   const scope = createFeedSourcePublicationScope(sourcePublications);
-  return bindFeedIngress({ dispatch: bindFeedGateway(dependencies, scope), originHostnames }, scope);
+  return bindFeedIngress({ dispatch: bindFeedGateway(dependencies, scope), originHostnames }, scope,
+    (sourcePublications.registeredHistoryUrls?.length ?? 0) > 0);
 }
 
-function bindFeedIngress({ dispatch, originHostnames = [] } = {}, feedSourceScope) {
+function bindFeedIngress({ dispatch, originHostnames = [] } = {}, feedSourceScope, historyEnabled = false) {
   const origins = new Set(originHostnames.map(host => host.toLowerCase().replace(/\.+$/, '')));
   return async function select(request, facts, context) {
     const original = ingressUrl(facts?.originalUrl);
     const effective = ingressUrl(request.url);
     const classified = typeof facts?.targetsProtectedOrigin === 'boolean';
     const protectedRoute = feedPublications.has(request.url) || facts?.targetsProtectedOrigin === true ||
-      protectedFeedPath(original, origins) || protectedFeedPath(effective, origins);
+      protectedFeedPath(original, origins, historyEnabled) || protectedFeedPath(effective, origins, historyEnabled);
     if (!protectedRoute) {
       return classified && original && effective && original.url.href === effective.url.href
         ? null : unavailableFeedRequest();
@@ -154,6 +179,15 @@ function bindFeedIngress({ dispatch, originHostnames = [] } = {}, feedSourceScop
 
     if (!original || request.url !== facts.originalUrl || !matchesRequestHost(request)) return denyFeedRequest();
     const selected = feedSourceScope?.select(facts.originalUrl);
+    if (historyEnabled && original.url.origin + original.url.pathname === historyUrl && selected) {
+      if (!classified) return unavailableFeedRequest();
+      if (selected.kind === 'invalid') {
+        return new Response(null, { status: selected.status, headers: feedNoStoreHeaders });
+      }
+      // Only a positively classified unchanged out-of-cohort URL may use the
+      // separately authenticated legacy origin. A selected publication never may.
+      if (selected.kind === 'unregistered' && facts.targetsProtectedOrigin === false) return null;
+    }
     const canonicalUrl = selected?.url ?? (feedPublications.has(facts.originalUrl) ? facts.originalUrl : null);
     if (!canonicalUrl) return denyFeedRequest();
     if (!classified || typeof dispatch !== 'function') return unavailableFeedRequest();

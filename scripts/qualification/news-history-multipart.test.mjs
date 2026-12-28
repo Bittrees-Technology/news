@@ -7,6 +7,7 @@ import {parseBriefingCursor} from '../../lib/briefing-cursor.ts';
 import {canonical, createFeedSourcePublicationScope, describeFile, digest, domains, publicationRoute} from '../../lib/news-publication-authority.mjs';
 import {createPublicationFence} from '../../lib/news-publication-fence.mjs';
 import {planNewsCustodyRetention} from '../../lib/news-publication-custody.mjs';
+import {feedHistoryOriginParams} from '../../lib/feed-semantic-origin.mjs';
 import {createFeedHistoryResponse, packFeedHistory} from '../../lib/news-publication-history.mjs';
 
 const now = Date.parse('2026-12-27T23:00:00Z');
@@ -73,7 +74,7 @@ test('signed multipart delivery preserves actual History JSON, cursor, and condi
     Date: class extends Date { constructor() { super(now); } },
   }, ['watchPage']);
   const {GET} = loadHistoryFixtureModule('app/watch-wire/[[...asset]]/route.ts', {
-    createHash, unstable_cache: handler => handler, allSources: catalog, parseBriefingCursor, watchPage,
+    createHash, unstable_cache: handler => handler, allSources: catalog, parseBriefingCursor, watchPage, feedHistoryOriginParams,
     semanticCoverage: disallowed, semanticMap: disallowed, after: disallowed, recordBriefingAppearances: disallowed,
     watchSnapshot: disallowed, watchRss: disallowed, servedFeedProbe: {},
   }, ['GET']);
