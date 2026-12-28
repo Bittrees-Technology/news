@@ -1,5 +1,6 @@
 import {Pool} from 'pg';
 import assert from 'node:assert/strict';
+import {isDeepStrictEqual} from 'node:util';
 import {officialReports} from '../../lib/official-alerts';
 import {sources as catalogue} from '../../lib/catalog';
 import {sourceEvidence} from '../../lib/source-evidence';
@@ -10,6 +11,7 @@ import {translationKey,translationStatus} from '../../lib/translation';
 import {completedBriefings} from '../../lib/completed-briefings';
 import {englishDigestItems} from '../../lib/digest-language';
 import {watchRss,watchStories} from '../../lib/watch-desk';
+import {matchingBriefingAppearanceRows,semanticSourceRows} from '../../lib/briefing-feed';
 import {translationFingerprint} from '../../lib/translation-review';
 import {briefingApprovedSql,briefingFingerprintSql,englishSourceIds,firstDraftPolicy} from '../../lib/briefing-semantic-review';
 import {publisherFamily} from '../../lib/diversity-shadow';
@@ -138,6 +140,48 @@ try{
  const englishDraft=await saveStory({...request,id:englishId});
  assert.equal(englishDraft.publicationPolicy,firstDraftPolicy);
  assert.equal((await briefingBatch(null,englishId,snapshot)).entries[0]?.id,englishId,'a new English first draft can publish immediately');
+ // Account for actual PostgreSQL text DataRow bytes on this disposable connection.
+ const wire=(d as any).connection;
+ async function dataBytes<T>(run:()=>Promise<T>){
+  let bytes=0;
+  const count=({fields}:{fields:(string|null)[]})=>{
+   bytes+=7+fields.reduce((n,field)=>n+4+(field===null?0:Buffer.byteLength(field)),0);
+  };
+  wire.on('dataRow',count);
+  try{return {rows:await run(),bytes};}finally{wire.off('dataRow',count);}
+ }
+ const shown=new Map<string,unknown>((await briefingBatch(null,englishId,snapshot)).entries.map(i=>[i.id,i.document]));
+ assert.equal(shown.size,1);
+ const baseline=async(map:ReadonlyMap<string,unknown>)=>(await semanticSourceRows(d,[...map.keys()],snapshot))
+  .filter(row=>row.briefing_drafted_at&&isDeepStrictEqual(row.document,map.get(row.id)))
+  .map(row=>({id:row.id,draft:row.briefing_drafted_at,approval:row.briefing_published_at}));
+ const before=await dataBytes(()=>baseline(shown));
+ const after=await dataBytes(()=>matchingBriefingAppearanceRows(d,shown,snapshot));
+ assert.equal(before.rows.length,1);
+ assert.deepEqual(after.rows,before.rows);
+ const wrong=new Map(shown);
+ wrong.set(englishId,{...(shown.get(englishId) as object),title:'Different served display'});
+ assert.deepEqual(await matchingBriefingAppearanceRows(d,wrong,snapshot),await baseline(wrong));
+ assert.deepEqual(await matchingBriefingAppearanceRows(d,wrong,snapshot),[]);
+ const parsed=shown.get(englishId) as Record<string,unknown>;
+ const reversed=new Map([[englishId,Object.fromEntries(Object.entries(parsed).reverse())]]);
+ assert.deepEqual(await matchingBriefingAppearanceRows(d,reversed,snapshot),before.rows);
+ const unavailable=new Map([[('a'.repeat(64)),parsed]]);
+ assert.deepEqual(await matchingBriefingAppearanceRows(d,unavailable,snapshot),[]);
+ const outbound=4+Buffer.byteLength(JSON.stringify([...shown].map(([id,document])=>({item_id:id,shown:document}))));
+ console.log('Briefing appearance protocol bytes',JSON.stringify({resultBefore:before.bytes,resultAfter:after.bytes,additionalRequestValue:outbound}));
+ assert(after.bytes+outbound<before.bytes,'Fixture must reduce combined payload even with the added request document');
+ await d.query('SAVEPOINT legacy_appearance_number');
+ await d.query(`UPDATE story_documents SET document=jsonb_set(document,'{legacyNumericField}','9007199254740993'::jsonb)
+  WHERE item_id=$1`,[englishId]);
+ const legacy=new Map<string,unknown>((await briefingBatch(null,englishId,snapshot)).entries.map(i=>[i.id,i.document]));
+ const legacyMatch=await dataBytes(()=>matchingBriefingAppearanceRows(d,legacy,snapshot));
+ assert.equal(legacyMatch.rows.length,1);
+ assert.deepEqual(legacyMatch.rows,await baseline(legacy),'Numeric representation fallback preserves the earlier JS comparison');
+ assert(legacyMatch.bytes>after.bytes,'Fallback came from the same statement');
+ await d.query('ROLLBACK TO SAVEPOINT legacy_appearance_number');
+ await d.query('RELEASE SAVEPOINT legacy_appearance_number');
+
  const next=await briefingBatch(current.next,null,snapshot);assert.equal(next.entries.length,8);assert.equal(new Set([...current.entries,...next.entries].map(i=>i.id)).size,16);
  // A dense held backlog advances the scan cursor without leaking filler or looping.
  for(let n=0;n<121;n++){

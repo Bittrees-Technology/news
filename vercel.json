@@ -30,7 +30,15 @@
     "deploymentEnabled": {
       "feat/anonymous-briefing-release-reader": false,
       "perf/health-edition-metadata": false,
-      "perf/archive-edition-metadata": false
+      "perf/archive-edition-metadata": false,
+      "perf/public-shell-prefetch": false,
+      "perf/briefing-appearance-projection": false,
+      "perf/appearance-inflight-dedup": false,
+      "perf/mobile-map-wire-demand": false,
+      "perf/demand-only-news-home": false,
+      "perf/demand-only-news-briefings": false,
+      "test/briefings-keyboard-focus-boundary": false,
+      "perf/defer-hidden-briefings-reading": false
     }
   }
 }
