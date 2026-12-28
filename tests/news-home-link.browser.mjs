@@ -632,7 +632,15 @@ async function openPeer(context, page, path) {
 async function authSessionLane(ui, missBroadcast) {
   const {context, reader, closeTabs} = await browserContext(ui, 'auth-' + Number(missBroadcast), 'candidate', '');
   try {
-    if (missBroadcast) await reader.addInitScript(() => { Object.defineProperty(window, 'BroadcastChannel', {value: undefined}); });
+    if (missBroadcast) await reader.addInitScript(() => {
+      const NativeBroadcast = window.BroadcastChannel;
+      window.BroadcastChannel = class extends NativeBroadcast {
+        constructor(name) {
+          super(name);
+          if (name === 'tbn-auth-state') this.addEventListener('message', event => event.stopImmediatePropagation());
+        }
+      };
+    });
     const records = observedRequests(reader);
     await reader.goto(fixtureOrigin + '/briefings');
     const toolbar = reader.locator('.briefing-toolbar');
