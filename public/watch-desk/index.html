@@ -14,9 +14,11 @@
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"CollectionPage","name":"Watch Desk","url":"https://feed.bittrees.org/","description":"Follow published English briefings, breaking developments and the subjects that connect them on the TBN Watch Desk.","inLanguage":"en","isPartOf":{"@type":"WebSite","name":"TBN Watch Desk","url":"https://feed.bittrees.org/"}}</script>
 <link rel="alternate" type="application/rss+xml" title="TBN Watch Desk" href="https://feed.bittrees.org/rss.xml">
 <script>
-  if (!document.hidden) {
+  const archiveMapOnly = matchMedia('(max-width:850px)').matches && location.hash === '#map-heading';
+  if (!document.hidden && !archiveMapOnly) {
     const source = new URLSearchParams(location.search).get('source');
     const url = source ? '/wire.json?' + new URLSearchParams({source}) : '/wire.json';
+    window.firstWatchWireAt = performance.now();
     window.firstWatchWire = fetch(url, {
       credentials: 'omit', cache: 'no-cache', signal: AbortSignal.timeout(12000)
     }).catch(() => null);
