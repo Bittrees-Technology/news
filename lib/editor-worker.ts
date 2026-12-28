@@ -1,3 +1,4 @@
+import type {PoolClient} from 'pg';
 import { withTranslations } from "./translation";
 import { isSourcePassage } from "./grounding";
 import { z } from "zod";
@@ -58,10 +59,7 @@ export async function saveEditorResult(b: z.infer<typeof editorResultSchema>) {
     }
     await withTranslations([...selected, ...j.payload.podcasts]);
     for (const i of selected)
-      await d.query(
-        "UPDATE items SET summary=$2,summary_kind=$3 WHERE id=$1 AND owner_id IS NULL",
-        [i.id, i.summary, i.summary_kind],
-      );
+      await writePublicEditorSummary(d,i.id,i.summary,i.summary_kind);
     await d.query(
       "INSERT INTO editions(id,publish_at,brief,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING",
       [
@@ -87,4 +85,10 @@ export async function saveEditorResult(b: z.infer<typeof editorResultSchema>) {
     );
     return { ok: true };
   });
+}
+
+
+export async function writePublicEditorSummary(db:Pick<PoolClient,'query'>,id:string,summary:string|undefined,kind:string){
+ const result=await db.query("UPDATE items SET summary=$2,summary_kind=$3 WHERE id=$1 AND owner_id IS NULL",[id,summary,kind]);
+ return result.rowCount;
 }

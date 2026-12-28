@@ -277,12 +277,12 @@ store and a separate real PostgreSQL database for source state.
 | Writer seam | Current qualification and remaining work |
 |---|---|
 | `briefing-semantic-review.ts` `reviewBriefingSemantics` | Disposable test uses the real fingerprint, row locks, decision and audit SQL on the journal transaction. The normal route still uses its existing transaction. A production caller must bind the full reviewed decision to the exact pending operation after site authorization. |
-| `translation-review.ts` `reviewTranslation` | Disposable test runs the real translation fingerprint, result lock, decision and audit SQL. Production needs a bounded exact reverse mapping from a translation key to every affected current and archived item, including classification and retranslation. |
-| `translation.ts` result settlement, lease defer/expiry and stale/failed disposition | The dormant settlement adapter checks a candidate item against the exact current reader translation key on the journal transaction, then uses the existing lease/result SQL. The fixture proves stale-lease rejection, rollback of the result and outcome, loss of prior approval, and exact reapproval. Claims, expiry outside result settlement, enqueue provenance for older or held items, and `quality-review.ts` decision replacement stay unmounted. |
+| `translation-review.ts` `reviewTranslation` | Disposable test runs the real translation fingerprint, result lock, decision and audit SQL. The trusted origin fixture supplies a reverse mapping for enrolled jobs. Existing diagnostics, review routes and legacy jobs have no production mapping. |
+| `translation.ts` result settlement, lease defer/expiry and stale/failed disposition | The dormant adapters resolve the persisted origin and check source, payload and claim in the journal transaction. The fixture proves exact claim and expiry scopes, rollback, and exact reapproval. Legacy or held items without matching origin, idle scheduler turns, and `quality-review.ts` decision replacement still need production coverage. |
 | `collect.ts` `storeItems` and direct item writes | The dormant adapter journals only the exact accepted public IDs from the existing upsert. It checks the entire planned set in the same transaction. An unexpected ID, private write or losing provider revision incorrectly included in the plan aborts successful siblings and queue resets. The candidate plans must come from the collector and reconcile safely when they disagree. Other item and lifecycle writers stay unmounted. |
 | `story-documents.ts` `saveStory`, `saveStoryCid` | The dormant pin-receipt adapter uses the existing public approval and lease checks, binds the full CID and item, and journals the current-row update, immutable version and outcome atomically. The fixture covers stale leases and rollback. `saveStory`, actual Kubo pin work and maintenance/cleanup stay unmounted. |
 | Archive/history operations on Acer or database maintenance | Unwired. Protect archived fallback and aliases during replacement, cleanup, restoration and cutover. No archive or cleanup scripts were run for this check. |
-| `editor-worker.ts`, `publish.ts`, `coverage-store.ts` and source or display policy | Unwired. Track any effect on approved display and ordering, including translation keys and future time boundaries. Policy version changes require new qualification; refresh must never renew an obsolete decision. |
+| `editor-worker.ts`, `publish.ts`, `coverage-store.ts` and source or display policy | The extractive summary SQL seam is qualified locally. The actual edition result and fallback publisher are unenrolled. Track any effect on approved display and ordering, including translation keys and future time boundaries. Policy version changes require new qualification; refresh must never renew an obsolete decision. |
 | `reviewed-publication.ts` | Private newspaper authority. It is outside this anonymous listing journal. |
 
 Real writer installation still needs full coverage, lock-order and latency
@@ -296,9 +296,9 @@ external pending-withheld plan. Each applies the original SQL through the
 journal connection. The listing translation lookup covers one current
 approved source projection, including the archived fallback when it is the
 selected display. A worker result contains a key and lease, but no trusted item
-ID. The lookup verifies a supplied candidate ID and fails closed on unknown or
-obsolete provenance. It does not discover the ID or authorize a write to an
-unrelated or historical-only cohort. A production scheduler still needs a
+ID. The dormant binding resolves an item from the immutable enqueue association
+and verifies the exact current projection. Unknown or obsolete provenance fails
+closed, including unrelated or historical-only cohorts. A production scheduler still needs a
 source-owned identity and complete coverage of claims, approval changes, and
 source/archival mutations. It must not infer ownership by scanning or accepting
 provider payload text.
@@ -307,3 +307,52 @@ The production entry points still use their original transactions. No caller
 mounts the journal, storage adapter, publisher or Kubo writer. The archive test
 validates receipt SQL using a synthetic CID. It does not run cleanup, and a
 reader withholding after evidence changes does not delete the archive row.
+
+### Translation provenance and additional writer qualification
+
+The dormant producer derives the translation key and exact input from the
+current public reader projection. It uses the existing queue insertion SQL
+and writes one key-to-item association in the same PostgreSQL transaction.
+An existing queue row needs the same payload. The association has foreign keys
+to both the queue key and public item, and cannot be rebound by a result
+caller. Settlement resolves the key from that association, rechecks current
+reader input and verifies the recorded public claim's lease, phase and exact
+content revision. Legacy jobs without origin, a changed source, a corrupt
+association or payload, and a mismatched claim are held. Nothing scans source
+text to guess a historical key.
+
+The candidate claim adapter plans exact keys and resolves their affected IDs
+from the origin table. In the journal transaction, the expiry set is bounded
+and checked against all eligible terminal expiries. The real scheduler still
+chooses by the existing turn, ordering and lease query. A different winner,
+an unexpected expiration or missing provenance rolls back the lease, expiry,
+job ledger and turn together. Empty turns have no affected IDs and still
+belong to the existing unmodified scheduler. Production routing needs complete
+enrollment of all public translation producers, planning for idle and legacy
+jobs, and lock order/operational review. The exact source preparation uses
+PostgreSQL microseconds so a current item written in the same transaction is
+eligible for mapping.
+
+The draft adapter locks the public item and verifies its evidence revision and
+exact generation claim before calling the existing draft writer. The summary
+adapter checks the same source revision, verifies an exact excerpt, then calls
+the SQL helper shared with the existing editor. The actual editor result also
+enqueues translation through a separate pool path, and the fallback edition
+publisher makes separate summary writes. Neither is enrolled. Catalogue
+changes, direct evidence/ownership mutations, legacy diagnostics and
+historical-only translation producers still need full inventory and review.
+
+The saved Acer `archive-news.mjs` calls
+`recovery_control.archive_news_timings` after existing matching backup proof.
+The SQL deletes only aged, exact-fingerprint `processing_stages` timing rows.
+The disposable check exercised that predicate and left the journal position
+and source revision unchanged. It did not run the Acer job or change its
+retention. Content-changing archive recovery remains an operator operation
+behind the independent fence. An older restore cannot recreate a trusted
+origin by inference or advance a newer independent serving generation.
+
+No production writer is connected to these adapters. The full compiler path
+also needs an exact SQL cutoff alongside its millisecond public snapshot,
+including deferred eligibility at the time boundary. A stored writer receipt
+or passing disposable test does not establish a production mirror, independent
+pending-plan authority, or approval to restore and serve old bytes.

@@ -29,6 +29,10 @@ type CompilerBase={position:number;sourceRevision:string;sequence:number;policyD
 
 // Deliberately separate from lib/db schema and every application startup path.
 export const briefingListingJournalFixtureSchema=`
+ CREATE TABLE news_briefing_translation_origins (
+  translation_key text PRIMARY KEY REFERENCES translations(key) ON DELETE CASCADE,
+  item_id text NOT NULL REFERENCES items(id) ON DELETE CASCADE
+ );
  CREATE TABLE news_briefing_listing_source (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
   origin_revision text NOT NULL CHECK (origin_revision ~ '^[0-9a-f]{64}$'),
