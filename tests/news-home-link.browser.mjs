@@ -50,17 +50,23 @@ try {
     await put(file.replace(/\.tsx?$/, '.js'), compile(await readFile(join(repo, file), 'utf8'), file));
   }
   const reader = await readFile(join(repo, 'components/briefing-reader.tsx'), 'utf8');
-  const defer = 'watchReading(()=>void load(),{deferHiddenStorage:true})';
+  const defer = 'deferHiddenStorage:true,';
+  const self = ',\n   sourceWrite:{origin:writeOrigin,onCommitted:()=>{if(pending)void load();}}';
   assert.equal(reader.split(defer).length, 2);
+  assert.equal(reader.split(self).length, 2);
   await put('components/reader-baseline.js', compile(
-    reader.replace(defer, 'watchReading(()=>void load())'), 'briefing-reader.tsx'));
+    reader.replace(defer, 'deferHiddenStorage:false,'), 'briefing-reader.tsx'));
+  await put('components/reader-own-write-baseline.js', compile(
+    reader.replace(self, ''), 'briefing-reader.tsx'));
   await put('components/reader-candidate.js', compile(reader, 'briefing-reader.tsx'));
   await put('components/briefing-reader.js', `
     "use client";
     import { BriefingReader as Baseline } from './reader-baseline';
     import { BriefingReader as Candidate } from './reader-candidate';
+    import { BriefingReader as OwnWriteBaseline } from './reader-own-write-baseline';
     export function BriefingReader(props) {
-      const Reader = props.initial.fixtureWatcher === 'baseline' ? Baseline : Candidate;
+      const Reader = props.initial.fixtureWatcher === 'baseline' ? Baseline :
+        props.initial.fixtureWatcher === 'own-baseline' ? OwnWriteBaseline : Candidate;
       return <Reader {...props}/>;
     }
   `);
@@ -257,7 +263,7 @@ async function writeBriefingsFixture() {
     export async function fixtureEntries() {
       const lane = (await cookies()).get('fixture-lane')?.value;
       const prefix = ({baseline:'a',candidate:'b','baseline-signed':'d','candidate-signed':'e',
-        'auth-0':'f','auth-1':'9'})[lane] || 'b';
+        'auth-0':'f','auth-1':'9','own-baseline':'1','own-candidate':'2'})[lane] || 'b';
       return Array.from({length: 6}, (_, i) => {
         const id = prefix.repeat(63) + i;
         return {id, title: 'Fixture briefing ' + (i + 1), url: 'https://sources.invalid/' + id,
@@ -506,6 +512,11 @@ async function qualifySessionScheduling(chromium) {
       issued.push(pair);
       console.log('Verified tab pair', JSON.stringify(pair));
     }
+    const ownBaseline = await ownReadingLane(ui, 'own-baseline');
+    const ownCandidate = await ownReadingLane(ui, 'own-candidate');
+    assert.deepEqual(ownBaseline, {reads:2, writes:2});
+    assert.deepEqual(ownCandidate, {reads:0, writes:2});
+    console.log('Own Briefings reading writes', JSON.stringify({baseline:ownBaseline,candidate:ownCandidate}));
     await authSessionLane(ui, false);
     await authSessionLane(ui, true);
     console.log('Native tab reading/session scheduling', JSON.stringify(issued));
@@ -610,6 +621,57 @@ async function hiddenReadingLane(ui, mode, cookie) {
     const totalSession = count('/api/session', start);
     const totalReading = count('/api/reading', start);
     return {hiddenSession, hiddenReading, hiddenCookieLookups, totalSession, totalReading};
+  } finally { await closeTabs(); }
+}
+
+async function ownReadingLane(ui, mode) {
+  const {reader, closeTabs} = await browserContext(ui, mode, mode, 'signed');
+  try {
+    const records = observedRequests(reader);
+    await reader.goto(fixtureOrigin + '/briefings');
+    const toolbar = reader.locator('.briefing-toolbar');
+    const save = toolbar.getByRole('button', {name:'☆ Save',exact:true});
+    await save.waitFor();
+    const counts = start => {
+      const reading = records.slice(start).filter(row => row.path === '/api/reading' && row.status === 200);
+      return {reads:reading.filter(row => row.method === 'GET').length,
+        writes:reading.filter(row => row.method === 'POST').length};
+    };
+    const start = records.length;
+    await save.click();
+    await toolbar.getByRole('button', {name:'★ Saved',exact:true}).waitFor();
+    if(mode === 'own-baseline')await waitUntil(()=>counts(start).reads===1,'legacy self Save refresh');
+    await toolbar.getByRole('button', {name:'Mark as read & next',exact:true}).click();
+    await reader.getByRole('heading', {name:'Fixture briefing 2',exact:true}).waitFor();
+    if(mode === 'own-baseline')await waitUntil(()=>counts(start).reads===2,'legacy self Mark read refresh');
+    await delay(150);
+    const ordinary = counts(start);
+
+    if(mode === 'own-candidate'){
+      // An earlier in-flight GET may hold stale state. It must not replace the
+      // confirmed write, and a fresh GET must still reconcile this race.
+      const held = Promise.withResolvers(), release = Promise.withResolvers();
+      let intercept = true;
+      await reader.route('**/api/reading', async route => {
+        if(route.request().method()==='GET'&&intercept){
+          intercept=false;held.resolve();await release.promise;
+          await route.fulfill({json:[]});
+        }else await route.continue();
+      });
+      const old = records.length;
+      await reader.evaluate(()=>window.dispatchEvent(new Event('focus')));
+      await Promise.race([held.promise,delay(4000).then(()=>{throw Error('Missing earlier reading GET')})]);
+      try {
+        await save.click();
+        await toolbar.getByRole('button', {name:'★ Saved',exact:true}).waitFor();
+        await waitUntil(()=>counts(old).reads===1,'fresh state read while old response held');
+        const prior = reader.waitForResponse(r=>new URL(r.url()).pathname==='/api/reading'&&r.request().method()==='GET');
+        release.resolve();await prior;
+        await toolbar.getByRole('button', {name:'★ Saved',exact:true}).waitFor();
+        assert.equal(counts(old).writes,1);
+      }finally{release.resolve();}
+    }
+    return ordinary;
   } finally { await closeTabs(); }
 }
 

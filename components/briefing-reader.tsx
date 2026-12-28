@@ -15,14 +15,25 @@ export function BriefingReader({initial,archiveBefore=initial.selectedId?initial
  const [flagged,setFlagged]=useState(false),[flagReady,setFlagReady]=useState(false),[flagBusy,setFlagBusy]=useState(false);
  const [items,setItems]=useState(initial.entries),[next,setNext]=useState(archiveBefore??initial.next);
  const [reading,setReading]=useState<ReadingState>({}),[signed,setSigned]=useState(false),[ready,setReady]=useState(false),[busy,setBusy]=useState<string|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[loadError,setLoadError]=useState('');
+ const writeOrigin=useRef({}).current;
  const fetching=useRef<Promise<boolean>|null>(null),heading=useRef<HTMLHeadingElement>(null);
 
  useEffect(()=>{
-  let active=true,version=0;
-  const load=async()=>{const request=++version;try{const session=await call('session');const value=await loadReading(!!session.account);if(active&&request===version){setSigned(!!session.account);setReviewAllowed(canApprove(session.account?.role));setReading(value);setReady(true);setError('');}}catch{if(active){setError('Could not load read and save controls.');setReady(false);}}};
-  void load();const stop=watchReading(()=>void load(),{deferHiddenStorage:true});window.addEventListener('news-auth',load);
+  let active=true,version=0,pending=false;
+  const load=async()=>{
+   const request=++version;pending=true;
+   try{
+    const session=await call('session');const value=await loadReading(!!session.account);
+    if(active&&request===version){setSigned(!!session.account);setReviewAllowed(canApprove(session.account?.role));setReading(value);setReady(true);setError('');}
+   }catch{if(active&&request===version){setError('Could not load read and save controls.');setReady(false);}}
+   finally{if(request===version)pending=false;}
+  };
+  // This reader already applies its own successful write. Reconcile if an
+  // earlier full reading-state request could still overwrite that update.
+  void load();const stop=watchReading(()=>void load(),{deferHiddenStorage:true,
+   sourceWrite:{origin:writeOrigin,onCommitted:()=>{if(pending)void load();}}});window.addEventListener('news-auth',load);
   return()=>{active=false;stop();window.removeEventListener('news-auth',load);};
- },[]);
+ },[writeOrigin]);
  const loadMore=useCallback(()=>{
   if(fetching.current)return fetching.current;
   if(!next)return Promise.resolve(false);
@@ -72,7 +83,7 @@ export function BriefingReader({initial,archiveBefore=initial.selectedId?initial
  async function advance(id:string,mark:boolean){
   if(busy)return;setBusy(id);setError('');
   try{
-   if(mark){await writeReading(signed,id,'is_read',true);setReading(r=>({...r,[id]:{...(r[id]||{saved:false}),is_read:true}}));}
+   if(mark){await writeReading(signed,id,'is_read',true,writeOrigin);setReading(r=>({...r,[id]:{...(r[id]||{saved:false}),is_read:true}}));}
    if(items.length>1||(next&&await loadMore()))setItems(old=>old[0]?.id===id?old.slice(1):old);
    requestAnimationFrame(()=>{heading.current?.focus({preventScroll:true});heading.current?.scrollIntoView({block:'start'});});
   }catch{setError('Could not save read status. This briefing has not been dismissed.');}
@@ -81,7 +92,7 @@ export function BriefingReader({initial,archiveBefore=initial.selectedId?initial
  async function save(id:string){
   if(busy||!signed)return;setBusy(id);setError('');
   const value=!reading[id]?.saved;
-  try{await writeReading(signed,id,'saved',value);setReading(r=>({...r,[id]:{...(r[id]||{is_read:false}),saved:value}}));}
+  try{await writeReading(signed,id,'saved',value,writeOrigin);setReading(r=>({...r,[id]:{...(r[id]||{is_read:false}),saved:value}}));}
   catch{setError('Could not save this briefing. Please try again.');}
   finally{setBusy(null);}
  }
