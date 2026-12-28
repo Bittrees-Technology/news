@@ -23,3 +23,17 @@ test('failed account write does not broadcast a successful read',async()=>{
  globalThis.fetch=async()=>new Response(JSON.stringify({error:'Unavailable'}),{status:503});
  try{await assert.rejects(writeReading(true,'one','is_read',true));assert.equal(notified,0);}finally{stop();globalThis.fetch=original;}
 });
+
+test('only the originating reader consumes its own confirmed write locally',async()=>{
+ data.clear();
+ const origin={},counts={own:0,reader:0,other:0};
+ const stop=watchReading(()=>counts.reader++,{sourceWrite:{origin,onCommitted:()=>counts.own++}});
+ const other=watchReading(()=>counts.other++);
+ try {
+  await writeReading(false,'one','saved',true,origin);
+  assert.deepEqual(counts,{own:1,reader:0,other:1});
+  await writeReading(false,'two','saved',true,{});
+  window.dispatchEvent(new Event('focus'));
+  assert.deepEqual(counts,{own:1,reader:2,other:3});
+ } finally {stop();other();}
+});

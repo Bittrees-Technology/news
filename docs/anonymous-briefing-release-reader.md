@@ -689,3 +689,24 @@ recompile produces a new exact artifact with its own immutable identity.
 Never truncate or alter the approved artifact in custody. The fixture
 exercises SQLite CAS and crash/replay with no production authority,
 credential, binding or resource attached.
+
+### Registered source-filtered Feed scopes
+
+The dormant Feed source selector takes the active public catalog IDs
+(excluding private and retired sources) and an explicit approved subset
+of at most 64 IDs. Catalog membership alone grants no permission or legacy
+fallback. Use the selector only on the provider-authenticated original
+HTTPS URL before rewriting or caching. Wire and RSS respect the first
+decoded source value, including accepted legacy encodings and repeats.
+An empty or unknown first value cannot be rescued by later values.
+Known but unregistered IDs get a separate denial classification.
+
+Only the exact canonical URL containing one source parameter may be
+signed or passed to the shared verifier. The existing current-decision
+and manifest signatures cover this full URL and the exact artifact
+CID/digest/length. A source may share immutable body bytes with another
+source while their manifests and authorities remain distinct. The
+existing independent fence can advance a Wire/RSS pair only for one
+matching source, including the existing unfiltered pair. Withdrawal or
+a restored generation follows the same fail-closed rules. There is no
+production registry, binding, route activation or signer change.

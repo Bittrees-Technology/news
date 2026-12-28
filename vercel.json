@@ -38,7 +38,8 @@
       "perf/demand-only-news-home": false,
       "perf/demand-only-news-briefings": false,
       "test/briefings-keyboard-focus-boundary": false,
-      "perf/defer-hidden-briefings-reading": false
+      "perf/defer-hidden-briefings-reading": false,
+      "perf/briefings-own-reading-write": false
     }
   }
 }

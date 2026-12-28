@@ -6,7 +6,8 @@ import {verifyReleaseFile} from '../../lib/briefing-release-block.ts';
 import {createNewsBinaryCustody, custodyFixtureSchema, planNewsCustodyRetention} from '../../lib/news-publication-custody.mjs';
 import {briefingReleaseFixture, inlineRelease} from '../../tests/briefing-release-fixture.ts';
 import {finalBriefingResponse} from '../../lib/briefing-final-response.ts';
-import {bindPermalinkAuthority, canonical, createPublicationObserver, describeFile, digest, domains, publicationRoute} from '../../lib/news-publication-authority.mjs';
+import {bindPermalinkAuthority, canonical, createFeedSourcePublicationScope, createPublicationObserver, describeFile, digest, domains, publicationRoute} from '../../lib/news-publication-authority.mjs';
+import {createPublicationFence} from '../../lib/news-publication-fence.mjs';
 
 const guard = globalThis.permalinkFixture;
 const restoreSocket = guard.enableSocketGuard();
@@ -24,25 +25,30 @@ const policyDigest = '3'.repeat(64);
 const seal = (domain, value) => Buffer.from(canonical({keyId, value,
   signature: sign(null, Buffer.from(domain + canonical(value)), keys.privateKey).toString('base64')}));
 
-async function fixture(url, bytes, releaseId = randomUUID(), generation = 1) {
-  const route = publicationRoute(url);
+async function fixture(url, bytes, releaseId = randomUUID(), generation = 1, feedSourceScope, incarnation = randomUUID()) {
+  const route = publicationRoute(url, feedSourceScope);
   const scope = {version: 1, issuer: 'https://news.bittrees.org', ...route};
   const artifact = await describeFile(bytes);
   assert.equal(artifact.cid, inlineRelease(bytes).cid);
-  const identity = {incarnation: randomUUID(), generation, epoch: 1, policyDigest, releaseId};
+  const identity = {incarnation, generation, epoch: 1, policyDigest, releaseId};
   const manifestBytes = seal(domains.manifest, {...scope, ...identity, kind: 'news-publication-manifest', artifact, custody: mirrors});
   const manifest = await describeFile(manifestBytes);
   const current = {...identity, status: 'published', manifest};
   const state = {current, fence: structuredClone(current), mutate: value => value, domain: domains.current,
-    unavailable: new Set(), offsiteReads: 0, fenceChecks: 0, time};
-  const observer = () => createPublicationObserver({url, publicKeySpki, mirrors, clock: () => state.time,
-    async readCurrent({nonce}) {
+    unavailable: new Set(), offsiteReads: 0, fenceChecks: 0, fenceUrls: [], currentUrls: [], readFence: undefined, readManifest: undefined, time};
+  const observer = () => createPublicationObserver({url, publicKeySpki, mirrors, feedSourceScope, clock: () => state.time,
+    async readCurrent({url: target, nonce}) {
+      state.currentUrls.push(target);
       return seal(state.domain, state.mutate({...scope, ...state.current, kind: 'news-current-publication', nonce,
         issuedAt: state.time, expiresAt: state.time + 1_000,
         availableMirrors: state.current.status === 'withheld' ? [] : mirrors.filter(id => !state.unavailable.has(id))}));
     },
-    async readFence() {state.fenceChecks++; return structuredClone(state.fence);},
+    async readFence(input) {
+      state.fenceChecks++; state.fenceUrls.push(input.url);
+      return state.readFence ? state.readFence(input) : structuredClone(state.fence);
+    },
     async readManifest({cid, availableMirrors}) {
+      if (state.readManifest) return state.readManifest(cid);
       assert.equal(cid, manifest.cid);
       for (const id of availableMirrors) {
         if (state.unavailable.has(id)) continue;
@@ -52,7 +58,7 @@ async function fixture(url, bytes, releaseId = randomUUID(), generation = 1) {
       return null;
     },
   });
-  return {state, observer, artifact, manifest, withdraw() {
+  return {state, observer, artifact, manifest, manifestBytes, withdraw() {
     state.current = {...state.current, generation: state.current.generation + 1,
       epoch: state.current.epoch + 1, status: 'withheld', releaseId: null, manifest: null};
     state.fence = structuredClone(state.current);
@@ -294,4 +300,135 @@ test('retention includes shared and distinct active, staged and last-safe files 
   assert.equal(planNewsCustodyRetention({...policy, limitBytes: 399}).fits, false);
   assert.throws(() => planNewsCustodyRetention({...policy, limitBytes: 400, lastSafe: [{...a, bytes: 11}]}), /unavailable/);
   assert.throws(() => planNewsCustodyRetention({...policy, limitBytes: 400, occupiedOtherBytes: undefined}), /unavailable/);
+});
+
+const feedBase = 'https://feed.bittrees.org';
+const feedScope = () => createFeedSourcePublicationScope({
+  publicSourceIds: ['nasa', 'the-guardian-world', 'france24'],
+  registeredSourceIds: ['nasa', 'the-guardian-world'],
+});
+
+test('the filtered selector preserves first decoded source and signing admits only the canonical registered scope', () => {
+  const scope = feedScope();
+  for (const [file, variant] of [['wire.json', 'wire'], ['rss.xml', 'rss']]) {
+    const base = `${feedBase}/${file}`, canonical = base + '?source=nasa';
+    assert.deepEqual(scope.select(canonical), {kind: 'registered', url: canonical});
+    assert.deepEqual(publicationRoute(canonical, scope), {url: canonical, variant, audience: `news:feed-${variant}-reader`});
+    assert.throws(() => publicationRoute(canonical), /unavailable/);
+    for (const search of ['?%73ource=%6Easa', '?source=nasa&source=france24', '?ignore=1&source=nasa', '?source=nasa&source=']) {
+      assert.deepEqual(scope.select(base + search), {kind: 'registered', url: canonical});
+      assert.throws(() => publicationRoute(base + search, scope), /unavailable/);
+    }
+    for (const search of ['?source=', '?source=&source=nasa', '?source=unknown&source=nasa',
+      '?source=private%3A1', '?source=retired', '?source=NASA', '?source=%ZZ']) {
+      assert.deepEqual(scope.select(base + search), {kind: 'invalid'});
+      assert.throws(() => publicationRoute(base + search, scope), /unavailable/);
+    }
+    assert.deepEqual(scope.select(base + '?source=france24&source=nasa'), {kind: 'unregistered'});
+    assert.throws(() => publicationRoute(base + '?source=france24', scope), /unavailable/);
+    assert.deepEqual(scope.select(base + '?ignored=1'), {kind: 'unfiltered', url: base});
+    assert.throws(() => publicationRoute(base + '?ignored=1', scope), /unavailable/);
+    for (const unsafe of [`https://news.bittrees.org/${file}?source=nasa`,
+      `${feedBase}/watch-wire/${file}?source=nasa`,
+      `${feedBase.replace('https:', 'http:')}/${file}?source=nasa`,
+      canonical + '#bypass', base + '?source=nasa&x=' + 'x'.repeat(2048)]) {
+      assert.equal(scope.select(unsafe), null);
+      assert.throws(() => publicationRoute(unsafe, scope), /unavailable/);
+    }
+  }
+  for (const registeredSourceIds of [['nasa','nasa'], ['retired'], ['private:1'], ['']]) {
+    assert.throws(() => createFeedSourcePublicationScope({publicSourceIds: ['nasa'], registeredSourceIds}), /unavailable/);
+  }
+});
+
+test('signed filtered artifacts require the matching canonical route, exact bytes and current independent fence', async () => {
+  const sourceScope = feedScope();
+  const wire = feedBase + '/wire.json?source=nasa';
+  const rss = feedBase + '/rss.xml?source=nasa';
+  const other = feedBase + '/wire.json?source=the-guardian-world';
+  const bytes = Buffer.from('{"entries":[],"next":null}');
+  const rssBytes = Buffer.from('<rss version="2.0"><channel><title>Synthetic source</title></channel></rss>');
+  const incarnation = randomUUID(), releaseId = randomUUID();
+  const wireFixture = await fixture(wire, bytes, releaseId, 41, sourceScope, incarnation);
+  const rssFixture = await fixture(rss, rssBytes, releaseId, 41, sourceScope, incarnation);
+  const otherFixture = await fixture(other, bytes, releaseId, 41, sourceScope, incarnation);
+  const published = {[wire]:structuredClone(wireFixture.state.current), [rss]:structuredClone(rssFixture.state.current)};
+  // Matching bytes may be shared across sources. The signed manifest still
+  // names one exact scope, even when the artifact CID is identical.
+  assert.deepEqual(wireFixture.artifact, otherFixture.artifact);
+  assert.notDeepEqual(wireFixture.manifest, otherFixture.manifest);
+  wireFixture.state.mutate = value => ({...value, manifest:otherFixture.manifest});
+  wireFixture.state.readManifest = cid => {
+    assert.equal(cid, otherFixture.manifest.cid);
+    return otherFixture.manifestBytes;
+  };
+  await assert.rejects((await wireFixture.observer())({url:wire,nonce:randomUUID(),
+    signal:new AbortController().signal}),/unavailable/);
+  wireFixture.state.mutate = value => value;
+  wireFixture.state.readManifest = undefined;
+  assert.notDeepEqual(wireFixture.artifact, rssFixture.artifact);
+  for (const [url, f, body, variant] of [[wire,wireFixture,bytes,'wire'],[rss,rssFixture,rssBytes,'rss']]) {
+    let durable = structuredClone(f.state.fence), reads = 0;
+    f.state.readFence = ({url: target}) => {
+      assert.equal(target, url);
+      reads++;
+      return structuredClone(durable);
+    };
+    f.state.unavailable.add(mirrors[0]);
+    const observe = await f.observer();
+    const read = (target = url) => observe({url:target,nonce:randomUUID(),signal:new AbortController().signal});
+    const live = await read();
+    assert.deepEqual(live.artifact, {...await describeFile(body), variant});
+    assert.deepEqual(live.availableMirrors, [mirrors[1]]);
+    assert.equal(live.generation,41);
+    await assert.rejects(read(other), /unavailable/);
+    await assert.rejects(read(url.replace('?source=nasa','')), /unavailable/);
+    await assert.rejects(read(url + '&source=nasa'), /unavailable/);
+    f.state.mutate = value => ({...value, url:other});
+    await assert.rejects(read(), /unavailable/, 'Signed different source cannot authorize this exact URL');
+    f.state.mutate = value => value;
+    assert.equal(reads, 1);
+    const previous = structuredClone(f.state.current);
+    f.withdraw();
+    durable = structuredClone(f.state.fence);
+    const withheld = await read();
+    assert.equal(withheld.status,'withheld');
+    assert.equal(withheld.generation,42);
+    assert.equal(withheld.artifact,null);
+    f.state.current = previous;
+    await assert.rejects(read(), /unavailable/, 'Fresh signature for restored generation 41 cannot override the fence');
+    durable = null;
+    await assert.rejects(read(), /unavailable/);
+    assert(f.state.fenceUrls.every(target=>target===url));
+    assert(f.state.currentUrls.every(target=>target===url));
+  }
+
+  const options = {feedSourceScope:sourceScope, store:{}, source:{}};
+  assert.ok(createPublicationFence({...options, urls:[wire,rss]}));
+  for (const bad of [[wire,rss.replace('nasa','the-guardian-world')],[wire,rss.split('?')[0]], [wire,wire]]) {
+    assert.throws(()=>createPublicationFence({...options,urls:bad}),/unavailable/);
+  }
+  // Also exercise a complete durable CAS for the registered pair.
+  const sourceRevision = 'a'.repeat(64), nextRevision = 'b'.repeat(64);
+  const withdrawn = Object.fromEntries(Object.entries(published).map(([url, head]) =>
+    [url,{...head,generation:42,epoch:2,manifest:null,releaseId:null,status:'withheld'}]));
+  let record = {revision:'1',value:{phase:'current',heads:published,sourceRevision}}, installed = null;
+  const fence = createPublicationFence({...options, urls:[wire,rss],
+    store:{async read(){return structuredClone(record);},async compareAndSwap({revision,next}) {
+      if(revision !== record.revision)return false;
+      record = {revision:String(Number(revision)+1),value:structuredClone(next)};
+      return true;
+    }},
+    source:{async readCurrentInstall(){return installed;},async installIfCurrent({plan}){
+      installed={heads:plan.heads,operationId:plan.operationId,sourceRevision:plan.sourceRevision};
+    }},
+  });
+  const signal = new AbortController().signal;
+  assert.equal((await fence.readFence({url:rss,signal})).generation,41);
+  await assert.rejects(fence.readFence({url:other,signal}),/unavailable/);
+  const operationId = randomUUID();
+  await fence.begin({operationId,expectedGeneration:41,expectedSourceRevision:sourceRevision,sourceRevision:nextRevision,heads:withdrawn},signal);
+  await assert.rejects(fence.readFence({url:wire,signal}),/unavailable/);
+  await fence.reconcile(operationId,signal);
+  for(const url of [wire,rss])assert.equal((await fence.readFence({url,signal})).status,'withheld');
 });

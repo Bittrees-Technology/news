@@ -8,7 +8,7 @@ export async function loadReading(signed:boolean):Promise<ReadingState> {
   if(!signed)return guestReading();
   return Object.fromEntries((await call('reading')).map((r:{item_id:string;is_read:boolean;saved:boolean})=>[r.item_id,r]));
 }
-export async function writeReading(signed:boolean,id:string,field:'saved'|'is_read',value:boolean){
+export async function writeReading(signed:boolean,id:string,field:'saved'|'is_read',value:boolean,origin?:object){
   if(signed)await call('reading',{id,field,value});
   else {
     const current=guestReading();
@@ -17,9 +17,11 @@ export async function writeReading(signed:boolean,id:string,field:'saved'|'is_re
   }
   // Cross-tab signal contains no account identifiers or article history.
   try{localStorage.setItem('tbn-reading-change',String(Date.now())+Math.random());}catch{}
-  window.dispatchEvent(new Event('news-reading'));
+  window.dispatchEvent(new CustomEvent('news-reading',{detail:origin}));
 }
-export function watchReading(refresh:()=>void,{deferHiddenStorage=false}={}){
+export function watchReading(refresh:()=>void,{deferHiddenStorage=false,sourceWrite}:{
+  deferHiddenStorage?:boolean; sourceWrite?:{origin:object;onCommitted:()=>void};
+}={}){
   let pendingStorage=false;
   let resumeFrame:number|undefined;
   const refreshNow=()=>{
@@ -44,14 +46,18 @@ export function watchReading(refresh:()=>void,{deferHiddenStorage=false}={}){
       if(!document.hidden&&pendingStorage)refreshNow();
     });
   };
-  window.addEventListener('news-reading',refreshNow);
+  const localWrite=(event:Event)=>{
+    if(sourceWrite&&event instanceof CustomEvent&&event.detail===sourceWrite.origin)sourceWrite.onCommitted();
+    else refreshNow();
+  };
+  window.addEventListener('news-reading',localWrite);
   window.addEventListener('storage',storage);
   window.addEventListener('focus',refreshNow);
   window.addEventListener('pageshow',refreshNow);
   if(deferHiddenStorage)document.addEventListener('visibilitychange',resume);
   return()=>{
     if(resumeFrame!==undefined)window.cancelAnimationFrame(resumeFrame);
-    window.removeEventListener('news-reading',refreshNow);
+    window.removeEventListener('news-reading',localWrite);
     window.removeEventListener('storage',storage);
     window.removeEventListener('focus',refreshNow);
     window.removeEventListener('pageshow',refreshNow);
