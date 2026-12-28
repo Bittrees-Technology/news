@@ -20,7 +20,7 @@ function display(n:number, micros=201, pinned=true){
   document:{...template.document,id:id(n),title,source:{url,attribution:{affiliation:'Research institute',internal:'PRIVATE SOURCE CONTEXT SENTINEL'}}}};
 }
 function cut(sequence:number,changedIds:readonly string[]|null):BriefingListingCut{
- return {sourceRevision:id(sequence),priorSourceRevision:sequence===1?null:id(sequence-1),sequence,policyDigest,snapshot,changedIds,invalidateRetained:false};
+ return {sourceRevision:id(sequence),priorSourceRevision:sequence===1?null:id(sequence-1),sequence,policyDigest,snapshot,selectionThrough:snapshot.replace('Z','000Z'),changedIds,invalidateRetained:false};
 }
 const render:Parameters<typeof compileBriefingListing>[1]=page=>({html:Buffer.from('<!doctype html><title>Synthetic fixture</title>'+
  JSON.stringify(page.paths))});

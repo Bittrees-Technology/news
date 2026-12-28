@@ -14,6 +14,7 @@ import {translationFingerprint} from '../../lib/translation-review';
 import {briefingApprovedSql,briefingFingerprintSql,englishSourceIds,firstDraftPolicy} from '../../lib/briefing-semantic-review';
 import {publisherFamily} from '../../lib/diversity-shadow';
 import {checkBriefingListingJournal} from './briefing-listing-journal';
+import {checkBriefingListingPrecision} from './briefing-listing-precision';
 
 if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable local PostgreSQL database');
 const p=new Pool({connectionString:process.env.DATABASE_URL}),d=await p.connect();
@@ -78,7 +79,7 @@ try{
  const readChanged=(changedIds:string[])=>readBriefingListingSnapshot(async db=>{
   // A synthetic cut on the same connection. Production has no all-writer journal.
   assert.equal((await db.query('SELECT 1 AS proof')).rows[0].proof,1);
-  return {snapshot:compilerSnapshot,changedIds,sourceRevision:'1'.repeat(64),priorSourceRevision:'0'.repeat(64),
+  return {snapshot:compilerSnapshot,selectionThrough:compilerSnapshot.replace('Z','000Z'),changedIds,sourceRevision:'1'.repeat(64),priorSourceRevision:'0'.repeat(64),
    sequence:2,invalidateRetained:false,policyDigest:'2'.repeat(64)};
  });
  async function checkPublication(visible:boolean){
@@ -144,7 +145,7 @@ try{
  assert.equal((await briefingBatch(null,readyId,snapshot)).entries.length,0);
  assert.equal((await readChanged([readyId])).entries.length,0);
  const bootstrap=await readBriefingListingSnapshot(async()=>({
-  snapshot:compilerSnapshot,changedIds:null,sourceRevision:'1'.repeat(64),priorSourceRevision:null,
+  snapshot:compilerSnapshot,selectionThrough:compilerSnapshot.replace('Z','000Z'),changedIds:null,sourceRevision:'1'.repeat(64),priorSourceRevision:null,
   sequence:1,invalidateRetained:false,policyDigest:'2'.repeat(64),
  }));
  const readerHistory=[];
@@ -205,4 +206,5 @@ try{
  assert.equal(watchStories(publishedStop,Date.parse(event.endTime))[0].breaking,null);
  console.log('PASS: completed publication, bounded pagination, dense held backlog, snapshot and privacy, category and publisher balance.');
  await checkBriefingListingJournal(p);
+ await checkBriefingListingPrecision(p);
 }finally{await d.query('ROLLBACK');d.release();await p.end();delete (globalThis as any).newsPool;}

@@ -3,6 +3,8 @@ import type {PoolClient} from 'pg';
 import {briefingListingBounds,type BriefingListingCut} from './briefing-listing-compiler';
 import {briefingListingUrl} from './news-briefing-listing.mjs';
 import {canonical} from './news-publication-authority.mjs';
+import {briefingListingClock,exactBriefingClock} from './briefing-listing-clock';
+import type {BriefingListingEvidence} from './briefing-listing-pending';
 
 const journalLimit=4096;
 const cutLimit=128;
@@ -25,7 +27,7 @@ type Db=Pick<PoolClient,'query'>;
 type Transaction=<T>(fn:(db:PoolClient)=>Promise<T>)=>Promise<T>;
 type Mutation={operationId:string;intentDigest:string;affectedIds:readonly string[]};
 // A caller can consume this only as a compiler checkpoint, not a read authority.
-type CompilerBase={position:number;sourceRevision:string;sequence:number;policyDigest:string};
+type CompilerBase={position:number;sourceRevision:string;sequence:number;policyDigest:string;selectionThrough:string};
 
 // Deliberately separate from lib/db schema and every application startup path.
 export const briefingListingJournalFixtureSchema=`
@@ -99,7 +101,8 @@ function follows(row:State,plan:Plan){
 export async function readBriefingListingCut(db:Db,base:CompilerBase|null,policyDigest:string){
  if(!match(sha,policyDigest))throw unavailable();
  const row=await state(db);
- const {snapshot}=(await db.query<{snapshot:Date}>('SELECT transaction_timestamp() AS snapshot')).rows[0];
+ if(base&&!exactBriefingClock(base.selectionThrough))throw unavailable();
+ const clock=await briefingListingClock(db,base?.selectionThrough??null,briefingListingBounds.changes);
  let changedIds:string[]|null=null,invalidateRetained=false;
  if(base){
   if(!match(sha,base.sourceRevision)||!positive(base.sequence)||
@@ -108,23 +111,36 @@ export async function readBriefingListingCut(db:Db,base:CompilerBase|null,policy
   const prior=base.position===0?row.origin_revision:(await db.query<Marker>(
    'SELECT source_revision FROM news_briefing_listing_mutations WHERE position=$1',[base.position])).rows[0]?.source_revision;
   if(prior!==base.sourceRevision)throw unavailable();
-  if(base.position===row.position){
-   if(row.source_revision!==prior)throw unavailable();
-   return null;
-  }
+  if(base.position===row.position&&row.source_revision!==prior)throw unavailable();
+  if(base.position===row.position&&!clock.ids.length)return null;
   if(row.position-base.position>cutLimit)throw Error('Briefing listing cut exceeds journal bounds');
   const changes=(await db.query<Marker>(`SELECT position,source_revision,affected_ids,closes_approval
    FROM news_briefing_listing_mutations WHERE position>$1 AND position<=$2 ORDER BY position LIMIT $3`,
    [base.position,row.position,cutLimit])).rows;
   if(changes.length!==row.position-base.position||changes.some((change,index)=>change.position!==base.position+index+1)||
-     changes.at(-1)?.source_revision!==row.source_revision)throw unavailable();
-  changedIds=[...new Set(changes.flatMap(change=>change.affected_ids))].sort();
+     (changes.at(-1)?.source_revision??prior)!==row.source_revision)throw unavailable();
+  changedIds=[...new Set([...clock.ids,...changes.flatMap(change=>change.affected_ids)])].sort();
   if(changedIds.length>briefingListingBounds.changes||!changedIds.every(id=>match(sha,id)))throw unavailable();
   invalidateRetained=changes.some(change=>change.closes_approval);
  }
- const cut:BriefingListingCut={snapshot:snapshot.toISOString(),sequence:(base?.sequence??0)+1,
+ const cut:BriefingListingCut={snapshot:clock.snapshot,selectionThrough:clock.through,sequence:(base?.sequence??0)+1,
   sourceRevision:row.source_revision,priorSourceRevision:base?.sourceRevision??null,changedIds,policyDigest,invalidateRetained};
- return {position:row.position,cut};
+ return {position:row.position,cut,nextBoundary:clock.next};
+}
+
+// Performed by the trusted pending-release verifier on one repeatable-read
+// source snapshot. It does not certify external custody or a synchronized clock.
+export async function verifyBriefingListingCut(db:Db,evidence:BriefingListingEvidence,plan:Plan){
+ const current=await state(db);
+ if(current.position!==evidence.sourcePosition||current.source_revision!==evidence.sourceRevision||
+    current.installed.sourceRevision!==evidence.sourceRevision)return false;
+ const installed=head(current.installed.heads);
+ const target=head(plan.heads);
+ if(installed.incarnation!==target.incarnation||
+    (installed.generation!==plan.expectedGeneration&&
+     (current.installed.operationId!==plan.operationId||!equal(current.installed.heads,plan.heads))))return false;
+ const clock=await briefingListingClock(db,evidence.selectionThrough,briefingListingBounds.changes);
+ return clock.ids.length===0&&clock.next===evidence.nextBoundary;
 }
 
 // readPending is an authenticated linearizable read from the same independent

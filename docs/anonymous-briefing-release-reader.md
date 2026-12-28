@@ -351,8 +351,35 @@ retention. Content-changing archive recovery remains an operator operation
 behind the independent fence. An older restore cannot recreate a trusted
 origin by inference or advance a newer independent serving generation.
 
-No production writer is connected to these adapters. The full compiler path
-also needs an exact SQL cutoff alongside its millisecond public snapshot,
-including deferred eligibility at the time boundary. A stored writer receipt
-or passing disposable test does not establish a production mirror, independent
-pending-plan authority, or approval to restore and serve old bytes.
+No production writer is connected to these adapters.
+
+### Exact selection and pending release recovery
+
+The dormant compiler uses the PostgreSQL transaction's UTC microsecond
+timestamp for eligibility, ordering and the source checkpoint. The exposed
+snapshot keeps the existing millisecond ceiling. Crossing a stored eligibility
+time can produce an incremental cut under the same journal revision, even when
+the public timestamp stays the same. A replacement retires the preceding
+view. The planner also records the next known boundary and stops if the
+crossed changes exceed its bound or translation provenance is missing.
+No scheduled activity is added. Before binding a real source, qualify the
+clock query with realistic indexes and historical data, and enroll all source
+writers that can change membership or the next boundary.
+
+The pending adapter stores the exact operation, source position and cutoff,
+manifest and artifact together on the independent fence before installation.
+A restart recovers that record and requires a fresh exact source check plus
+complete byte readback at both custodians. A source receipt can prevent
+replaying the install after a lost acknowledgment. It does not open the fence
+by itself. The final compare-and-swap conditions atomically on the store
+revision and the store's own half-open time window. A read at or after the
+boundary is unavailable even with the previous artifact in cache. A window
+that closes before the public millisecond activation cannot be installed.
+Use the persisted exact operation ID throughout; a replacement restore must
+first invalidate the independent revision and keep serving closed.
+
+This requires a production store with fresh authoritative time and atomic
+deadline-checked CAS, bounded clock skew between that store and PostgreSQL,
+an authenticated source observation under the same policy and incarnation,
+and verified genuinely independent readback. A disposable check does not
+grant any of those bindings or approve serving a restored snapshot.

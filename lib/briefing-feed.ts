@@ -5,6 +5,7 @@ import {englishSourceIds,firstDraftSql,noBriefingReviewRequiredSql} from './brie
 import {eligibleForWatch} from './watch-desk';
 import {briefingTranslationInput,publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
 import type {BriefingListingCut} from './briefing-listing-compiler';
+import {exactBriefingClock,publicBriefingClock} from './briefing-listing-clock';
 // A post appears once. Prefer the current document, including an editorial hold.
 // If only immutable history survives, use the latest archived version of that post.
 // For the live wire, publication begins when the last required editorial gate opens.
@@ -194,11 +195,14 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
 // Only the dormant compiler uses this entry point. readCut must observe the
 // complete source mutation journal on the same connection as the reader.
 export async function readBriefingListingSnapshot(readCut:(db:ReaderDb)=>Promise<BriefingListingCut>){
- const {briefingListingBounds}=await import('./briefing-listing-compiler');
- return publicReaderSnapshot(async db=>{
-  const cut=structuredClone(await readCut(db));
-  const {snapshot,changedIds}=cut;
-  if(new Date(snapshot).toISOString()!==snapshot)throw Error('Invalid briefing listing snapshot');
+ return publicReaderSnapshot(async db=>readBriefingListingCutEntries(db,await readCut(db)));
+}
+
+export async function readBriefingListingCutEntries(db:ReaderDb,sourceCut:BriefingListingCut){
+  const {briefingListingBounds}=await import('./briefing-listing-compiler');
+  const cut=structuredClone(sourceCut);
+  const {snapshot,selectionThrough,changedIds}=cut;
+  if(!exactBriefingClock(selectionThrough)||publicBriefingClock(selectionThrough)!==snapshot)throw Error('Invalid briefing listing snapshot');
   if(changedIds!==null){
    if(changedIds.length>briefingListingBounds.changes||new Set(changedIds).size!==changedIds.length||
       !changedIds.every(briefingItemId))throw Error('Invalid briefing listing changes');
@@ -206,7 +210,7 @@ export async function readBriefingListingSnapshot(readCut:(db:ReaderDb)=>Promise
    const rows=(await db.query(historyQuery(false,true)+`
     SELECT *,${stampSql} AS briefing_published_at FROM history
     WHERE translation_ready AND publication_time<=$1 ORDER BY publication_time DESC,id DESC`,
-    [snapshot,changedIds,englishSourceIds])).rows;
+    [selectionThrough,changedIds,englishSourceIds])).rows;
    return {cut,entries:await publishedBriefingEntries(rows,db)};
   }
 
@@ -216,7 +220,7 @@ export async function readBriefingListingSnapshot(readCut:(db:ReaderDb)=>Promise
   const budget={remaining:briefingListingBounds.scannedRows};
   let before:string|null=null;
   do{
-   const page=await readBatch(db,before,null,snapshot,'reader',undefined,budget);
+   const page=await readBatch(db,before,null,selectionThrough,'reader',undefined,budget);
    await db.query('CLOSE reader_window');
    entries.push(...page.entries);
    if(entries.length>briefingListingBounds.rows||
@@ -224,7 +228,6 @@ export async function readBriefingListingSnapshot(readCut:(db:ReaderDb)=>Promise
    before=page.next;
   }while(before);
   return {cut,entries};
- });
 }
 
 

@@ -1,5 +1,6 @@
 import {briefingCursor,briefingItemId,parseBriefingCursor} from './briefing-cursor';
 import {briefingPath} from './briefing-links';
+import {exactBriefingClock,publicBriefingClock} from './briefing-listing-clock';
 import {approvedBriefingListingDisplay} from './briefing-release-reader';
 import {briefingListingUrl,listingContinuation} from './news-briefing-listing.mjs';
 import {canonical,describeFile,digest,publicationRoute} from './news-publication-authority.mjs';
@@ -16,7 +17,7 @@ type RegistryEntry={id:string;snapshot:string;first:FileRef;directory:FileRef|nu
 type View={registry:RegistryEntry;files:FileRef[]};
 type State={cut:BriefingListingCut;entries:Map<string,Entry>;views:View[];artifact:FileRef};
 export type BriefingListingCut={
- sourceRevision:string;priorSourceRevision:string|null;sequence:number;policyDigest:string;snapshot:string;
+ sourceRevision:string;priorSourceRevision:string|null;sequence:number;policyDigest:string;snapshot:string;selectionThrough:string;
  // A formerly public decision closed during this cut, even if reapproved before the snapshot.
  invalidateRetained:boolean;
  // null is a complete bootstrap; a delta must include every ID affected by this cut.
@@ -64,11 +65,13 @@ function project(raw:unknown){
 // No artifact becomes current here and nothing opens a database or network connection.
 export async function compileBriefingListing(snapshot:SourceSnapshot,render:Renderer,prior?:State){
  const cut=structuredClone(snapshot.cut);
- if(!sha(cut.sourceRevision)||!sha(cut.policyDigest)||cut.sourceRevision===cut.priorSourceRevision||
+ if(!sha(cut.sourceRevision)||!sha(cut.policyDigest)||!exactBriefingClock(cut.selectionThrough)||
     typeof cut.invalidateRetained!=='boolean'||
-    !Number.isSafeInteger(cut.sequence)||cut.sequence<1||new Date(cut.snapshot).toISOString()!==cut.snapshot||
+    !Number.isSafeInteger(cut.sequence)||cut.sequence<1||publicBriefingClock(cut.selectionThrough)!==cut.snapshot||
     (prior ? cut.priorSourceRevision!==prior.cut.sourceRevision||cut.sequence!==prior.cut.sequence+1||
-     cut.snapshot<prior.cut.snapshot : cut.priorSourceRevision!==null||cut.changedIds!==null)||
+     cut.selectionThrough<prior.cut.selectionThrough : cut.priorSourceRevision!==null||cut.changedIds!==null)||
+    (prior&&cut.sourceRevision===prior.cut.sourceRevision&&
+     (cut.selectionThrough<=prior.cut.selectionThrough||!cut.changedIds?.length))||
     (prior&&cut.changedIds!==null&&cut.policyDigest!==prior.cut.policyDigest))
   throw Error('Stale or incomplete briefing listing cut');
  if((cut.changedIds!==null&&(cut.changedIds.length>briefingListingBounds.changes||
@@ -99,7 +102,7 @@ export async function compileBriefingListing(snapshot:SourceSnapshot,render:Rend
   const display=project(raw),{id,cid,briefing_published_at,document}=display;
   displayReads++;
   if(seen.has(id)||(cut.changedIds!==null&&!readIds.has(id))||
-      briefing_published_at>cut.snapshot.replace('Z','000Z'))throw Error('Unexpected briefing in source cut');
+      briefing_published_at>cut.selectionThrough)throw Error('Unexpected briefing in source cut');
   seen.add(id);
   const displayDigest=await digest(jsonBytes(display));
   const old=prior?.entries.get(id);
@@ -129,7 +132,7 @@ export async function compileBriefingListing(snapshot:SourceSnapshot,render:Rend
    const left=briefingCursor(a.row),right=briefingCursor(b.row);
    return left===right?0:left>right?-1:1;
   });
-  const listing=stableId(await digest(jsonBytes(['briefing-listing-v1',cut.sourceRevision,cut.sequence,cut.policyDigest,cut.snapshot])));
+  const listing=stableId(await digest(jsonBytes(['briefing-listing-v1',cut.sourceRevision,cut.sequence,cut.policyDigest,cut.selectionThrough])));
   const files=new Map<string,FileRef>();
   const record=(ref:FileRef)=>{files.set(ref.cid,ref);return ref;};
   type IndexEntry={through:string;file:FileRef};

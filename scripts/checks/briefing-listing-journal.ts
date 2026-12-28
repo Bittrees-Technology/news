@@ -94,7 +94,7 @@ export async function checkBriefingListingJournal(pool:Pool){
    'SELECT task,artifact_id,category,note,reviewed_at FROM quality_reviews ORDER BY task')).rows);
   const original=await approvalRows();
   const baseline=(await transaction(db=>readBriefingListingCut(db,null,policyDigest),true))!;
-  const base={position:baseline.position,sourceRevision:baseline.cut.sourceRevision,sequence:baseline.cut.sequence,policyDigest};
+  const base={position:baseline.position,sourceRevision:baseline.cut.sourceRevision,sequence:baseline.cut.sequence,selectionThrough:baseline.cut.selectionThrough,policyDigest};
   assert.equal(base.position,0);
   assert.equal(await transaction(db=>readBriefingListingCut(db,base,policyDigest),true),null);
 
@@ -358,8 +358,8 @@ export async function checkBriefingListingJournal(pool:Pool){
 
   const stale={...source,id:ids(1002),date_basis:'provider_revision',released_at:fixed};
   await transaction(async db=>{
-   await db.query(`INSERT INTO items(id,source_id,topic,kind,title,url,excerpt,published_at,date_basis,released_at)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'provider_revision',$8)`,
+   await db.query(`INSERT INTO items(id,source_id,topic,kind,title,url,excerpt,published_at,date_basis,released_at,fetched_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'provider_revision',$8,$8)`,
     [stale.id,stale.source_id,stale.topic,stale.kind,stale.title,stale.url,stale.excerpt,fixed]);
   });
   const revised={...source,source_context:'A publisher corrected the underlying evidence.'};
