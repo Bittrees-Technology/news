@@ -19,8 +19,42 @@ export async function writeReading(signed:boolean,id:string,field:'saved'|'is_re
   try{localStorage.setItem('tbn-reading-change',String(Date.now())+Math.random());}catch{}
   window.dispatchEvent(new Event('news-reading'));
 }
-export function watchReading(refresh:()=>void){
-  const storage=(event:StorageEvent)=>{if(event.key==='bittrees-news-reading'||event.key==='tbn-reading-change')refresh();};
-  window.addEventListener('news-reading',refresh);window.addEventListener('storage',storage);window.addEventListener('focus',refresh);window.addEventListener('pageshow',refresh);
-  return()=>{window.removeEventListener('news-reading',refresh);window.removeEventListener('storage',storage);window.removeEventListener('focus',refresh);window.removeEventListener('pageshow',refresh);};
+export function watchReading(refresh:()=>void,{deferHiddenStorage=false}={}){
+  let pendingStorage=false;
+  let resumeFrame:number|undefined;
+  const refreshNow=()=>{
+    if(resumeFrame!==undefined)window.cancelAnimationFrame(resumeFrame);
+    resumeFrame=undefined;
+    pendingStorage=false;
+    refresh();
+  };
+  const storage=(event:StorageEvent)=>{
+    if(event.key!=='bittrees-news-reading'&&event.key!=='tbn-reading-change')return;
+    if(deferHiddenStorage&&document.hidden){
+      pendingStorage=true;
+      return;
+    }
+    refreshNow();
+  };
+  const resume=()=>{
+    if(document.hidden||!pendingStorage||resumeFrame!==undefined)return;
+    // Allow the existing focus handler to consume the refresh in the same frame.
+    resumeFrame=window.requestAnimationFrame(()=>{
+      resumeFrame=undefined;
+      if(!document.hidden&&pendingStorage)refreshNow();
+    });
+  };
+  window.addEventListener('news-reading',refreshNow);
+  window.addEventListener('storage',storage);
+  window.addEventListener('focus',refreshNow);
+  window.addEventListener('pageshow',refreshNow);
+  if(deferHiddenStorage)document.addEventListener('visibilitychange',resume);
+  return()=>{
+    if(resumeFrame!==undefined)window.cancelAnimationFrame(resumeFrame);
+    window.removeEventListener('news-reading',refreshNow);
+    window.removeEventListener('storage',storage);
+    window.removeEventListener('focus',refreshNow);
+    window.removeEventListener('pageshow',refreshNow);
+    if(deferHiddenStorage)document.removeEventListener('visibilitychange',resume);
+  };
 }

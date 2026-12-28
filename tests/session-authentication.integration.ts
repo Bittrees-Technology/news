@@ -6,6 +6,7 @@ import {pool,schema} from '../lib/db';
 import {startChallenge,verifyChallenge,currentAccount,currentAuthentication,hash} from '../lib/auth';
 import {sharedSignIn} from '../lib/sso';import {roleForAccount} from '../lib/roles';
 import {ecosystemDecisionMessage} from '../shared/ecosystem-authority.mjs';
+import {api} from '../lib/api';
 const origin='http://127.0.0.1:3070',issuer='https://roles.test',keys=generateKeyPairSync('ed25519'),source=generateKeyPairSync('ed25519');
 let sharedIdentity='',sharedTime=0;const requests:any[]=[];
 const emailSenders: string[] = [];
@@ -119,4 +120,25 @@ test('public daily email verification activates delivery atomically without issu
   assert.equal((await pool().query("SELECT count(*)::int n FROM news_subscriptions s JOIN destinations d ON d.id=s.destination_id WHERE d.value=$1",[email])).rows[0].n,1);
   assert.equal(Number((await pool().query('SELECT count(*) n FROM sessions')).rows[0].n),count);
  }finally{if(old===undefined)delete process.env.RESEND_API_KEY;else process.env.RESEND_API_KEY=old;}
+});
+
+test('public session response is no-store and respects live native role and revocation',async()=>{
+ const signin=await wallet();
+ const session=()=>api(request(signin.cookies,'/api/session'));
+ const guest=await api(request('','/api/session'));
+ assert.equal(guest.headers.get('cache-control'),'no-store');
+ assert.equal((await guest.json()).account,null);
+ const initial=await session();
+ assert.equal(initial.headers.get('cache-control'),'no-store');
+ assert.equal((await initial.json()).account.role,'super_admin');
+ const sid=hash(signin.r.cookie.split('=')[1].split(';')[0]);
+ await pool().query('UPDATE sessions SET active_role=$1 WHERE hash=$2',['member',sid]);
+ assert.equal((await (await session()).json()).account.role,'member');
+ await pool().query("UPDATE sessions SET expires_at=now()-interval '1 second' WHERE hash=$1",[sid]);
+ const expired=await session();
+ assert.equal(expired.headers.get('cache-control'),'no-store');
+ assert.equal((await expired.json()).account,null);
+ const reading=await api(request(signin.cookies,'/api/reading'));
+ assert.equal(reading.status,401);
+ assert.equal(reading.headers.get('cache-control'),'no-store');
 });
