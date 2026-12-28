@@ -3,6 +3,7 @@ import type {PoolClient} from 'pg';
 import {briefingListingBounds,type BriefingListingCut} from './briefing-listing-compiler';
 import {briefingListingUrl} from './news-briefing-listing.mjs';
 import {canonical} from './news-publication-authority.mjs';
+import {claimTranslation} from './translation';
 import {briefingListingClock,exactBriefingClock} from './briefing-listing-clock';
 import type {BriefingListingEvidence} from './briefing-listing-pending';
 
@@ -33,7 +34,13 @@ type CompilerBase={position:number;sourceRevision:string;sequence:number;policyD
 export const briefingListingJournalFixtureSchema=`
  CREATE TABLE news_briefing_translation_origins (
   translation_key text PRIMARY KEY REFERENCES translations(key) ON DELETE CASCADE,
-  item_id text NOT NULL REFERENCES items(id) ON DELETE CASCADE
+  item_id text NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  recovered_evidence text CHECK (recovered_evidence ~ '^[0-9a-f]{64}$')
+ );
+ CREATE TABLE news_briefing_listing_idle_turns (
+  operation_id uuid PRIMARY KEY,
+  prior_turn bigint NOT NULL CHECK (prior_turn>=0),
+  resulting_turn bigint NOT NULL CHECK (resulting_turn=prior_turn+1)
  );
  CREATE TABLE news_briefing_listing_source (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
@@ -171,6 +178,36 @@ export function createBriefingListingJournal({transaction,readPending}:{
   return row;
  }
  return {
+  // An empty scheduler turn is only administrative when the real SQL
+  // finds no claim and no expiries. Otherwise its entire transaction rolls
+  // back and the caller must plan the exact affected IDs behind the fence.
+  idleTranslationTurn(operationId:string,priorTurn:string,signal:AbortSignal){
+   if(!match(uuid,operationId)||!/^\d{1,15}$/.test(priorTurn)||BigInt(priorTurn)>=999999999999999n||
+     BigInt(priorTurn).toString()!==priorTurn)throw unavailable();
+   return transaction(async db=>{
+    const row=await guardedState(db,signal);
+    if(row.source_revision!==row.installed.sourceRevision)throw unavailable();
+    const previous=(await db.query<{prior:string;result:string}>(`SELECT prior_turn::text AS prior,resulting_turn::text AS result
+     FROM news_briefing_listing_idle_turns WHERE operation_id=$1`,[operationId])).rows[0];
+    const expected=(BigInt(priorTurn)+1n).toString();
+    if(previous){
+     if(previous.prior!==priorTurn||previous.result!==expected)throw unavailable();
+     return {turn:expected,replayed:true};
+    }
+    const current=(await db.query<{turn:string}>(`SELECT coalesce(data->>'claims','0') AS turn FROM worker_state
+     WHERE id='scheduler-translation' FOR UPDATE`)).rows[0]?.turn??'0';
+    if(current!==priorTurn)throw unavailable();
+    const count=(await db.query<{count:number}>('SELECT count(*)::int AS count FROM news_briefing_listing_idle_turns')).rows[0].count;
+    if(count>=journalLimit)throw Error('Translation idle receipt capacity exhausted');
+    await claimTranslation(fn=>fn(db),{expiredKeys:[],claimedKey:null});
+    const result=(await db.query<{turn:string}>(`SELECT data->>'claims' AS turn FROM worker_state WHERE id='scheduler-translation'`)).rows[0];
+    if(result?.turn!==expected)throw unavailable();
+    signal.throwIfAborted();
+    await db.query(`INSERT INTO news_briefing_listing_idle_turns(operation_id,prior_turn,resulting_turn) VALUES($1,$2,$3)`,
+     [operationId,priorTurn,expected]);
+    return {turn:expected,replayed:false};
+   });
+  },
   // All candidate mutations conservatively close authority before SQL starts.
   // The trusted callback uses this connection only and has no external effects.
   mutate(input:Mutation,mutateSource:(db:PoolClient)=>Promise<unknown>,signal:AbortSignal){

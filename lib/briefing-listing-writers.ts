@@ -3,10 +3,12 @@ import type {PoolClient} from 'pg';
 import type {Item} from './model';
 import {briefingItemId} from './briefing-cursor';
 import {briefingListingBounds} from './briefing-listing-compiler';
-import {requireListingTranslationOrigin} from './briefing-listing-translation-origin';
+import {enqueueListingEditionTranslations,enrollLegacyListingTranslation,readLegacyTranslationEvidence,requireListingTranslationOrigin,type ReadOriginalTranslationEnqueues} from './briefing-listing-translation-origin';
 import {isSourcePassage} from './grounding';
 import {sourceEvidence} from './source-evidence';
-import {writePublicEditorSummary} from './editor-worker';
+import {editorResultSchema,saveEditorResult,writePublicEditorSummary} from './editor-worker';
+import {writeFallbackEdition} from './publish';
+import {exactBriefingClock} from './briefing-listing-clock';
 import {publicJob} from './job-contract';
 import {storeItems} from './collect';
 import {saveStory,saveStoryCid} from './story-documents';
@@ -25,6 +27,13 @@ function writer(operationId:string,kind:string,affectedIds:string[],intent:unkno
  if(bytes.length>1024*1024)throw Error('Briefing writer intent exceeds capacity');
  const intentDigest=createHash('sha256').update(bytes).digest('hex');
  return {mutation:{operationId,intentDigest,affectedIds},apply};
+}
+
+export async function prepareLegacyListingTranslation(operationId:string,key:string,
+ readOriginal:ReadOriginalTranslationEnqueues,signal:AbortSignal){
+ const receipt=await readLegacyTranslationEvidence(key,readOriginal,signal);
+ return writer(operationId,'legacy-translation-origin',itemIds([receipt.itemId]),receipt,
+  db=>enrollLegacyListingTranslation(db,receipt));
 }
 
 export async function prepareListingTranslation(db:PoolClient,operationId:string,input:unknown){
@@ -102,6 +111,60 @@ export function prepareListingSummary(operationId:string,input:{id:string;source
   if(!isSourcePassage(summary.summary,item.excerpt||item.title))throw Error('Summary must be an exact source passage');
   if(await writePublicEditorSummary(db,summary.id,summary.summary,'extractive')!==1)
    throw Error('Public summary changed before commit');
+ });
+}
+
+async function settleEditionInputs(db:PoolClient,selected:Item[],podcasts:Item[],affectedIds:string[]){
+ const items=[...selected,...podcasts];
+ if(canonical(itemIds(items.map(item=>item.id)))!==canonical(affectedIds))throw Error('Edition affected IDs changed before commit');
+ for(const item of items.sort((a,b)=>a.id.localeCompare(b.id))){
+  await lockPublicEvidence(db,item.id,sourceEvidence(item).revision);
+ }
+ for(const item of selected){
+  if(!item.summary)continue;
+  if(item.summary_kind==='generated'||!isSourcePassage(item.summary,item.excerpt||item.title))
+   throw Error('Edition summary must be an exact source passage');
+  if(await writePublicEditorSummary(db,item.id,item.summary,item.summary_kind)!==1)
+   throw Error('Edition source changed before commit');
+ }
+ await enqueueListingEditionTranslations(db,items);
+}
+
+async function editorAttempt(db:PoolClient,id:string,claimedAt:string){
+ if(!exactBriefingClock(claimedAt))throw Error('Missing exact editor claim');
+ const job=(await db.query<{payload:{items:Item[];podcasts:Item[]}}>(`SELECT payload FROM editor_jobs
+  WHERE id=$1 AND status='working' AND claimed_at=$2 AND claimed_at>now()-interval '25 minutes' FOR UPDATE`,
+  [id,claimedAt])).rows[0];
+ if(!job)throw Error('Editor claim changed before commit');
+ return job.payload;
+}
+
+export async function prepareListingEditorResult(db:PoolClient,operationId:string,input:unknown,claimedAt:string){
+ const result=editorResultSchema.parse(input);
+ const job=await editorAttempt(db,result.id,claimedAt);
+ if(result.stories.some(story=>!job.items.some(item=>item.id===story.id)))throw Error('Unknown editor source');
+ const affectedIds=itemIds([...result.stories.map(story=>story.id),...job.podcasts.map(item=>item.id)]);
+ const original=canonical(job);
+ return writer(operationId,'editor-result-with-enqueue',affectedIds,{result,claimedAt,job},async connection=>{
+  if(canonical(await editorAttempt(connection,result.id,claimedAt))!==original)throw Error('Editor input changed before commit');
+  await saveEditorResult(result,fn=>fn(connection),(db,selected,pods)=>settleEditionInputs(db,selected,pods,affectedIds));
+ });
+}
+
+export function prepareListingFallbackEdition(operationId:string,input:{
+ slot:Parameters<typeof writeFallbackEdition>[1];result:Parameters<typeof writeFallbackEdition>[2];
+ pods:Parameters<typeof writeFallbackEdition>[3];stats:Parameters<typeof writeFallbackEdition>[4];startedAt:string;
+}){
+ const {slot,result,pods,stats,startedAt}=structuredClone(input);
+ if(!exactBriefingClock(startedAt)||!result.items.length||result.mode!=='publisher excerpts'||
+    slot.id!==slot.at.toISOString().slice(0,16))throw Error('Invalid publisher-excerpt edition plan');
+ const affectedIds=itemIds([...result.items,...pods].map(item=>item.id));
+ return writer(operationId,'fallback-edition-with-enqueue',affectedIds,input,async db=>{
+  const job=await db.query(`SELECT 1 FROM jobs WHERE id=$1 AND status='running' AND started_at=$2
+   AND started_at>now()-interval '10 minutes' FOR UPDATE`,['prepare:'+slot.id,startedAt]);
+  if(job.rowCount!==1)throw Error('Fallback edition attempt changed before commit');
+  await settleEditionInputs(db,result.items,pods,affectedIds);
+  await writeFallbackEdition(db,slot,result,pods,stats,true);
  });
 }
 

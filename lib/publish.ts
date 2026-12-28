@@ -73,24 +73,7 @@ export async function prepare(now = new Date()) {
           "UPDATE items SET summary=$2,summary_kind=$3 WHERE id=$1",
           [i.id, i.summary, i.summary_kind],
         );
-    await pool().query(
-      "INSERT INTO editions(id,publish_at,brief,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING",
-      [
-        slot.id,
-        slot.at,
-        result.brief,
-        JSON.stringify({
-          items: [...result.items, ...pods],
-          mode: result.mode,
-          feedsOk: stats.ok,
-          feedsFailed: stats.failed,
-        }),
-      ],
-    );
-    await pool().query(
-      "UPDATE jobs SET status='done',finished_at=now(),detail=$2 WHERE id=$1",
-      ["prepare:" + slot.id, JSON.stringify(stats)],
-    );
+    await writeFallbackEdition(pool(),slot,result,pods,stats);
     return { id: slot.id, ...stats, mode: result.mode };
   } catch (e) {
     await pool().query(
@@ -105,6 +88,31 @@ export async function prepare(now = new Date()) {
     throw e;
   }
 }
+// The fallback result and terminal job status can use the caller's existing
+// connection. No ranking, provider calls or publication happen here.
+export async function writeFallbackEdition(db:Pick<ReturnType<typeof pool>,'query'>,
+ slot:ReturnType<typeof slotFor>,result:Awaited<ReturnType<typeof edit>>,pods:Item[],stats:{ok:number;failed:number},requireInsert=false){
+    const edition=await db.query(
+      "INSERT INTO editions(id,publish_at,brief,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id",
+      [
+        slot.id,
+        slot.at,
+        result.brief,
+        JSON.stringify({
+          items: [...result.items, ...pods],
+          mode: result.mode,
+          feedsOk: stats.ok,
+          feedsFailed: stats.failed,
+        }),
+      ],
+    );
+    if(requireInsert&&edition.rowCount!==1)throw Error('Fallback edition already exists');
+    await db.query(
+      "UPDATE jobs SET status='done',finished_at=now(),detail=$2 WHERE id=$1",
+      ["prepare:" + slot.id, JSON.stringify(stats)],
+    );
+}
+
 export async function publish() {
   return tx(async (d) => {
     const r = await d.query(

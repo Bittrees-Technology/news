@@ -81,12 +81,12 @@ export async function withTranslations(items: Item[]): Promise<Item[]> {
     return items;
   }
 }
-async function attachTranslations(items: Item[]): Promise<Item[]> {
+export async function selectPublicTranslationInputs(items:Item[],db?:Pick<import('pg').Pool,'query'>){
   // The public editorial worker only receives public-source text, never private curation or account data.
   const candidates = items.filter((i) => !i.owner_id && i.id !== prostStoryId && !sourceIsEnglish(i));
-  if (!candidates.length) return items.map(knownEnglish);
+  if (!candidates.length) return {candidates,publicItems:[],byId:new Map<string,Item>()};
   const originals = (
-    await pool().query(
+    await (db??pool()).query(
       `SELECT ${rankingColumns} FROM items WHERE id=ANY($1::text[]) AND owner_id IS NULL`,
       [candidates.map((i) => i.id)],
     )
@@ -103,6 +103,11 @@ async function attachTranslations(items: Item[]): Promise<Item[]> {
         isSourcePassage(text, original.excerpt || original.title))
     );
   });
+  return {candidates,publicItems,byId};
+}
+async function attachTranslations(items: Item[]): Promise<Item[]> {
+  const {candidates,publicItems,byId}=await selectPublicTranslationInputs(items);
+  if(!candidates.length)return items.map(knownEnglish);
   if (!publicItems.length) return items;
   const keys = publicItems.map(translationKey);
   const rows = await translationStatus(keys);
@@ -132,11 +137,11 @@ function knownEnglish(i: Item): Item {
 }
 export function enqueuePublicTranslations(db:Pick<import('pg').Pool,'query'>,jobs:readonly {
  key:string;payload:{title:string;summary:string};priority:number;item_published_at:string|Date;
-}[]){
- return db.query(`INSERT INTO translations(key,payload,priority,item_published_at) SELECT key,payload,priority,item_published_at
+}[],newOnly=false){
+ return db.query<{key:string}>(`INSERT INTO translations(key,payload,priority,item_published_at) SELECT key,payload,priority,item_published_at
   FROM jsonb_to_recordset($1::jsonb) AS x(key text,payload jsonb,priority numeric,item_published_at timestamptz)
-  ON CONFLICT(key) DO UPDATE SET priority=EXCLUDED.priority,item_published_at=EXCLUDED.item_published_at
-  WHERE (translations.priority,translations.item_published_at) IS DISTINCT FROM (EXCLUDED.priority,EXCLUDED.item_published_at)`,
+  ON CONFLICT(key) ${newOnly?'DO NOTHING RETURNING key':`DO UPDATE SET priority=EXCLUDED.priority,item_published_at=EXCLUDED.item_published_at
+  WHERE (translations.priority,translations.item_published_at) IS DISTINCT FROM (EXCLUDED.priority,EXCLUDED.item_published_at)`}`,
   [JSON.stringify(jobs)]);
 }
 

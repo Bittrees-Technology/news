@@ -8,7 +8,7 @@ import {translationKey,translationStatus} from '../../lib/translation';
 import {
  prepareListingClaim,prepareListingCollection,prepareListingDraft,prepareListingPin,prepareListingSummary,prepareListingTranslation,
 } from '../../lib/briefing-listing-writers';
-import {enqueueListingTranslation,requireListingTranslationOrigin} from '../../lib/briefing-listing-translation-origin';
+import {enqueueListingTranslation,enrollLegacyListingTranslation,requireListingTranslationOrigin,translationEnqueuePayloadDigest} from '../../lib/briefing-listing-translation-origin';
 import {briefingListingTranslationInput} from '../../lib/briefing-feed';
 import {inlineRelease} from '../../tests/briefing-release-fixture';
 import {sourceEvidence} from '../../lib/source-evidence';
@@ -253,11 +253,20 @@ export async function checkBriefingListingJournal(pool:Pool){
    return plan;
   }
   const previousLease=randomUUID(),expiredId=ids(1001);
-  const oldInput={key,lease:previousLease,language:'pt',title:translation.title,summary:'The government outlined a new measure.',model:'synthetic'};
+  const oldInput={key,lease:randomUUID(),language:'pt',title:translation.title,summary:'The government outlined a new measure.',model:'synthetic'};
   await assert.rejects(transaction(db=>prepareListingTranslation(db,randomUUID(),oldInput)),/Missing trusted/);
+  await assert.rejects(transaction(db=>enqueueListingTranslation(db,item)),/Missing trusted/);
+  const oldEnqueue=await transaction(async db=>{
+   const job=(await db.query(`UPDATE translations SET lease=$2 WHERE key=$1 RETURNING payload,
+    to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS queued_at`,[key,previousLease])).rows[0];
+   await recordClaim(db,publicJob('translation',key,job.payload,previousLease));
+   return {key,itemId:item,sourceRevision:sourceEvidence(source).revision,queuedAt:job.queued_at,
+    payloadDigest:translationEnqueuePayloadDigest(payload),lease:previousLease};
+  });
   beforeCommitFailure=true;
-  await assert.rejects(transaction(db=>enqueueListingTranslation(db,item)),/before commit/);
+  await assert.rejects(transaction(db=>enrollLegacyListingTranslation(db,oldEnqueue)),/before commit/);
   await assert.rejects(transaction(db=>prepareListingTranslation(db,randomUUID(),oldInput)),/Missing trusted/);
+  await transaction(db=>enrollLegacyListingTranslation(db,oldEnqueue));
   assert.equal(await transaction(db=>enqueueListingTranslation(db,item)),key);
   assert.equal(await transaction(db=>enqueueListingTranslation(db,item)),key);
   // A legacy job body with the right key but altered inputs cannot acquire or use provenance.

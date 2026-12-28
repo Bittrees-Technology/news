@@ -384,3 +384,50 @@ deadline-checked CAS, bounded clock skew between that store and PostgreSQL,
 an authenticated source observation under the same policy and incarnation,
 and verified genuinely independent readback. A disposable check does not
 grant any of those bindings or approve serving a restored snapshot.
+
+### Translation and edition enrollment
+
+Legacy origin recovery accepts one authenticated original enqueue receipt
+from a future reviewed archive adapter. The receipt must name the exact
+public item, source revision, translation key, queued time and immutable
+payload digest, and identify the claim used to link that historical job to
+the current row. The persisted claim must agree with the exact key, lease
+and payload. An absent, conflicting or stale receipt leaves the row held
+from enrollment. Re-enqueueing an old key cannot confer provenance.
+Enrollment records a digest only and does not change results or approve
+translations. The current checked-in enqueue and claim paths do not retain
+an independent original enqueue receipt. Synthetic archive evidence tests
+the protocol. There is no production evidence adapter or backfill.
+
+The candidate editor completion and publisher-excerpts fallback share the
+existing SQL for the issue and terminal job. The journal binds the exact
+attempt and source inputs, and one transaction writes summaries, compatible
+translation queue rows and their origins, issue, terminal status and
+journal receipt. Source edits, different attempt times and duplicate issues
+abort the candidate write. Jobs with no compatible current briefing,
+older unproven queue rows, generated fallback summaries, and an editor
+dispatch without independently bound attempt identity stay outside the
+candidate. Existing public controllers still use their original path.
+
+The candidate empty translation turn calls the same scheduler with no
+allowed expiries and no allowed claim, then stores a replay-safe receipt
+with its exact previous and resulting turn. It touches neither listing
+revision nor publication gate. An unexpected expiry or claim rolls back
+the turn and any job change. The existing oldest-work turn remains in the
+scheduler. The candidate stops at receipt capacity; production needs
+a bounded retention and restore protocol and an enrolled scheduler owner.
+
+| Callable writer | Candidate coverage and remaining enrollment |
+| --- | --- |
+| `api /jobs/collect`, `collect`, `storeItems` | Exact public upserts, evidence changes and briefing resets already have a dormant adapter. The subsequent pooled `withTranslations(recentPublicWork(...))` producer still needs routing. |
+| `api /editor/claim`, `claimEditor`; `api /editor/result`, `saveEditorResult` | Completion and compatible enqueue have the candidate above. Dispatch still needs an authenticated attempt identity and a handoff to the fenced transaction. |
+| `api /jobs/prepare`, `prepare`; `api /jobs/publish`, `publish` | Trusted publisher-excerpt finalization has the candidate above. The initial job claim, queued editor branch, model-generated fallback and edition publication remain outside it. |
+| `withTranslations` from RSS, delivery/dispatch, edition API, brief/paper APIs and newspaper selection | These call the pooled enqueue helper. Each producer still needs to stop per-reader writes or issue an independently approved publisher command. Named/private paper data stays out of the public listing. |
+| `api /editor/translation/claim`, `claimTranslation` | Nonempty claims and terminal expiry have a dormant affected-key adapter; exact no-work turns now have the receipt adapter. One owner must install and route both, plus separate non-listing translation jobs. |
+| `api /editor/translation/result`, `saveTranslation`; `api /staff/translation-reviews`, `reviewTranslation` | Settlement and review SQL are exercised under the journal. Both require trusted key provenance and authenticated live handlers. Read-only translation status does not enroll or settle work. |
+| Briefing worker claim, retry, draft/result and archive receipt; `saveStory`, `saveStoryCid` | Dormant draft and exact pin receipt adapters exist. Claim/retry are scheduler and lease writes; production needs coordinated routing and an independently verified pin, with no broadened publication. |
+| Staff briefing-semantic review, evidence, catalogue and manual correction paths | Exact review SQL and extractive summary are qualified in fixtures. Source policy changes, diagnostics/manual repairs and direct owner/publisher-field changes still require explicit fenced routing. |
+| Priority/tag maintenance, private curation, timing cleanup and archive/restore | Priority and claims can affect future work; tag/display mutations require enrollment. Owner-scoped curation stays outside public source. Timing-only cleanup has no content effect in the fixture. Actual archive import/restore requires fencing and verified reconciliation before replacing input. |
+
+No handler, scheduler, historical import, production fence or offsite
+mirror is activated by these additions.
