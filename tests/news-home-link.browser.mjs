@@ -276,9 +276,19 @@ async function writeBriefingsFixture() {
   `);
   await put('app/api/reading/route.js', `
     import { cookies } from 'next/headers';
-    import { track } from '../../../lib/briefings-fixture';
+    import { readFileSync } from 'node:fs';
+    import { fixtureEntries, track } from '../../../lib/briefings-fixture';
     export async function GET() {
-      return Response.json([], {headers: {'cache-control':'no-store'}});
+      if ((await cookies()).get('fixture-session')?.value !== 'signed')
+        return Response.json({error: 'Sign in'}, {status: 401});
+      const ids = new Set((await fixtureEntries()).map(item => item.id));
+      const rows = new Map();
+      for (const line of readFileSync('briefings-trace', 'utf8').trim().split('\\n').filter(Boolean)) {
+        const { name, id, field, value } = JSON.parse(line);
+        if (name !== 'reading write' || !ids.has(id)) continue;
+        rows.set(id, {...(rows.get(id) || {item_id: id, saved: false, is_read: false}), [field]: value});
+      }
+      return Response.json([...rows.values()], {headers: {'cache-control':'no-store'}});
     }
     export async function POST(request) {
       if ((await cookies()).get('fixture-session')?.value !== 'signed')
@@ -308,6 +318,7 @@ async function briefingsLane(mode) {
       return route.abort();
     });
     const page = await context.newPage();
+    page.setDefaultTimeout(7500);
     const seen = [];
     page.on('requestfinished', request => seen.push(request));
     const pathname = request => new URL(request.url()).pathname;
@@ -323,6 +334,7 @@ async function briefingsLane(mode) {
     if (mode === 'baseline') await waitUntil(() => linkCount() > 0, 'automatic Briefings Flight');
     await delay(1100);
     const backgroundRequests = linkCount();
+    console.log('Briefings speculative network', {mode, backgroundRequests});
     assert.equal(backgroundRequests > 0, mode === 'baseline');
     assert.equal((await briefingsTrace()).length, openingWrites, 'Speculative shell entered the publication or appearance port');
 
