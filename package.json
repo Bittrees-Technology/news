@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start --port 3070",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts && node --test tests/feed-wire-edge.test.mjs tests/feed-gateway.test.mjs",
+    "test": "tsx --test tests/*.test.ts && node --test tests/feed-wire-edge.test.mjs tests/feed-gateway.test.mjs tests/feed-semantic-origin.test.mjs",
     "migrate": "tsx --env-file=.env.local scripts/migrate.ts",
     "generate": "tsx --env-file=.env.local scripts/generate.ts"
   },

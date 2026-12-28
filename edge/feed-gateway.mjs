@@ -69,9 +69,4 @@ export function createFeedSemanticArchiveGateway(dependencies) {
   };
 }
 
-// A mounted origin must authenticate the external request before calling this
-// seam and must consume these params instead of the rewritten request query.
-export function legacySemanticArchiveParams(verifiedOriginalUrl) {
-  const route = selectSemanticArchiveRequest(verifiedOriginalUrl, { routesToSemanticOrigin: true });
-  return route.kind === 'legacy' ? new URL(verifiedOriginalUrl).searchParams : null;
-}
+export { legacySemanticArchiveParams } from '../lib/feed-semantic-origin.mjs';

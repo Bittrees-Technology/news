@@ -8,6 +8,8 @@ import {watchPage,watchSnapshot} from '@/lib/watch-snapshot';
 import {semanticCoverage,semanticMap} from '@/lib/semantic-map';
 import {watchRss} from '@/lib/watch-desk';
 import {servedFeedProbe} from '@/lib/served-feed-probe';
+import {feedSemanticOriginParams} from '@/lib/feed-semantic-origin.mjs';
+import {denyFeedRequest} from '@/edge/feed-wire.mjs';
 export const dynamic='force-dynamic';
 
 const archiveCoverage=unstable_cache(semanticCoverage,['watch-word-coverage-all-v3'],{revalidate:300});
@@ -22,7 +24,8 @@ export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}
   if(path==='sources.json')return Response.json(allSources.map(({id,name,retired})=>({id,name,retired:!!retired})),{headers:{'Cache-Control':'public, max-age=300'}});
   if(path!=='wire.json'&&path!=='rss.xml'&&path!=='history.json'&&path!=='semantic.json') return new Response('Not found',{status:404,headers:{'Cache-Control':'no-store'}});
   try {
-    const params=new URL(req.url).searchParams;
+    const params=path==='semantic.json'?await feedSemanticOriginParams(req):new URL(req.url).searchParams;
+    if(!params)return denyFeedRequest();
     const sourceId=params.get('source');
     if(sourceId!==null&&!allSources.some(s=>s.id===sourceId))return new Response('Unknown source',{status:404,headers:{'Cache-Control':'no-store'}});
     if(path==='semantic.json'){
