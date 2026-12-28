@@ -256,7 +256,8 @@ async function writeBriefingsFixture() {
       join(process.cwd(), 'briefings-trace'), JSON.stringify({name, ...data}) + '\\n');
     export async function fixtureEntries() {
       const lane = (await cookies()).get('fixture-lane')?.value;
-      const prefix = ({baseline:'a',candidate:'b','baseline-signed':'d','candidate-signed':'e'})[lane] || 'b';
+      const prefix = ({baseline:'a',candidate:'b','baseline-signed':'d','candidate-signed':'e',
+        'auth-0':'f','auth-1':'9'})[lane] || 'b';
       return Array.from({length: 6}, (_, i) => {
         const id = prefix.repeat(63) + i;
         return {id, title: 'Fixture briefing ' + (i + 1), url: 'https://sources.invalid/' + id,
@@ -635,7 +636,7 @@ async function authSessionLane(ui, missBroadcast) {
     const records = observedRequests(reader);
     await reader.goto(fixtureOrigin + '/briefings');
     const toolbar = reader.locator('.briefing-toolbar');
-    const save = toolbar.getByRole('button', {name: '☆ Save', exact: true});
+    const save = toolbar.getByRole('button', {name: /^(☆ Save|★ Saved)$/});
     const flag = toolbar.getByRole('button', {name: 'Flag for editorial review', exact: true});
     await toolbar.getByRole('button', {name: 'Mark as read & next'}).waitFor();
     const writer = await openPeer(context, reader, '/reader-shell-probe/candidate');
@@ -682,5 +683,6 @@ async function authSessionLane(ui, missBroadcast) {
     });
     assert.equal(denied, 401);
     assert(records.some(row => row.path === '/api/session' && row.status === 200));
+    console.log('Verified cross-tab auth', {missBroadcast, denied});
   } finally { await closeTabs(); }
 }
