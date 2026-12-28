@@ -31,7 +31,8 @@
       "perf/health-edition-metadata": false,
       "perf/archive-edition-metadata": false,
       "perf/public-shell-prefetch": false,
-      "perf/briefing-appearance-projection": false
+      "perf/briefing-appearance-projection": false,
+      "perf/appearance-inflight-dedup": false
     }
   }
 }
