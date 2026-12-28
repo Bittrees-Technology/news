@@ -131,6 +131,16 @@ export function createBriefingListingPending({store,source,verifyPublished}:{
    if(row.value.phase==='current')return 'current';
    return fence(row.value.evidence).reconcile(operationId,signal);
   },
+  async reconcileEditorialWithholding(operationId:string,sourceRevision:string,signal:AbortSignal){
+   const {value}=await read(signal),op=value.operation;
+   if(op?.operationId!==operationId||op.sourceRevision!==sourceRevision||
+      op.heads[briefingListingUrl]?.status!=='withheld'||value.evidence!==undefined)throw unavailable();
+   if(value.phase==='current'){
+    if(value.sourceRevision!==sourceRevision||!equal(value.heads,op.heads))throw unavailable();
+    return 'current';
+   }
+   return fence().reconcile(operationId,signal);
+  },
   // The publisher scheduler needs the exact historical activation record even
   // when its time window has elapsed. This lookup cannot serve a public reply.
   readTranslationClockAuthority:(signal:AbortSignal)=>producerAuthority(signal,false),

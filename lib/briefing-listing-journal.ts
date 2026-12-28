@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import type {PoolClient} from 'pg';
+import {HttpError} from './model';
 import {briefingListingBounds,type BriefingListingCut} from './briefing-listing-compiler';
 import {briefingListingUrl} from './news-briefing-listing.mjs';
 import {canonical} from './news-publication-authority.mjs';
@@ -89,6 +90,14 @@ function normalize(input:Mutation){
     !input.affectedIds.length||input.affectedIds.length>briefingListingBounds.changes||
     !input.affectedIds.every(id=>match(sha,id))||new Set(input.affectedIds).size!==input.affectedIds.length)throw unavailable();
  return {...input,affectedIds:[...input.affectedIds].sort()};
+}
+
+async function matchingMutation(db:Db,mutation:Mutation,revision:string,conflict:()=>Error=unavailable){
+ const previous=(await db.query<Marker>(`SELECT position,source_revision,affected_ids,closes_approval
+  FROM news_briefing_listing_mutations WHERE operation_id=$1`,[mutation.operationId])).rows[0];
+ if(previous&&(previous.source_revision!==revision||!previous.closes_approval||!equal(previous.affected_ids,mutation.affectedIds)))
+  throw conflict();
+ return previous;
 }
 
 // The reviewed writer supplies intentDigest for the full input, including its
@@ -295,6 +304,26 @@ export function createBriefingListingJournal({transaction,readPending,readTransl
     return {turn:expected,replayed:false};
    });
   },
+  // Prepare an exact hold for one trusted writer. The read-only preflight
+  // has row locks for a coherent decision, but it never writes the decision.
+  describeEditorialMutation(input:Mutation,validate:(db:PoolClient)=>Promise<unknown>,signal:AbortSignal){
+   const mutation=normalize(input),sourceRevision=briefingListingMutationRevision(mutation);
+   return transaction(async db=>{
+    const row=await guardedState(db,signal);
+    if(await matchingMutation(db,mutation,sourceRevision,
+     ()=>new HttpError(409,'This request key is already assigned to a different editorial decision.')))return {sourceRevision,plan:null};
+    if(row.source_revision!==row.installed.sourceRevision||row.position>=journalLimit)throw unavailable();
+    await validate(db);
+    signal.throwIfAborted();
+    const current=head(row.installed.heads);
+    const plan:Plan={operationId:mutation.operationId,sourceRevision,expectedGeneration:current.generation,
+     expectedSourceRevision:row.installed.sourceRevision,heads:{[briefingListingUrl]:{
+      incarnation:current.incarnation,generation:current.generation+1,epoch:current.epoch+1,policyDigest:current.policyDigest,
+      status:'withheld',releaseId:null,manifest:null,
+     }}};
+    return {sourceRevision,plan};
+   });
+  },
   // All candidate mutations conservatively close authority before SQL starts.
   // The trusted callback uses this connection only and has no external effects.
   mutate(input:Mutation,mutateSource:(db:PoolClient)=>Promise<unknown>,signal:AbortSignal){
@@ -302,18 +331,15 @@ export function createBriefingListingJournal({transaction,readPending,readTransl
    const revision=briefingListingMutationRevision(mutation);
    return transaction(async db=>{
     const row=await guardedState(db,signal);
-    const previous=(await db.query<Marker>(`SELECT position,source_revision,affected_ids,closes_approval
-     FROM news_briefing_listing_mutations WHERE operation_id=$1`,[mutation.operationId])).rows[0];
-    if(previous){
-     if(previous.source_revision!==revision||!previous.closes_approval||!equal(previous.affected_ids,mutation.affectedIds))throw unavailable();
-     return {position:previous.position,sourceRevision:revision,replayed:true};
-    }
+    const previous=await matchingMutation(db,mutation,revision);
+    if(previous)return {position:previous.position,sourceRevision:revision,replayed:true};
     const plan=await pendingPlan(mutation.operationId,signal);
     signal.throwIfAborted();
     if(!plan||plan.operationId!==mutation.operationId||plan.sourceRevision!==revision||head(plan.heads).status!=='withheld'||
        !follows(row,plan)||row.source_revision!==row.installed.sourceRevision||row.position>=journalLimit)throw unavailable();
     const position=row.position+1;
     await mutateSource(db);
+    if(!equal(await pendingPlan(mutation.operationId,signal),plan))throw unavailable();
     signal.throwIfAborted();
     await db.query(`INSERT INTO news_briefing_listing_mutations(position,operation_id,source_revision,affected_ids,closes_approval)
       VALUES($1,$2,$3,$4,true)`,[position,mutation.operationId,revision,mutation.affectedIds]);

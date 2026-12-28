@@ -1,3 +1,4 @@
+import type {FencedSemanticReview} from './briefing-listing-editorial-route';
 import {publishedReaderItems} from './completed-briefings';
 import {briefingSemanticReviewQueue,reviewBriefingSemantics} from './briefing-semantic-review';
 import {translationReviewQueue,reviewTranslation} from './translation-review';
@@ -128,7 +129,7 @@ async function body(r: Request) {
 export function api(r: Request) {return apiWithReviewReceipt(r);}
 // Optional route-local receipt. No caller-supplied ID or response payload controls indexing.
 export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:string)=>void,
-  projectPublicEdition?:(request:Request)=>Promise<Response>) {
+  projectPublicEdition?:(request:Request)=>Promise<Response>, fencedSemanticReview?:FencedSemanticReview) {
   try {
     const url = new URL(r.url),
       path = url.pathname.replace(/^\/api\//, ""),
@@ -429,7 +430,18 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
       requireScores(a!.role);
       if(method === "GET") return json(await briefingSemanticReviewQueue());
       if(method === "POST"){
-        const {ok,itemId}=await reviewBriefingSemantics(a!.id,await body(r));
+        const decision=await body(r);
+        if(fencedSemanticReview){
+          const actorId=a!.id;
+          const {ok}=await fencedSemanticReview({actorId,operationId:r.headers.get('idempotency-key'),decision,signal:r.signal,
+            async authorize(){
+              const confirmed=await currentAccount(r);
+              if(confirmed?.id!==actorId)throw new HttpError(403,'Editorial authority changed.');
+              requireScores(confirmed.role);
+            }});
+          return json({ok});
+        }
+        const {ok,itemId}=await reviewBriefingSemantics(a!.id,decision);
         committedReview?.(itemId); // tx has committed the fingerprint-checked decision and audit row.
         return json({ok});
       }

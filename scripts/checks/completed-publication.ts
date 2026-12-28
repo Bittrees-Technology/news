@@ -18,6 +18,7 @@ import {checkBriefingListingPrecision} from './briefing-listing-precision';
 import {checkBriefingListingEnrollment} from './briefing-listing-enrollment';
 import {checkBriefingListingTranslationClock} from './briefing-listing-translation-clock';
 import {checkBriefingListingStoryClaim} from './briefing-listing-story-claim';
+import {checkBriefingListingEditorialRoute} from './briefing-listing-editorial-route';
 
 if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable local PostgreSQL database');
 const p=new Pool({connectionString:process.env.DATABASE_URL}),d=await p.connect();
@@ -219,4 +220,5 @@ try{
  await checkBriefingListingEnrollment(p);
  await checkBriefingListingTranslationClock(p);
  await checkBriefingListingStoryClaim(p);
+ await checkBriefingListingEditorialRoute(p);
 }finally{await d.query('ROLLBACK');d.release();await p.end();delete (globalThis as any).newsPool;}

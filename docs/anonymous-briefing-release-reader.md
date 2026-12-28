@@ -553,3 +553,32 @@ request and the lease before work, and use the registered replay sequence
 for retries. Withdrawals, source eligibility changes and policy changes
 must already use the independent authority and journal gates. Nothing here
 enables network calls, pins, model work, or permission to serve a briefing.
+
+### Fenced semantic review route
+
+The dormant binding uses the existing News staff POST, native session,
+effective staff capability, and same-origin check. It requires a UUID
+`Idempotency-Key` for one decision. Only the authenticated account, the
+normalized exact decision, and the request key can form that mutation.
+Existing routes supply no binding. The staff client must persist the same
+key before sending a decision if this path is eventually enrolled.
+
+The candidate verifies the original fingerprint without changing editorial
+state, closes the exact independent generation, then rechecks actor and
+fingerprint before the real approval/withdrawal SQL. The decision, audit,
+producer wake and source journal receipt commit together. The journal
+reconfirms the exact pending gate before commit. Recovery after an
+uncertain begin, source commit, or final close reads the same operation.
+A replay cannot change the prior decision, open a newer generation, or
+schedule legacy index callbacks. A conflicting key is rejected. An old
+operation superseded by newer independent state requires reconciliation
+rather than inventing historic confirmation.
+
+A successful review leaves the authority withheld until the authorized
+publisher compiles the new current source cut, verifies approvals and
+independent bytes, and installs the exact signed release separately.
+A stale source or revoked reviewer after the gate closes leaves it held.
+No automatic rollback to an older public view is allowed. Remaining
+enrollment includes the client key, reviewer/publisher routing, audited
+recovery for stuck operations, safe downstream indexing and the verified
+offsite serving and monotonic authority bindings.
