@@ -465,12 +465,27 @@ async function writeSessionFixture() {
 }
 
 async function qualifySessionScheduling(chromium) {
-  const ui = await chromium.launch({
-    headless: false, executablePath: process.env.CHROMIUM_EXECUTABLE,
-    args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
-  });
-  const issued = [];
+  const profile = join(fixture, 'native-session-chrome');
+  const chrome = spawn(process.env.CHROMIUM_EXECUTABLE, [
+    '--no-sandbox', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
+  ], {stdio: 'ignore'});
+  let ui;
+  let port;
   try {
+    await waitUntil(async () => {
+      try { [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n'); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      return /^\d+$/.test(port || '');
+    }, 'native Chromium debugging port');
+    ui = await chromium.connectOverCDP('http://127.0.0.1:' + port, {noDefaults: true});
+    await ui.contexts()[0].route('**/*', async route => {
+      if (new URL(route.request().url()).origin === fixtureOrigin) return route.continue();
+      await route.abort();
+      assert.fail('Unexpected external request in session fixture');
+    });
+    const issued = [];
     for (const cookie of ['', 'signed', 'stale']) {
       const baseline = await hiddenReadingLane(ui, 'baseline', cookie);
       const candidate = await hiddenReadingLane(ui, 'candidate', cookie);
@@ -483,31 +498,37 @@ async function qualifySessionScheduling(chromium) {
       if (cookie === 'signed') {
         assert.equal(baseline.hiddenReading, 3);
         assert.equal(candidate.hiddenReading, 0);
+        assert(candidate.totalReading < baseline.totalReading);
       }
       issued.push({ cookie: cookie || 'guest', baseline, candidate });
     }
     await authSessionLane(ui, false);
     await authSessionLane(ui, true);
     console.log('Native tab reading/session scheduling', JSON.stringify(issued));
-  } finally { await ui.close(); }
+  } finally {
+    await ui?.close();
+    if (chrome.exitCode === null) {
+      const stopped = new Promise(resolveExit => chrome.once('exit', resolveExit));
+      chrome.kill();
+      await stopped;
+    }
+  }
 }
 
 async function browserContext(ui, label, mode, cookie) {
-  const context = await ui.newContext({ viewport: {width: 390, height: 844} });
-  await context.route('**/*', async route => {
-    if (new URL(route.request().url()).origin === fixtureOrigin) return route.continue();
-    await route.abort();
-    assert.fail('Unexpected external request in session fixture');
-  });
+  const context = ui.contexts()[0];
+  const anchor = context.pages()[0];
+  await context.clearCookies();
+  const cdp = await context.newCDPSession(anchor);
+  await cdp.send('Storage.clearDataForOrigin', {origin: fixtureOrigin, storageTypes: 'local_storage,session_storage'});
+  await cdp.detach();
   const cookies = [
     {name: 'fixture-watcher', value: mode, url: fixtureOrigin, httpOnly: true},
   ];
   if (cookie) cookies.push({name: 'fixture-session', value: cookie, url: fixtureOrigin, httpOnly: true});
   await context.addCookies(cookies);
   const reader = await context.newPage();
-  const cdp = await context.newCDPSession(reader);
-  await cdp.send('Emulation.setFocusEmulationEnabled', {enabled:false});
-  await cdp.detach();
+  await reader.setViewportSize({width: 390, height: 844});
   await reader.setExtraHTTPHeaders({'x-fixture-observer': label});
   await reader.addInitScript(() => {
     const realNow = Date.now.bind(Date);
@@ -525,7 +546,8 @@ async function browserContext(ui, label, mode, cookie) {
     };
   });
   reader.setDefaultTimeout(10000);
-  return {context, reader};
+  const closeTabs = () => Promise.all(context.pages().filter(page => page !== anchor).map(page => page.close()));
+  return {context, reader, closeTabs};
 }
 
 function observedRequests(page) {
@@ -539,7 +561,7 @@ function observedRequests(page) {
 
 async function hiddenReadingLane(ui, mode, cookie) {
   const label = mode + '-' + (cookie || 'guest');
-  const {context, reader} = await browserContext(ui, label, mode, cookie);
+  const {context, reader, closeTabs} = await browserContext(ui, label, mode, cookie);
   try {
     const requests = observedRequests(reader);
     const count = (path, from = 0) => requests.slice(from).filter(row => row.path === path && row.method === 'GET').length;
@@ -550,10 +572,7 @@ async function hiddenReadingLane(ui, mode, cookie) {
     assert.equal(count('/api/session'), 1);
     const start = requests.length;
     const traceStart = (await briefingsTrace()).length;
-    const opened = context.waitForEvent('page');
-    await reader.evaluate(url => { window.open(url, '_blank'); }, fixtureOrigin + '/briefings');
-    const writer = await opened;
-    await writer.waitForLoadState('domcontentloaded');
+    const writer = await openPeer(context, reader, '/briefings');
     await writer.bringToFront();
     await waitUntil(() => reader.evaluate(() => document.hidden), 'native hidden reader tab');
     const writerToolbar = writer.locator('.briefing-toolbar');
@@ -584,26 +603,45 @@ async function hiddenReadingLane(ui, mode, cookie) {
     else await toolbar.getByRole('button', {name: 'Mark as read & next', exact: true}).waitFor({state: 'hidden'});
     await delay(250);
     const totalSession = count('/api/session', start);
-    return {hiddenSession, hiddenReading, hiddenCookieLookups, totalSession};
-  } finally { await context.close(); }
+    const totalReading = count('/api/reading', start);
+    return {hiddenSession, hiddenReading, hiddenCookieLookups, totalSession, totalReading};
+  } finally { await closeTabs(); }
+}
+
+async function openPeer(context, page, path) {
+  await page.evaluate(url => {
+    const link = document.createElement('a');
+    link.id = 'fixture-peer';
+    link.textContent = 'Open fixture peer tab';
+    link.target = '_blank';
+    link.href = url;
+    document.body.prepend(link);
+  }, fixtureOrigin + path);
+  const opened = context.waitForEvent('page');
+  await page.locator('#fixture-peer').click();
+  const writer = await opened;
+  await writer.waitForLoadState('domcontentloaded');
+  return writer;
 }
 
 async function authSessionLane(ui, missBroadcast) {
-  const {context, reader} = await browserContext(ui, 'auth-' + Number(missBroadcast), 'candidate', '');
+  const {context, reader, closeTabs} = await browserContext(ui, 'auth-' + Number(missBroadcast), 'candidate', '');
   try {
-    if (missBroadcast) await reader.addInitScript(() => { delete window.BroadcastChannel; });
+    if (missBroadcast) await reader.addInitScript(() => { Object.defineProperty(window, 'BroadcastChannel', {value: undefined}); });
     const records = observedRequests(reader);
     await reader.goto(fixtureOrigin + '/briefings');
     const toolbar = reader.locator('.briefing-toolbar');
     const save = toolbar.getByRole('button', {name: '☆ Save', exact: true});
     const flag = toolbar.getByRole('button', {name: 'Flag for editorial review', exact: true});
     await toolbar.getByRole('button', {name: 'Mark as read & next'}).waitFor();
-    const writer = await context.newPage();
-    await writer.goto(fixtureOrigin + '/reader-shell-probe/candidate');
+    const writer = await openPeer(context, reader, '/reader-shell-probe/candidate');
     await writer.waitForFunction(() => window.fixtureAuth);
+    const beforeSignin = records.filter(row => row.path === '/api/session').length;
     await writer.evaluate(() => window.fixtureAuth('auth/verify', {}));
+    if (!missBroadcast) await waitUntil(
+      () => records.filter(row => row.path === '/api/session').length > beforeSignin, 'hidden auth broadcast request');
+    await reader.bringToFront();
     if (missBroadcast) {
-      await reader.bringToFront();
       await reader.evaluate(() => {
         window.advanceSessionTime(31000);
         window.fixtureSessionPoll();
@@ -640,5 +678,5 @@ async function authSessionLane(ui, missBroadcast) {
     });
     assert.equal(denied, 401);
     assert(records.some(row => row.path === '/api/session' && row.status === 200));
-  } finally { await context.close(); }
+  } finally { await closeTabs(); }
 }
