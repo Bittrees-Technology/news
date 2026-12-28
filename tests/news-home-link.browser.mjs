@@ -352,8 +352,11 @@ async function briefingsLane(mode) {
 
     const next = page.locator('.briefing-toolbar').getByRole('button', {name: 'Next briefing'});
     for (let i = 2; i <= 6; i++) {
+      await waitUntil(() => next.isEnabled(), 'Next briefing enabled before position ' + i);
       await next.press('Enter');
       await page.getByRole('heading', {name: 'Fixture briefing ' + i, exact: true}).waitFor();
+      // The reader moves focus to its heading on the animation frame after advancing.
+      await page.waitForFunction(() => document.activeElement === document.querySelector('.briefing-toolbar h1'));
     }
     await page.getByText('You’ve reached the oldest available briefing.').waitFor();
     const batch = seen.filter(request => pathname(request) === '/api/briefings');
