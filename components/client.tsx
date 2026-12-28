@@ -50,7 +50,7 @@ export function Header() {
   }, []);
   return (
     <header className="topbar">
-      <Link className="brand" href="/">
+      <Link prefetch={false} className="brand" href="/">
         <img
           className="brand-mark"
           src="/brand/tbn-mark.svg"

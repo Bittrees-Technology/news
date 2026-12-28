@@ -1,0 +1,39 @@
+name: News home link browser qualification
+on:
+  pull_request:
+    paths:
+      - 'components/client.tsx'
+      - 'app/page.tsx'
+      - 'tests/news-home-link.browser.mjs'
+      - '.github/workflows/news-home-link-browser.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'components/client.tsx'
+      - 'app/page.tsx'
+      - 'tests/news-home-link.browser.mjs'
+      - '.github/workflows/news-home-link-browser.yml'
+permissions:
+  contents: read
+jobs:
+  news-home-link-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Production Next link navigation
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: |
+          set -eu
+          export CHROMIUM_EXECUTABLE="$(command -v google-chrome)"
+          test -x "$CHROMIUM_EXECUTABLE"
+          npm exec --yes --package=playwright@1.63.0 -- sh -eu -c '
+            export PLAYWRIGHT_MODULE="$(dirname "$(readlink -f "$(command -v playwright)")")"
+            node tests/news-home-link.browser.mjs
+          '
