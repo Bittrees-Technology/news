@@ -255,7 +255,8 @@ async function writeBriefingsFixture() {
     export const track = (name, data) => appendFileSync(
       join(process.cwd(), 'briefings-trace'), JSON.stringify({name, ...data}) + '\\n');
     export async function fixtureEntries() {
-      const prefix = (await cookies()).get('fixture-lane')?.value === 'baseline' ? 'a' : 'b';
+      const lane = (await cookies()).get('fixture-lane')?.value;
+      const prefix = ({baseline:'a',candidate:'b','baseline-signed':'d','candidate-signed':'e'})[lane] || 'b';
       return Array.from({length: 6}, (_, i) => {
         const id = prefix.repeat(63) + i;
         return {id, title: 'Fixture briefing ' + (i + 1), url: 'https://sources.invalid/' + id,
@@ -500,7 +501,9 @@ async function qualifySessionScheduling(chromium) {
         assert.equal(candidate.hiddenReading, 0);
         assert(candidate.totalReading < baseline.totalReading);
       }
-      issued.push({ cookie: cookie || 'guest', baseline, candidate });
+      const pair = { cookie: cookie || 'guest', baseline, candidate };
+      issued.push(pair);
+      console.log('Verified tab pair', JSON.stringify(pair));
     }
     await authSessionLane(ui, false);
     await authSessionLane(ui, true);
@@ -524,6 +527,7 @@ async function browserContext(ui, label, mode, cookie) {
   await cdp.detach();
   const cookies = [
     {name: 'fixture-watcher', value: mode, url: fixtureOrigin, httpOnly: true},
+    {name: 'fixture-lane', value: label, url: fixtureOrigin, httpOnly: true},
   ];
   if (cookie) cookies.push({name: 'fixture-session', value: cookie, url: fixtureOrigin, httpOnly: true});
   await context.addCookies(cookies);
