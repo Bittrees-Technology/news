@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomUUID, sign, type KeyObject } from 'node:crypto';
+import { createHash, createPublicKey, sign, type KeyObject } from 'node:crypto';
 import { manifestDomain, referenceDomain, releaseCanonical, releaseDigest,
   createBriefingReleaseReader, type ReleasedPermalink, type ReleaseTransport } from './briefing-release-reader';
 import { maximumReleaseFileBytes, verifyReleaseFile } from './briefing-release-block';
@@ -14,11 +14,13 @@ type PublicDecision = Withdrawn | { status: 'approved'; epoch: number; policyDig
 type Installed = { epoch: number; policyDigest: string; approvalDigest: string; releaseId: string;
   manifestCid: string; manifestDigest: string; displayCid: string };
 type File = { cid: string; body: Buffer };
+type StageAttempt = {releaseId: string; epoch: number; approvalDigest: string; policyDigest: string;
+  expectedPreviousReleaseId: string | null; assertCurrent: (signal: AbortSignal) => Promise<void>};
 type Stage = { receipt: string; read(cid: string, maximumBytes: number): Promise<Buffer | null> };
 type Custodian = {
   // The actual deployment must attest these represent independently operated stores.
   id: string;
-  stage(files: readonly File[]): Promise<Stage>;
+  stage(files: readonly File[], attempt: StageAttempt): Promise<Stage>;
   readInstalled(releaseId: string, cid: string, maximumBytes: number, signal: AbortSignal): Promise<Buffer | null>;
 };
 type Observation = { decision: PublicDecision; installed: Installed | null; observedAt: number };
@@ -130,7 +132,23 @@ export function createPermalinkPublisher({ shortId, signingKey, source, primary,
       const approvalDigest = observed.approvalDigest;
       const displayFile = file(Buffer.from(JSON.stringify({ version: 1, kind: 'approved-news-briefing',
         id: display.id, cid: display.cid, revision, publicationId, sourceRevision, display })));
-      const releaseId = randomUUID();
+      // Ed25519 signatures and display bytes are deterministic for this exact
+      // source decision. Bind custody retry to the same install identity.
+      const expectedPreviousReleaseId = installed?.releaseId ?? null;
+      const hash = releaseDigest(releaseCanonical(['news-permalink-stage-v1', keyId, shortId,
+        epoch, policyDigest, approvalDigest, expectedPreviousReleaseId]));
+      const releaseId = `${hash.slice(0,8)}-${hash.slice(8,12)}-8${hash.slice(13,16)}-a${hash.slice(17,20)}-${hash.slice(20,32)}`;
+      const attempt: StageAttempt = {releaseId, epoch, approvalDigest, policyDigest, expectedPreviousReleaseId,
+        async assertCurrent(signal) {
+          signal.throwIfAborted();
+          const fresh = await source.observe(shortId, signal);
+          signal.throwIfAborted();
+          checkFresh(fresh.observedAt);
+          if (fresh.decision.status !== 'approved' || fresh.decision.epoch !== epoch ||
+              fresh.decision.policyDigest !== policyDigest || fresh.decision.approvalDigest !== approvalDigest ||
+              (fresh.installed?.releaseId ?? null) !== expectedPreviousReleaseId) throw Error('Custody source changed');
+        },
+      };
       const manifestFile = file(encode({ version: 1, kind: 'news-permalink-release', issuer, audience,
         releaseId, epoch, policyDigest, entry: { id: display.id, cid: display.cid, displayCid: displayFile.cid,
           revision, publicationId, sourceRevision, evidenceRevision: display.document.evidence.revision,
@@ -152,7 +170,7 @@ export function createPermalinkPublisher({ shortId, signingKey, source, primary,
       if (!(await validator.read(shortId)).item) return null;
       const receipts: string[] = [];
       for (const store of [primary, mirror]) {
-        const staged = await store.stage(files.map(entry => ({ ...entry, body: Buffer.from(entry.body) })));
+        const staged = await store.stage(files.map(entry => ({ ...entry, body: Buffer.from(entry.body) })), attempt);
         if (!staged.receipt) throw Error('Missing custody receipt');
         for (const expected of files) {
           const actual = await staged.read(expected.cid, expected.body.length);

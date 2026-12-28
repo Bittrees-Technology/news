@@ -655,3 +655,37 @@ before any use. Serialize admissions so two staging operations cannot
 independently spend the same headroom. The forecast neither creates a store
 nor deletes data. Keeping old bytes for rollback does not authorize them
 after a withdrawal or superseded generation.
+
+### Reserved private staging
+
+The same permalink publisher now derives a stable release and operation ID
+from the exact signer, alias, approval fingerprint, epoch, policy and
+previous install. The optional custody adapter binds that identity to the
+ordered verified file descriptors and one store. The existing retention
+owner must supply a linearizable snapshot of active, staged and last-safe
+views, capacity policy and outstanding reservations. Its CAS must compare
+the revision of that entire snapshot and verify the exact current source
+authority atomically. A store unable to supply those guarantees has no
+binding. The adapter does not replace the publication fence or its
+existing install and receipt checks.
+
+Admission precedes any private BLOB write; a lost acknowledgment leaves
+the reservation counted. An exact replay probes for verified bytes and
+copies only confirmed missing files. An unavailable or corrupt read is not
+evidence of absence. A same-operation descriptor mismatch or an unapproved
+reserve change fails closed. Source authority is checked again around
+staging and on readback. A revocation racing storage may leave private
+bytes or an uncertain reservation held; only the publisher's guarded
+installation can establish public eligibility. No automatic release,
+eviction, TTL, or policy update is supplied. Recovery must reconcile
+outstanding reservations with the existing owner and actual custody before
+removing them. Simultaneous retries of an absent file can still make
+idempotent duplicate transfer attempts; no at-most-once network claim is
+made.
+
+An existing 61,440-byte legacy permalink cannot use this 60,000-byte
+staging boundary. Hold it until an independently validated, approved
+recompile produces a new exact artifact with its own immutable identity.
+Never truncate or alter the approved artifact in custody. The fixture
+exercises SQLite CAS and crash/replay with no production authority,
+credential, binding or resource attached.
