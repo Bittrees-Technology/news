@@ -32,7 +32,8 @@
       "perf/archive-edition-metadata": false,
       "perf/public-shell-prefetch": false,
       "perf/briefing-appearance-projection": false,
-      "perf/appearance-inflight-dedup": false
+      "perf/appearance-inflight-dedup": false,
+      "perf/mobile-map-wire-demand": false
     }
   }
 }

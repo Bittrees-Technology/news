@@ -4,7 +4,9 @@ import {joinBands} from './archive.js';
 (() => {
   const sourceId=new URLSearchParams(location.search).get('source');
   let firstWire=window.firstWatchWire;
+  const firstWireAt=window.firstWatchWireAt;
   delete window.firstWatchWire;
+  delete window.firstWatchWireAt;
   const byId = id => document.getElementById(id);
   const el = (type, text, cls) => {
     const n = document.createElement(type);
@@ -18,7 +20,7 @@ import {joinBands} from './archive.js';
   let breakingOnly=false, expandedMap=false, wordLimit=40, heldIds=new Set();
   const cachedCards=new Map();
   const phone=matchMedia('(max-width:850px)');
-  let historical;
+  let historical, wireNeeded, wireStartedAt=0, renewWireAfterRead=false;
   const viewLinks=document.querySelectorAll('.desk-switch a');
   function markView(){
     const view=location.hash==='#map-heading'?'#map-heading':'#wire-heading';
@@ -30,7 +32,21 @@ import {joinBands} from './archive.js';
     if(!document.hidden && (!phone.matches || view==='#map-heading')){
       if(!historical)historical=archiveWordMap(byId('semantic-map'),sourceId,'72h');
       else void historical.refresh();
-      if(byId('live-map').open)drawMap(matchingStories());
+      if(byId('live-map').open&&loaded)drawMap(matchingStories());
+    }
+    updateWireActivity();
+  }
+  function updateWireActivity(){
+    const needed=!phone.matches||location.hash!=='#map-heading'||byId('live-map').open||paused;
+    if(needed===wireNeeded)return;
+    wireNeeded=needed;
+    byId('status').hidden=!needed;
+    byId('pause').hidden=!needed;
+    clearTimeout(timeout);
+    if(needed&&!document.hidden)refreshVisibleWire();
+    else{
+      firstWire=null;
+      schedule();
     }
   }
   window.addEventListener('hashchange',markView);
@@ -244,7 +260,11 @@ import {joinBands} from './archive.js';
       if(control?.getClientRects().length)control.focus({preventScroll:true});
     }
   }
-  function resume(){paused=false;heldIds.clear();render(true);clearTimeout(timeout);void refresh();}
+  function resume(){
+    paused=false;heldIds.clear();render(true);
+    updateWireActivity();
+    if(wireNeeded){clearTimeout(timeout);void refresh();}
+  }
   byId('pause').onclick=()=>{if(paused)resume();else{heldIds=new Set(visible.map(row=>row.id));paused=true;showStatus();if(!busy)schedule();}};
   byId('catchup').onclick=resume;byId('clear').onclick=()=>{selected='';render();};
   byId('clear-wire').onclick=()=>{selected='';render();byId('wire-heading').focus({preventScroll:true});};
@@ -256,7 +276,10 @@ import {joinBands} from './archive.js';
   };
   byId('term-search').oninput=()=>{wordLimit=40;render();};
   byId('more-words').onclick=()=>{wordLimit+=40;render();};
-  byId('live-map').ontoggle=()=>{if(liveMapVisible())drawMap(matchingStories());};
+  byId('live-map').ontoggle=()=>{
+    if(liveMapVisible()&&loaded)drawMap(matchingStories());
+    updateWireActivity();
+  };
   async function loadOlder(cursor){
     if(!cursor||requestCursor||!bands.some(b=>b.next===cursor))return;
     browsed=true;scrollIntent=false;requestCursor=cursor;failedCursor=null;render(true);
@@ -290,26 +313,46 @@ import {joinBands} from './archive.js';
       }
     }lastScroll=y;
   },{passive:true});
+  const wireInterval=()=>paused?30000:4000;
+  function refreshVisibleWire(){
+    if(busy&&performance.now()-wireStartedAt>=wireInterval()){
+      renewWireAfterRead=true;
+      return;
+    }
+    void refresh();
+  }
   function schedule(){
     clearTimeout(timeout);
     if(document.hidden)return;
+    if(!wireNeeded){
+      // The archive map has its own freshness thresholds and no Wire dependency.
+      timeout=setTimeout(()=>{
+        void historical?.refresh();
+        schedule();
+      },4000);
+      return;
+    }
     // Keep live updates fast. Paused readers only need the catch-up count.
     const backoff=failures?Math.min(60000,4000*2**Math.min(4,failures)):0;
-    timeout=setTimeout(refresh,Math.max(backoff,paused?30000:4000));
+    timeout=setTimeout(refresh,Math.max(backoff,wireInterval()));
   }
   async function refresh(){
-    if(busy||document.hidden)return;
+    if(busy||document.hidden||!wireNeeded)return;
     busy=true;
+    wireStartedAt=firstWire&&Number.isFinite(firstWireAt)?firstWireAt:performance.now();
     try{
       const request=firstWire||fetch(feedUrl('/wire.json'),{credentials:'omit',cache:'no-cache',headers:etag?{'If-None-Match':etag}:{},signal:AbortSignal.timeout(12000)});
       firstWire=null;
       const response=await request;
+      if(renewWireAfterRead)return;
       if(!response)throw Error('Unavailable');
       if(response.status!==304){
         if(!response.ok)throw Error('Unavailable');
         const nextTag=response.headers.get('etag');
         if(!etag||nextTag!==etag){
-          const data=await response.json();if(!Array.isArray(data.stories))throw Error('Invalid wire');
+          const data=await response.json();
+          if(renewWireAfterRead)return;
+          if(!Array.isArray(data.stories))throw Error('Invalid wire');
           latest=data.stories;
           const head={stories:latest,next:data.next||null};
           bands=browsed||paused||window.scrollY>160?joinBands([head,...bands]):[head];
@@ -319,11 +362,26 @@ import {joinBands} from './archive.js';
       if(liveMapVisible()&&Date.now()>=nextMapExpiry)drawMap(matchingStories());
       failures=0;
       if(!phone.matches||location.hash==='#map-heading')void historical?.refresh();
-    } catch {failures++;if(!loaded){byId('wire').textContent='Briefings could not be loaded. Reconnecting…';byId('wire').setAttribute('aria-busy','false');}}
-    finally{busy=false;showStatus();schedule();}
+    } catch {
+      if(!renewWireAfterRead){
+        failures++;if(!loaded){byId('wire').textContent='Briefings could not be loaded. Reconnecting…';byId('wire').setAttribute('aria-busy','false');}
+      }
+    } finally {
+      busy=false;showStatus();
+      const renew=renewWireAfterRead;renewWireAfterRead=false;
+      if(renew&&wireNeeded&&!document.hidden)void refresh();
+      else schedule();
+    }
   }
   byId('breaking-filter').onclick=()=>{breakingOnly=!breakingOnly;byId('breaking-filter').setAttribute('aria-pressed',String(breakingOnly));render();};
-  document.addEventListener('visibilitychange',()=>{clearTimeout(timeout);if(!document.hidden){markView();refresh();}});
+  function resumeVisible(){
+    clearTimeout(timeout);
+    if(document.hidden){firstWire=null;return;}
+    markView();
+    if(wireNeeded)refreshVisibleWire();
+    else schedule();
+  }
+  document.addEventListener('visibilitychange',resumeVisible);
+  window.addEventListener('pageshow',event=>{if(event.persisted)resumeVisible();});
   markView();
-  refresh();
 })();
