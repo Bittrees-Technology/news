@@ -35,7 +35,8 @@
       "perf/appearance-inflight-dedup": false,
       "perf/mobile-map-wire-demand": false,
       "perf/demand-only-news-home": false,
-      "perf/demand-only-news-briefings": false
+      "perf/demand-only-news-briefings": false,
+      "test/briefings-keyboard-focus-boundary": false
     }
   }
 }
