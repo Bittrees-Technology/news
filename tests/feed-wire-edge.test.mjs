@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { Socket } from 'node:net';
 import test from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { createFeedRssHandler, createFeedWireHandler } from '../edge/feed-wire.mjs';
 
 const wireUrl = 'https://feed.bittrees.org/wire.json';
@@ -327,28 +328,32 @@ test('corrupt cached bytes are replaced only from a currently approved copy', as
 });
 
 test('pending first-serve work is bounded and saturation leaves Wire available', async t => {
-  const admitted = [];
+  const offered = [];
+  const acknowledged = [];
   let release;
   const held = new Promise(resolve => { release = resolve; });
   t.after(() => release());
   const edge = setup(t, {
     recordFirstServe: async event => {
-      admitted.push(event.operationId);
+      offered.push(event.operationId);
       await held;
+      acknowledged.push(event.operationId);
     },
   });
   for (let index = 0; index < 36; index++) {
     edge.state.now++;
     assert.equal((await edge.request()).status, 200);
   }
+  assert.deepEqual(acknowledged, []);
   release();
   await edge.drain();
-  assert.equal(admitted.length, 32);
-  assert.equal(new Set(admitted).size, 32);
+  assert.equal(offered.length, 32);
+  assert.equal(new Set(offered).size, 32);
+  assert.deepEqual(acknowledged, offered);
   edge.state.now++;
   assert.equal((await edge.request()).status, 200);
   await edge.drain();
-  assert.equal(admitted.length, 33);
+  assert.equal(acknowledged.length, 33);
 });
 
 test('scope excludes News RSS, Feed RSS, filtered Wire, history, semantic and private requests', async t => {
@@ -560,4 +565,146 @@ test('a disconnect at the final response decision queues no receipt', async t =>
   await edge.drain();
   assert.equal(edge.counts.authority, 2);
   assert.equal(queued, 0);
+});
+
+test('a selected response without waitUntil offers no receipt', async t => {
+  let offered = 0;
+  const edge = setup(t, { recordFirstServe: async () => { offered++; } });
+  const result = await edge.reader(new Request(wireUrl));
+  assert.equal(result.status, 200);
+  assert.equal(result.bodyUsed, false);
+  await edge.drain();
+  assert.equal(offered, 0);
+});
+
+test('same release in different serve windows keeps both pending receipt identities', { timeout: 5000 }, async t => {
+  const offered = [];
+  const acknowledged = [];
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  const firstOffered = Promise.withResolvers();
+  const bothOffered = Promise.withResolvers();
+  const newerAcknowledged = Promise.withResolvers();
+  const edge = setup(t, {
+    recordFirstServe: async event => {
+      const index = offered.push(event) - 1;
+      assert(index < gates.length);
+      if (index === 0) firstOffered.resolve();
+      if (index === 1) bothOffered.resolve();
+      await gates[index].promise;
+      acknowledged.push(event.operationId);
+      if (index === 1) newerAcknowledged.resolve();
+    },
+  });
+  t.after(() => gates.forEach(gate => gate.resolve()));
+  const firstTime = edge.state.now;
+  assert.equal((await edge.request()).status, 200);
+  await firstOffered.promise;
+  edge.state.now++;
+  const sameWindow = await Promise.all(Array.from({ length: 4 }, () => edge.request()));
+  assert(sameWindow.every(response => response.status === 200));
+  await bothOffered.promise;
+  assert.deepEqual(acknowledged, []);
+  const [earlier, newer] = offered;
+  const scope = ({ operationId, servedAt, ...identity }) => identity;
+  assert.deepEqual(scope(earlier), scope(newer));
+  assert.deepEqual(offered.map(event => event.servedAt), [firstTime, firstTime + 1]);
+  assert.notEqual(earlier.operationId, newer.operationId);
+  gates[1].resolve();
+  await newerAcknowledged.promise;
+  gates[0].resolve();
+  await edge.drain();
+  assert.deepEqual(acknowledged, [newer.operationId, earlier.operationId]);
+  assert.equal(offered.length, 2);
+});
+
+const receiptWorker = new URL('data:text/javascript,' + encodeURIComponent(`
+  import assert from 'node:assert/strict';
+  import { Socket } from 'node:net';
+  import { parentPort, workerData } from 'node:worker_threads';
+
+  const unexpected = () => {
+    parentPort.postMessage({ type: 'unexpected-network-attempt' });
+    throw new Error('Public SQL and external I/O are forbidden in this fixture');
+  };
+  globalThis.fetch = unexpected;
+  Socket.prototype.connect = unexpected;
+  const { createFeedWireHandler } = await import(workerData.reader);
+  const { url, body, artifact, at, manifestDigest } = workerData;
+  const tasks = [];
+  const handle = createFeedWireHandler({
+    clock: () => at,
+    mirrors: new Map([['approved', async () => new Response(body)]]),
+    cache: { async match() { return null; }, async put() {} },
+    async observe({ nonce }) {
+      return {
+        version: 1, url, nonce, status: 'published', incarnation: '02000000-0000-4000-8000-000000000001',
+        generation: 1, epoch: 1, policyDigest: 'a'.repeat(64), releaseId: '03000000-0000-4000-8000-000000000001',
+        manifestCid: artifact.cid, manifestDigest, artifact, matchCount: 1, issuedAt: at, expiresAt: at + 1000,
+        availableMirrors: ['approved'],
+      };
+    },
+    async recordFirstServe(receipt) {
+      // The parent models whether the source has committed the observation.
+      // Posting an attempt is neither a commit nor client-delivery evidence.
+      const acknowledgment = new Promise(resolve => parentPort.once('message', resolve));
+      parentPort.postMessage({ type: 'offered', receipt });
+      const reply = await acknowledgment;
+      assert.deepEqual(reply, { operationId: receipt.operationId, committed: true });
+    },
+  });
+  const response = await handle(new Request(url), { waitUntil(task) { tasks.push(task); } });
+  parentPort.postMessage({ type: 'selected', status: response.status, bodyUsed: response.bodyUsed });
+  await Promise.all(tasks);
+  parentPort.postMessage({ type: 'drained' });
+`));
+
+function observeReceiptWorker(t, at) {
+  const worker = new Worker(receiptWorker, { workerData: {
+    reader: new URL('../edge/feed-wire.mjs', import.meta.url).href,
+    url: wireUrl, body, artifact, at, manifestDigest: hash(body),
+  } });
+  t.after(() => worker.terminate());
+  const selected = Promise.withResolvers();
+  const offered = Promise.withResolvers();
+  const drained = Promise.withResolvers();
+  for (const result of [selected, offered, drained]) void result.promise.catch(() => {});
+  const failed = error => {
+    selected.reject(error);
+    offered.reject(error);
+    drained.reject(error);
+  };
+  worker.once('error', failed);
+  worker.once('exit', code => failed(new Error('Receipt fixture worker exited with code ' + code)));
+  const signals = { selected, offered, drained };
+  worker.on('message', message => {
+    const signal = signals[message.type];
+    if (signal) signal.resolve(message);
+    else failed(new Error('Unexpected receipt fixture worker event: ' + message.type));
+  });
+  return { worker, selected: selected.promise, offered: offered.promise, drained: drained.promise };
+}
+
+test('termination before journal commit leaves timing unknown across a new worker', { timeout: 8000 }, async t => {
+  const at = Date.parse('2026-12-27T12:00:00Z');
+  const persisted = new Map();
+  const first = observeReceiptWorker(t, at);
+  assert.deepEqual(await first.selected, { type: 'selected', status: 200, bodyUsed: false });
+  const { receipt: lost } = await first.offered;
+  assert.equal(lost.servedAt, at);
+  await first.worker.terminate();
+  assert.equal(persisted.size, 0);
+
+  const restarted = observeReceiptWorker(t, at + 1);
+  assert.deepEqual(await restarted.selected, { type: 'selected', status: 200, bodyUsed: false });
+  const { receipt: next } = await restarted.offered;
+  assert.equal(next.releaseId, lost.releaseId);
+  assert.equal(next.servedAt, at + 1);
+  assert.notEqual(next.operationId, lost.operationId);
+  const { operationId, ...envelope } = next;
+  assert.equal(operationId, hash(JSON.stringify(envelope)));
+  persisted.set(operationId, next);
+  restarted.worker.postMessage({ operationId, committed: true });
+  assert.deepEqual(await restarted.drained, { type: 'drained' });
+  assert.deepEqual([...persisted.keys()], [operationId]);
+  assert.equal(persisted.has(lost.operationId), false);
 });
