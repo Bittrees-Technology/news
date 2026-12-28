@@ -582,3 +582,24 @@ No automatic rollback to an older public view is allowed. Remaining
 enrollment includes the client key, reviewer/publisher routing, audited
 recovery for stuck operations, safe downstream indexing and the verified
 offsite serving and monotonic authority bindings.
+
+### Local operator proof for one existing pin
+
+The dormant `proveLocalBriefingPin` adapter accepts an operator permit for
+one exact archived original CID and its signed approved public display CID.
+The permit must come from the authorized News operator context with the
+same current release ID, epoch, display length and digest. Supply the verified
+local manifest and the existing signed current reference and independent
+withdrawal observer. The adapter has no listener. Operator identity must come
+from an authenticated local binding. A request header or shared service user
+does not establish that identity.
+
+A permit expires within five minutes and uses one durable marker in a private
+local state directory provisioned by the operator. A failed or ambiguous
+attempt consumes its permit. The runner must establish that both fixed
+loopback endpoints belong to the same primary Kubo instance and prevent
+configuration drift for the duration before issuing a permit. The adapter
+checks recursive pinning and `Gateway.NoFetch` before and after the single
+bounded gateway GET. It checks the signed publication again before returning
+only a digest/length receipt. It cannot grant access, pin a file, serve a
+public request, or provide an independent offsite mirror.

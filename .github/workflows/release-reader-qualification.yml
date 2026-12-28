@@ -59,6 +59,8 @@ jobs:
         run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/news-publication-authority.test.mjs
       - name: Private one-permalink SQLite fence and custody qualification
         run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/news-synthetic-do.test.mjs
+      - name: Exact one-CID local Acer operator proof
+        run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/briefing-local-pin-proof.test.mts
       - name: Current listing and exact Next step qualification
         run: |
           node --test scripts/qualification/news-briefing-listing.test.mjs
