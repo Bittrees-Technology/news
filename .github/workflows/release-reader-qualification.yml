@@ -57,6 +57,8 @@ jobs:
         run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/permalink-publisher.test.mts
       - name: Shared signed News and Feed authority qualification
         run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/news-publication-authority.test.mjs
+      - name: Exact signed multipart Feed History qualification
+        run: node --test scripts/qualification/news-history-multipart.test.mjs
       - name: Private one-permalink SQLite fence and custody qualification
         run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/news-synthetic-do.test.mjs
       - name: Exact one-CID local Acer operator proof
