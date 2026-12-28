@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from 'node:util';
 import {boundedPublicCache} from './bounded-public-cache';
 import {briefingCursor,briefingItemId,parseBriefingCursor} from './briefing-cursor';
 import {publicReaderSnapshot,type ReaderDb} from './public-reader-snapshot';
@@ -60,13 +61,30 @@ const historyQuery=(watch:boolean,byIds=false)=>{
 };
 const stampSql=`to_char(publication_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
+const semanticVisibility=`publication_time<=$1 AND document#>>'{evidence,revision}' IS NOT NULL
+ AND (${noBriefingReviewRequiredSql('source_id','document','$3')}
+   OR id IN (SELECT artifact_id FROM quality_reviews WHERE task='briefing_semantics' AND category='briefing_approved'))`;
+
 // Use the reader's document selection and publication clock in the indexing snapshot too.
 export async function semanticSourceRows(db:Pick<import('pg').Pool,'query'>,ids:string[],snapshot:string){
- const sql=historyQuery(true,true);
- return (await db.query(sql+` SELECT *,${stampSql} AS briefing_published_at FROM history WHERE publication_time<=$1
-     AND document#>>'{evidence,revision}' IS NOT NULL AND (${noBriefingReviewRequiredSql('source_id','document','$3')}
-       OR id IN (SELECT artifact_id FROM quality_reviews WHERE task='briefing_semantics' AND category='briefing_approved'))
-     `,[snapshot,ids,englishSourceIds])).rows;
+ return (await db.query(historyQuery(true,true)+`
+  SELECT *,${stampSql} AS briefing_published_at FROM history WHERE ${semanticVisibility}`,
+  [snapshot,ids,englishSourceIds])).rows;
+}
+
+// The already-served display must still match. When PostgreSQL JSONB and the
+// client representation differ, preserve the original JS equality semantics
+// from the same statement (for example, numbers in older archived documents).
+export async function matchingBriefingAppearanceRows(db:ReaderDb,shown:ReadonlyMap<string,unknown>,snapshot:string){
+ const inputs=[...shown].map(([id,document])=>({item_id:id,shown:document}));
+ const {rows}=await db.query<{id:string;draft:string;approval:string;check_document:unknown}>(historyQuery(true,true)+`
+  SELECT history.id,briefing_drafted_at AS draft,${stampSql} AS approval,
+   CASE WHEN history.document=seen.shown THEN NULL ELSE history.document END AS check_document
+  FROM history JOIN jsonb_to_recordset($4::jsonb) AS seen(item_id text,shown jsonb) ON seen.item_id=history.id
+  WHERE ${semanticVisibility} AND briefing_drafted_at IS NOT NULL`,
+  [snapshot,[...shown.keys()],englishSourceIds,JSON.stringify(inputs)]);
+ return rows.filter(row=>row.check_document===null||isDeepStrictEqual(row.check_document,shown.get(row.id)))
+  .map(({id,draft,approval})=>({id,draft,approval}));
 }
 
 // Keep only the public opening order, never bodies or authorization. A cache hit
