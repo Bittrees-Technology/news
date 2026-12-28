@@ -36,6 +36,7 @@ try{
  await d.query(`CREATE TEMP TABLE briefing_versions(item_id text,document jsonb,cid text,created_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE translations(key text,payload jsonb,result jsonb,status text,completed_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text,reviewed_at timestamptz)`);
+ await d.query('CREATE TEMP TABLE news_briefing_translation_origins(translation_key text PRIMARY KEY,item_id text NOT NULL)');
  await d.query('ALTER TABLE story_documents ADD COLUMN error text,ADD COLUMN claimed_at timestamptz,ADD COLUMN lease uuid,ADD COLUMN attempts int,ADD COLUMN available_at timestamptz');
  await d.query('CREATE TEMP TABLE public_job_claims(lease uuid PRIMARY KEY)');
  await d.query('CREATE TEMP TABLE public_job_events(lease uuid,event text,PRIMARY KEY(lease,event))');
@@ -100,6 +101,11 @@ try{
   assert.equal(rss.includes('tbn:'+id),visible);
   if(visible){assert.equal(reader[0].briefing_published_at,release);assert.equal(wire[0].briefing_published_at,release);}
  }
+ assert.equal((await briefingBatch(null,id,snapshot)).entries.length,1);
+ assert.equal((await readChanged([id])).entries.length,0,'A legacy approval does not establish a dormant release origin');
+ await d.query('INSERT INTO news_briefing_translation_origins VALUES($1,$2)',[key,'0'.repeat(64)]);
+ assert.equal((await readChanged([id])).entries.length,0,'The same translation key cannot authorize another item');
+ await d.query('UPDATE news_briefing_translation_origins SET item_id=$2 WHERE translation_key=$1',[key,id]);
  await checkPublication(true);
  assert.equal((await briefingBatch(null,id,'2026-11-27T11:57:59Z')).entries.length,0);
  async function setTranslation(value:object,approve:boolean){

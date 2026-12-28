@@ -6,6 +6,7 @@ import {eligibleForWatch} from './watch-desk';
 import {briefingTranslationInput,publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
 import type {BriefingListingCut} from './briefing-listing-compiler';
 import {exactBriefingClock,publicBriefingClock} from './briefing-listing-clock';
+import {sourceIsEnglish} from './translation';
 // A post appears once. Prefer the current document, including an editorial hold.
 // If only immutable history survives, use the latest archived version of that post.
 // For the live wire, publication begins when the last required editorial gate opens.
@@ -101,7 +102,7 @@ export async function briefingBatch(before:string|null=null,selected:string|null
  const read=(db:ReaderDb)=>readBatch(db,before,selected,snapshot,channel,sourceId);
  return publicReaderSnapshot(read);
 }
-async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string,scanBudget?:{remaining:number}){
+async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string,scanBudget?:{remaining:number},listingOrigins=false){
  const watch=channel==='watch';
  const historySql=historyQuery(watch);
  const pageSize=watch?48:8;
@@ -131,7 +132,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
    scanBudget.remaining-=rows.length;
    if(scanBudget.remaining<0)throw Error('Briefing listing bootstrap scan exceeds capacity');
   }
-  const published=await publishedBriefingEntries(rows,db);
+  const published=listingOrigins?await listingEntries(rows,db):await publishedBriefingEntries(rows,db);
   entries.push(...(watch?published.filter(eligibleForWatch):published));
  };
  let firstWindow=true;
@@ -192,6 +193,21 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
 }
 
 
+// A legacy approval alone cannot enroll translated bytes in a new release.
+// Batch the exact item/key pairs and filter before counting the page. A
+// missing provenance table fails the candidate cut, with no legacy fallback.
+async function listingEntries(rows:any[],db:ReaderDb){
+ const entries=await publishedBriefingEntries(rows,db);
+ const translated=entries.filter(item=>!sourceIsEnglish(item));
+ if(!translated.length)return entries;
+ const origins=await db.query<{item_id:string}>(`SELECT o.item_id FROM news_briefing_translation_origins o
+  JOIN unnest($1::text[],$2::text[]) AS wanted(item_id,translation_key)
+  ON o.item_id=wanted.item_id AND o.translation_key=wanted.translation_key`,
+  [translated.map(item=>item.id),translated.map(item=>item.translation_key)]);
+ const approved=new Set(origins.rows.map(row=>row.item_id));
+ return entries.filter(item=>sourceIsEnglish(item)||approved.has(item.id));
+}
+
 // Only the dormant compiler uses this entry point. readCut must observe the
 // complete source mutation journal on the same connection as the reader.
 export async function readBriefingListingSnapshot(readCut:(db:ReaderDb)=>Promise<BriefingListingCut>){
@@ -211,7 +227,7 @@ export async function readBriefingListingCutEntries(db:ReaderDb,sourceCut:Briefi
     SELECT *,${stampSql} AS briefing_published_at FROM history
     WHERE translation_ready AND publication_time<=$1 ORDER BY publication_time DESC,id DESC`,
     [selectionThrough,changedIds,englishSourceIds])).rows;
-   return {cut,entries:await publishedBriefingEntries(rows,db)};
+   return {cut,entries:await listingEntries(rows,db)};
   }
 
   // Bootstrap against one repeatable-read snapshot. Never install a prefix if
@@ -220,7 +236,7 @@ export async function readBriefingListingCutEntries(db:ReaderDb,sourceCut:Briefi
   const budget={remaining:briefingListingBounds.scannedRows};
   let before:string|null=null;
   do{
-   const page=await readBatch(db,before,null,selectionThrough,'reader',undefined,budget);
+   const page=await readBatch(db,before,null,selectionThrough,'reader',undefined,budget,true);
    await db.query('CLOSE reader_window');
    entries.push(...page.entries);
    if(entries.length>briefingListingBounds.rows||

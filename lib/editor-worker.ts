@@ -5,14 +5,13 @@ import { z } from "zod";
 import { pool, tx } from "./db";
 import type { Item } from "./model";
 import { HttpError } from "./model";
-export async function claimEditor() {
-  return tx(async (d) => {
+export async function claimEditor(transaction:typeof tx=tx) {
+  return transaction(async (d) => {
     const r = await d.query(
       "SELECT * FROM editor_jobs WHERE status='pending' OR status='working' AND claimed_at<now()-interval '25 minutes' ORDER BY publish_at DESC FOR UPDATE SKIP LOCKED LIMIT 1",
     );
     const j = r.rows[0];
     if (!j) return null;
-    if(enroll&&edition.rowCount!==1)throw Error('Editor edition already exists');
     await d.query(
       "UPDATE editor_jobs SET status='working',claimed_at=now() WHERE id=$1",
       [j.id],

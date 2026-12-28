@@ -397,7 +397,9 @@ from enrollment. Re-enqueueing an old key cannot confer provenance.
 Enrollment records a digest only and does not change results or approve
 translations. The current checked-in enqueue and claim paths do not retain
 an independent original enqueue receipt. Synthetic archive evidence tests
-the protocol. There is no production evidence adapter or backfill.
+the protocol. The dormant compiler also holds translated rows missing the
+exact item/key association, even if they have an old editorial approval.
+There is no production evidence adapter or backfill.
 
 The candidate editor completion and publisher-excerpts fallback share the
 existing SQL for the issue and terminal job. The journal binds the exact

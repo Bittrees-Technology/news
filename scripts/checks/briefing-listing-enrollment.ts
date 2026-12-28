@@ -14,6 +14,7 @@ import {translationKey,translationStatus} from '../../lib/translation';
 import {sourceEvidence} from '../../lib/source-evidence';
 import {recordClaim} from '../../lib/job-ledger';
 import {publicJob} from '../../lib/job-contract';
+import {claimEditor} from '../../lib/editor-worker';
 import {slotFor} from '../../lib/publish';
 
 const id=(n:number)=>n.toString(16).padStart(64,'0');
@@ -95,6 +96,10 @@ export async function checkBriefingListingEnrollment(pool:Pool){
   assert.deepEqual(await journal.idleTranslationTurn(idle,'0',signal),{turn:'1',replayed:true});
   await assert.rejects(journal.idleTranslationTurn(idle,'1',signal),/unavailable/);
   assert.equal(await turn(),'1');
+  for(let n=1;n<9;n++){
+   assert.deepEqual(await journal.idleTranslationTurn(randomUUID(),String(n),signal),{turn:String(n+1),replayed:false});
+  }
+  assert.equal(await turn(),'9');
   assert.equal(await position(),0);
   assert.equal(await fence.readFence({url:briefingListingUrl,signal}).then((h:Head)=>h.generation),1);
 
@@ -150,8 +155,14 @@ export async function checkBriefingListingEnrollment(pool:Pool){
 
   // A real candidate in an alleged idle tick must roll back the claim,
   // receipt and turn. The unproven candidate cannot use the guarded claim lane.
-  await assert.rejects(journal.idleTranslationTurn(randomUUID(),'1',signal),/claim changed/);
-  assert.equal(await turn(),'1');
+  await assert.rejects(journal.idleTranslationTurn(randomUUID(),'9',signal),/claim changed/);
+  const expiryLease=randomUUID();
+  await transaction(db=>db.query(`UPDATE translations SET status='working',lease=$2,
+   attempts=3,claimed_at=now()-interval '41 minutes' WHERE key=$1`,[unprovenKey,expiryLease]));
+  await assert.rejects(journal.idleTranslationTurn(randomUUID(),'9',signal),/expiry affected keys changed/);
+  assert.equal(await transaction(async db=>(await db.query('SELECT status FROM translations WHERE key=$1',[unprovenKey])).rows[0].status),'working');
+  await transaction(db=>db.query("UPDATE translations SET status='pending',lease=NULL,attempts=0,claimed_at=NULL WHERE key=$1",[unprovenKey]));
+  assert.equal(await turn(),'9');
   await assert.rejects(transaction(db=>prepareListingClaim(db,randomUUID(),{expiredKeys:[],claimedKey:unprovenKey})),/Missing trusted/);
   assert.equal(await transaction(async db=>(await db.query('SELECT attempts FROM translations WHERE key=$1',[unprovenKey])).rows[0].attempts),0);
 
@@ -159,10 +170,14 @@ export async function checkBriefingListingEnrollment(pool:Pool){
   const summary='Investigadores analisam um estudo costeiro';
   const editorId='enrollment-fixture-editor';
   const editorClaim=await transaction(async db=>{
-   const job=await db.query(`INSERT INTO editor_jobs(id,publish_at,status,claimed_at,payload)
-    VALUES($1,now()-interval '1 minute','working',now(),$2) RETURNING ${exact('claimed_at')} AS time`,
-    [editorId,JSON.stringify({items:selected,podcasts:[],stats:{ok:1,failed:0}})]);
-   return job.rows[0].time as string;
+   const payload={items:selected,podcasts:[],stats:{ok:1,failed:0}};
+   await db.query("INSERT INTO editor_jobs(id,publish_at,payload) VALUES($1,now()-interval '1 minute',$2)",
+    [editorId,JSON.stringify(payload)]);
+   const claim=await claimEditor(fn=>fn(db));
+   assert(claim);
+   assert.equal(claim.id,editorId);
+   assert.deepEqual(claim.items.map((item:Item)=>item.id),selected.map(item=>item.id));
+   return (await db.query(`SELECT ${exact('claimed_at')} AS time FROM editor_jobs WHERE id=$1`,[editorId])).rows[0].time as string;
   });
   const editorInput={id:editorId,model:'fixture',brief:'A synthetic desk result for review.',
    stories:selected.map(i=>({id:i.id,summary:i.id===english.id?i.excerpt:summary}))};
@@ -206,7 +221,24 @@ export async function checkBriefingListingEnrollment(pool:Pool){
   assert.deepEqual(await editionState(),{editions:2,editor:'done',origins:4,summary});
   assert.equal(await transaction(async db=>(await db.query('SELECT status FROM jobs WHERE id=$1',['prepare:'+slot.id])).rows[0].status),'done');
   assert.equal(await position(),3);
-  assert.equal(await turn(),'1');
-  console.log('PASS: exact legacy translation provenance and holds, edition summary/enqueue atomic recovery, and idle turn crash/replay without a claim.');
+  assert.equal(await turn(),'9');
+
+  // Use the ordinary scheduler on the tenth committed turn. Newer jobs get
+  // higher priorities, but the verified oldest job still wins.
+  const oldestKey=translationKey({...editorItem,summary});
+  await transaction(async db=>{
+   await db.query("UPDATE translations SET available_at=now()+interval '1 hour' WHERE key=$1",[unprovenKey]);
+   await db.query("UPDATE translations SET created_at=now()-interval '30 days',priority=0 WHERE key=$1",[oldestKey]);
+   await db.query("UPDATE translations SET priority=99 WHERE key<>$1 AND status='pending'",[oldestKey]);
+  });
+  const fair=await transaction(db=>prepareListingClaim(db,randomUUID(),{expiredKeys:[],claimedKey:oldestKey}));
+  const fairOp=await begin(fair.mutation);
+  await journal.mutate(fair.mutation,fair.apply,signal);
+  await fence.reconcile(fairOp,signal);
+  assert.equal(await turn(),'10');
+  assert.deepEqual(await transaction(async db=>(await db.query(
+   "SELECT artifact_id FROM public_job_claims WHERE task='translation' AND lease<>$1",[legacyLease])).rows),
+   [{artifact_id:oldestKey}]);
+  console.log('PASS: exact legacy translation provenance and holds, edition summary/enqueue atomic recovery, idle crash/replay, and oldest job on turn ten.');
  }finally{await pool.query(`DROP SCHEMA "${namespace}" CASCADE`);}
 }
