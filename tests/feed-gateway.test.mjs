@@ -64,7 +64,7 @@ function networkGuard(t, local = null) {
   });
 }
 
-async function setup(t, local) {
+async function setup(t, local, receiptHooks) {
   networkGuard(t, local);
   const trace = [];
   const current = new Map();
@@ -176,6 +176,7 @@ async function setup(t, local) {
       };
     } },
     async recordFirstServe(event) { receipts.push(event); },
+    ...receiptHooks,
   };
   const context = { waitUntil(task) { tasks.push(task); } };
   let dispatch = createFeedGateway(deps);
@@ -587,4 +588,69 @@ test('only authenticated original legacy scope can be handed to the dormant orig
   assert.deepEqual(edge.trace, []);
   await edge.drain();
   assert.deepEqual(edge.receipts, []);
+});
+
+test('a replay-safe journal receives the identical receipt after a lost durable acknowledgment', async t => {
+  const ackLost = new Error('Fixture lost the committed append acknowledgment');
+  const attempts = [];
+  const committed = new Map();
+  let edge;
+  edge = await setup(t, undefined, {
+    async recordFirstServe(event, signal) {
+      signal.throwIfAborted();
+      attempts.push(event);
+      assert(Object.isFrozen(event));
+      const prior = committed.get(event.operationId);
+      if (prior) {
+        assert.deepEqual(event, prior);
+        return;
+      }
+      const approved = edge.fence.get(feedUrls.rss);
+      assert.equal(event.releaseId, approved.releaseId);
+      assert.equal(event.generation, approved.generation);
+      assert.equal(event.epoch, approved.epoch);
+      assert.equal(event.manifestCid, approved.manifest.cid);
+      assert.equal(event.servedAt, edge.state.now);
+      committed.set(event.operationId, structuredClone(event));
+
+      // The fixture separates the already-committed observation from later
+      // authority. The acknowledgment retry cannot create a new served event.
+      edge.state.now++;
+      edge.install(feedUrls.rss, edge.withdrawal(feedUrls.rss));
+      throw ackLost;
+    },
+    shouldRetryFirstServe: error => error === ackLost,
+  });
+  const servedAt = edge.state.now;
+  const result = await edge.request(feedUrls.rss);
+  assert.equal(result.status, 200);
+  assert.deepEqual(Buffer.from(await result.arrayBuffer()), bodies.rss);
+  await edge.drain();
+  assert.equal(attempts.length, 2);
+  assert.strictEqual(attempts[0], attempts[1]);
+  assert.equal(attempts[0].servedAt, servedAt);
+  assert.equal(committed.size, 1);
+  assert.equal(edge.state.now, servedAt + 1);
+  assert.equal((await edge.request(feedUrls.rss, { headers: { 'If-None-Match': result.headers.get('ETag') } })).status, 404);
+  await edge.drain();
+  assert.equal(attempts.length, 2);
+});
+
+test('journal failures retry only on explicit replay-safe authorization and at most once', async t => {
+  for (const [label, retry, expected] of [['without authorization', undefined, 1], ['terminal', () => false, 1],
+    ['bounded retry', () => true, 2]]) {
+    await t.test(label, async leaf => {
+      const deliveries = [];
+      const edge = await setup(leaf, undefined, {
+        recordFirstServe: async event => { deliveries.push(event); throw Error('Fixture append rejected'); },
+        shouldRetryFirstServe: retry,
+      });
+      const response = await edge.request(feedUrls.rss);
+      assert.equal(response.status, 200);
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), bodies.rss);
+      await edge.drain();
+      assert.equal(deliveries.length, expected);
+      assert.ok(deliveries.every(event => event === deliveries[0]));
+    });
+  }
 });

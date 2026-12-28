@@ -511,3 +511,53 @@ test('loopback HTTP exercises the real Feed Fetch handlers at the public Wire an
     });
   }
 });
+
+test('Wire and RSS reject expiry at the response decision, including HEAD and 304', async t => {
+  const startedAt = Date.parse('2026-12-27T12:00:00Z');
+  for (const variant of ['wire', 'rss']) {
+    await t.test(variant, async group => {
+      for (const [label, init] of [
+        ['GET', {}], ['HEAD', { method: 'HEAD' }],
+        ['304', { headers: { 'If-None-Match': '*' } }],
+      ]) {
+        await group.test(label, async leaf => {
+          let reads = 0;
+          const edge = setup(leaf, {
+            clock: () => (++reads < 3 ? startedAt : startedAt + 1_000),
+            recordFirstServe: () => assert.fail('Expired response cannot produce a receipt'),
+            shouldRetryFirstServe: () => assert.fail('No receipt was delivered'),
+          }, variant);
+          const response = await edge.request(init);
+          assert.equal(response.status, 503);
+          assert.equal(response.headers.get('etag'), null);
+          assert.equal(await response.text(), '');
+          assert.equal(edge.counts.authority, 2);
+          assert.equal(reads, 3);
+          await edge.drain();
+          assert.deepEqual(edge.events, []);
+        });
+      }
+    });
+  }
+});
+
+test('a disconnect at the final response decision queues no receipt', async t => {
+  const startedAt = Date.parse('2026-12-27T12:00:00Z');
+  const controller = new AbortController();
+  let reads = 0;
+  let queued = 0;
+  const edge = setup(t, {
+    clock: () => {
+      if (++reads === 3) controller.abort();
+      return startedAt;
+    },
+    recordFirstServe: () => { queued++; },
+  });
+  const result = await edge.request({ signal: controller.signal });
+  assert.equal(result.status, 503);
+  assert.equal(result.headers.get('etag'), null);
+  assert.equal(await result.text(), '');
+  await edge.drain();
+  assert.equal(edge.counts.authority, 2);
+  assert.equal(queued, 0);
+});

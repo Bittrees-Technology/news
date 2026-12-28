@@ -4,7 +4,7 @@ import { createFeedRssHandler, createFeedSemanticArchiveHandler, createFeedWireH
 
 export const feedPayloadCacheName = 'bittrees-feed-payload-v1';
 
-function bindFeedReader({ authority = {}, mirrors, cacheStorage, recordFirstServe, clock = Date.now }) {
+function bindFeedReader({ authority = {}, mirrors, cacheStorage, recordFirstServe, shouldRetryFirstServe, clock = Date.now }) {
   const stores = new Map(mirrors);
   const mirrorIds = [...stores.keys()];
   const pinnedKey = authority.publicKeySpki;
@@ -25,7 +25,7 @@ function bindFeedReader({ authority = {}, mirrors, cacheStorage, recordFirstServ
         readCurrent, readFence, readManifest });
       return (await observer)(request);
     };
-    return createHandler({ observe, mirrors: stores, cache, recordFirstServe, clock });
+    return createHandler({ observe, mirrors: stores, cache, recordFirstServe, shouldRetryFirstServe, clock });
   };
 }
 

@@ -159,8 +159,10 @@ function currentPublication(value, nonce, now, mirrorIds, representation) {
 // observe must verify News's signed, nonce-bound current decision and matching approved
 // manifest, including custody availability. It has no reader database fallback. The
 // supplied mirror functions are fixed by the deployment and must bound their streams.
+// shouldRetryFirstServe is opt-in. The source-owned sink must be durable and
+// replay-safe on operationId before classifying a failed delivery as retryable.
 // Bind cache to a dedicated, named Cache that cannot answer the public URL directly.
-function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, clock = Date.now }, representation) {
+function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, shouldRetryFirstServe, clock = Date.now }, representation) {
   const approvedMirrors = new Map(mirrors);
   let flight;
   const pendingReceipts = new Set();
@@ -224,8 +226,14 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
     pendingReceipts.add(input);
     const task = (async () => {
       const operationId = await digest(encoder.encode(input));
+      const receipt = Object.freeze({ ...identity, servedAt, operationId });
       const signal = AbortSignal.timeout(mirrorDeadlineMs);
-      await within(signal, () => recordFirstServe({ ...identity, servedAt, operationId }, signal));
+      try {
+        await within(signal, () => recordFirstServe(receipt, signal));
+      } catch (error) {
+        if (signal.aborted || shouldRetryFirstServe?.(error) !== true) return;
+        await within(signal, () => recordFirstServe(receipt, signal));
+      }
     })().catch(() => {}).finally(() => pendingReceipts.delete(input));
     extend(context, task);
   }
@@ -257,11 +265,13 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
         const tag = value.trim().replace(/^W\//, '');
         return tag === etag || tag === '*';
       });
-      if (representation === semantic && clock() >= Math.min(after.expiresAt, after.identity.validThrough)) return unavailable();
+      const servedAt = clock();
+      if (signal.aborted || !Number.isSafeInteger(servedAt) || servedAt >= after.expiresAt ||
+          (representation === semantic && servedAt >= after.identity.validThrough)) return unavailable();
       if (matches) return new Response(null, { status: 304, headers });
       if (request.method === 'HEAD') return new Response(null, { headers });
       const response = new Response(bytes, { headers });
-      record(before.identity, clock(), context);
+      record(after.identity, servedAt, context);
       return response;
     } catch {
       return unavailable();
