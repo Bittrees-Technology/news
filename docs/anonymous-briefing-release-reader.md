@@ -710,3 +710,31 @@ existing independent fence can advance a Wire/RSS pair only for one
 matching source, including the existing unfiltered pair. Withdrawal or
 a restored generation follows the same fail-closed rules. There is no
 production registry, binding, route activation or signer change.
+
+## Dormant Feed History multipart contract
+
+Register up to eight exact `https://feed.bittrees.org/history.json` URLs in
+`createFeedSourcePublicationScope`. Each uses the existing microsecond
+`before` cursor and may carry one registered public `source`. Resolve the
+legacy first decoded values at trusted original ingress before any response
+cache. Use the resulting canonical URL and the `news:feed-history-reader`
+audience for signing. The reader accepts only canonical URLs. A bookmark is
+an ordering position even if its anchor is withdrawn. An inner withdrawal
+must close or replace the current generation for affected pages.
+
+`packFeedHistory` packages the exact approved JSON as 1–4 contiguous files
+of at most 60,000 bytes, plus a canonical v1 index of at most 4,096 bytes.
+The signed manifest names the index by CID, digest and length. The index
+names each ordered part and commits to the complete byte count and hash.
+Place the manifest, index and parts in the same custody reservation and
+verify all retained files before installing the generation. The original
+body and SHA-256 ETag survive assembly unchanged. Unsupported or oversized
+artifacts are held. No truncated or re-encoded response is produced.
+
+`createFeedHistoryResponse` checks signed current authority and an
+independent fence before the read and again before admitting the response.
+Only verified bytes can yield a 200 or 304. Known withholding yields 404
+and unavailable, expired or inconsistent custody/authority yields retryable
+503. The adapter sends no-store headers and has no legacy reader fallback.
+The final decision controls response admission. Bytes already handed off
+cannot be recalled. The default route has no binding to this adapter.
