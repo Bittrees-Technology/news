@@ -582,3 +582,131 @@ No automatic rollback to an older public view is allowed. Remaining
 enrollment includes the client key, reviewer/publisher routing, audited
 recovery for stuck operations, safe downstream indexing and the verified
 offsite serving and monotonic authority bindings.
+
+### Local operator proof for one existing pin
+
+The dormant `proveLocalBriefingPin` adapter accepts an operator permit for
+one exact archived original CID and its signed approved public display CID.
+The permit must come from the authorized News operator context with the
+same current release ID, epoch, display length and digest. Supply the verified
+local manifest and the existing signed current reference and independent
+withdrawal observer. The adapter has no listener. Operator identity must come
+from an authenticated local binding. A request header or shared service user
+does not establish that identity.
+
+A permit expires within five minutes and uses one durable marker in a private
+local state directory provisioned by the operator. A failed or ambiguous
+attempt consumes its permit. The runner must establish that both fixed
+loopback endpoints belong to the same primary Kubo instance and prevent
+configuration drift for the duration before issuing a permit. The adapter
+checks recursive pinning and `Gateway.NoFetch` before and after the single
+bounded gateway GET. It checks the signed publication again before returning
+only a digest/length receipt. It cannot grant access, pin a file, serve a
+public request, or provide an independent offsite mirror.
+
+### Final authority observation and HTTP handoff
+
+For a future D1-backed reader, the last observation must read the authoritative
+primary after the mirror body is buffered and verified. Use the primary-only
+database binding or a **new** `withSession('first-primary')` with that read as
+its first statement. An existing session can read a replica on its second
+statement, and a bookmark supplies a lower bound. Keep comparing the complete
+signed head against the independent, non-restored high-water authority. A
+primary read alone cannot detect an older database restored in place.
+
+The handler admits a response at its last successful current-authority
+decision. A withdrawal that closes the gate before this decision prevents
+admission, even when the request already holds an old ETag and verified mirror
+bytes. Divergent, missing or unavailable authority yields 503. Fresh coherent
+withdrawal yields 404. Neither path returns any protected payload, old 304,
+or first-serve work. Confirming at the handler does not cover intervening edge
+caches or the runtime's later HTTP handoff.
+
+The loopback qualification pauses after the handler has admitted and buffered
+a response, before Node writes its headers. The next request sees the committed
+withdrawal and is denied. The paused response can still be written after
+withdrawal. A stronger promise that the server emits no previously admitted
+bytes after acknowledging withdrawal requires a shared admission and drain
+fence. The writer must close admission first, wait for or cancel admitted
+responses through their tracked handoff, and acknowledge only when the drain
+is complete. If that cannot be established, the gate stays closed and drain
+remains unconfirmed. Already delivered bytes and bytes buffered outside the
+server's control cannot be recalled. No drain or D1 binding is mounted here.
+
+### Binary custody and restore capacity
+
+The dormant custody adapter models the documented D1 Workers binding
+conversion: an exact ArrayBuffer parameter is stored as a BLOB and read
+back as an array of bytes. The disposable SQLite tests use the same
+parameterized statements and model only that boundary conversion. Readback
+checks the complete CID, digest and length before permitting the caller to
+use the bytes. A 60,000-byte BLOB needs 120,003 SQL characters as a bare hex
+literal even before adding the statement, beyond D1's 100,000-byte SQL
+statement limit. The earlier 49-byte console test provides no evidence for
+that transport. The shared reader limit stays 60,000 bytes. A valid
+61,440-byte legacy UnixFS block is still outside this adapter's scope.
+
+Budget each custodian separately for the distinct union of all manifest
+and artifact CIDs in active, staged and last-safe rollback views. Count an
+identical reference once per store, charge explicit per-file overhead, add
+actual other storage and reserve space. Measure real database page/index
+and backup overhead separately and take a fresh provider usage reading
+before any use. Serialize admissions so two staging operations cannot
+independently spend the same headroom. The forecast neither creates a store
+nor deletes data. Keeping old bytes for rollback does not authorize them
+after a withdrawal or superseded generation.
+
+### Reserved private staging
+
+The same permalink publisher now derives a stable release and operation ID
+from the exact signer, alias, approval fingerprint, epoch, policy and
+previous install. The optional custody adapter binds that identity to the
+ordered verified file descriptors and one store. The existing retention
+owner must supply a linearizable snapshot of active, staged and last-safe
+views, capacity policy and outstanding reservations. Its CAS must compare
+the revision of that entire snapshot and verify the exact current source
+authority atomically. A store unable to supply those guarantees has no
+binding. The adapter does not replace the publication fence or its
+existing install and receipt checks.
+
+Admission precedes any private BLOB write; a lost acknowledgment leaves
+the reservation counted. An exact replay probes for verified bytes and
+copies only confirmed missing files. An unavailable or corrupt read is not
+evidence of absence. A same-operation descriptor mismatch or an unapproved
+reserve change fails closed. Source authority is checked again around
+staging and on readback. A revocation racing storage may leave private
+bytes or an uncertain reservation held; only the publisher's guarded
+installation can establish public eligibility. No automatic release,
+eviction, TTL, or policy update is supplied. Recovery must reconcile
+outstanding reservations with the existing owner and actual custody before
+removing them. Simultaneous retries of an absent file can still make
+idempotent duplicate transfer attempts; no at-most-once network claim is
+made.
+
+An existing 61,440-byte legacy permalink cannot use this 60,000-byte
+staging boundary. Hold it until an independently validated, approved
+recompile produces a new exact artifact with its own immutable identity.
+Never truncate or alter the approved artifact in custody. The fixture
+exercises SQLite CAS and crash/replay with no production authority,
+credential, binding or resource attached.
+
+### Registered source-filtered Feed scopes
+
+The dormant Feed source selector takes the active public catalog IDs
+(excluding private and retired sources) and an explicit approved subset
+of at most 64 IDs. Catalog membership alone grants no permission or legacy
+fallback. Use the selector only on the provider-authenticated original
+HTTPS URL before rewriting or caching. Wire and RSS respect the first
+decoded source value, including accepted legacy encodings and repeats.
+An empty or unknown first value cannot be rescued by later values.
+Known but unregistered IDs get a separate denial classification.
+
+Only the exact canonical URL containing one source parameter may be
+signed or passed to the shared verifier. The existing current-decision
+and manifest signatures cover this full URL and the exact artifact
+CID/digest/length. A source may share immutable body bytes with another
+source while their manifests and authorities remain distinct. The
+existing independent fence can advance a Wire/RSS pair only for one
+matching source, including the existing unfiltered pair. Withdrawal or
+a restored generation follows the same fail-closed rules. There is no
+production registry, binding, route activation or signer change.

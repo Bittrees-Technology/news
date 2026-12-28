@@ -26,7 +26,7 @@ function sourceRows() {
   return rows;
 }
 
-async function fixture() {
+async function fixture(initialGeneration = 1) {
   const route = publicationRoute(url);
   const scope = {version: 1, issuer: 'https://news.bittrees.org', ...route};
   const source = sourceRows();
@@ -39,6 +39,8 @@ async function fixture() {
   const incarnation = randomUUID();
   let head, sourceRevision, record, installed, serial = 1, authorityOnline = true, fenceOnline = true;
   let available = fixtureMirrors.slice(), broken = new Set(), afterFile, currentCalls = 0;
+  let retainedHead;
+  const observedGenerations = [];
   async function pin(value, kind) {
     const body = Buffer.isBuffer(value) ? value : Buffer.from(canonical(value));
     const ref = await describeFile(body);
@@ -96,7 +98,7 @@ async function fixture() {
     },
   }});
   async function set(versions, {epoch, hold = false, finish = true} = {}) {
-    const generation = (head?.generation ?? 0) + 1;
+    const generation = head ? head.generation + 1 : initialGeneration;
     const identity = {incarnation, generation, epoch: epoch ?? head?.epoch ?? 1, policyDigest: 'a'.repeat(64),
       releaseId: hold ? null : randomUUID()};
     const artifact = hold ? null : await pin({version: 1, listings: versions.map(v => v.entry)}, 'registry');
@@ -120,8 +122,10 @@ async function fixture() {
     async readCurrent({nonce}) {
       currentCalls++;
       if (!authorityOnline) throw Error('fixture authority offline');
-      return seal(domains.current, {...scope, ...head, kind: 'news-current-publication', nonce,
-        issuedAt: now, expiresAt: now + 1000, availableMirrors: head.status === 'withheld' ? [] : available});
+      const observed = retainedHead ?? head;
+      observedGenerations.push(observed.generation);
+      return seal(domains.current, {...scope, ...observed, kind: 'news-current-publication', nonce,
+        issuedAt: now, expiresAt: now + 1000, availableMirrors: observed.status === 'withheld' ? [] : available});
     },
     readFence: fence.readFence,
     async readManifest({cid}) { return files.get(cid)?.body; },
@@ -137,7 +141,9 @@ async function fixture() {
   }});
   const first = await project(source);
   await set([first]);
-  return {source, first, reads, project, set, fence, count: () => currentCalls,
+  return {source, first, reads, project, set, fence, observedGenerations, count: () => currentCalls,
+    retainCurrent() { retainedHead = structuredClone(head); },
+    readPrimary() { retainedHead = undefined; },
     serving: (kind, path = '/briefings', init) => serve(new Request(new URL(path, url), init), kind),
     useMirror() { available = ['fixture-offsite']; },
     breakFile(kind) { broken.add(kind); },
@@ -304,6 +310,47 @@ test('withdrawal after file selection returns a body-free HEAD 404 and blocks HT
     const text = await blocked.text();
     if (method === 'HEAD') assert.equal(text, '');
     assert.doesNotMatch(text, /Synthetic title|fixture-flight/);
+  }
+});
+
+test('a lagging session cannot release warm listing bytes or acknowledge an old ETag after generation 42 commits', async () => {
+  for (const representation of ['html', 'rsc', 'json']) {
+    const f = await fixture(41);
+    const path = representation === 'json' ? f.first.firstBody.nextApi : '/briefings';
+    assert.ok(path);
+    f.useMirror();
+    const warmed = await f.serving(representation, path);
+    assert.equal(warmed.status, 200);
+    assert.match(await warmed.text(), /Synthetic title/);
+    const headers = {'If-None-Match': warmed.headers.get('etag')};
+    assert.equal((await f.serving(representation, path, {headers})).status, 304, 'same ETag matches before withdrawal');
+
+    const mirrorRead = Promise.withResolvers(), resume = Promise.withResolvers();
+    f.afterRead(async kind => {
+      if (kind === representation) { mirrorRead.resolve(); await resume.promise; }
+    });
+    const waiting = f.serving(representation, path, {headers});
+    try {
+      await Promise.race([mirrorRead.promise, waiting.then(() => assert.fail('missing paused mirror read'))]);
+      assert.deepEqual(f.reads.at(-1), {kind: representation, mirror:'fixture-offsite'});
+      f.retainCurrent(); // The second statement in an old session can still read 41.
+      await f.set([], {hold: true, epoch: 2});
+      const fence = await f.fence.readFence({url, signal: pending()});
+      assert.equal(fence.generation, 42);
+      assert.equal(fence.status, 'withheld');
+    } finally { resume.resolve(); }
+
+    const blocked = await waiting;
+    assert.equal(blocked.status, 503);
+    assert.equal(blocked.headers.get('etag'), null);
+    assert.doesNotMatch(await blocked.text(), /Synthetic title|fixture-flight:/);
+    assert.deepEqual(f.observedGenerations.slice(-2), [41, 41]);
+    f.readPrimary(); // A new primary observation sees 42 instead of the bookmark floor.
+    const withdrawn = await f.serving(representation, path, {headers});
+    assert.equal(f.observedGenerations.at(-1), 42);
+    assert.equal(withdrawn.status, 404);
+    assert.equal(withdrawn.headers.get('etag'), null);
+    assert.doesNotMatch(await withdrawn.text(), /Synthetic title|fixture-flight:/);
   }
 });
 
