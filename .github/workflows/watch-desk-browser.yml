@@ -1,0 +1,37 @@
+name: Watch Desk browser qualification
+on:
+  pull_request:
+    paths:
+      - 'public/watch-desk/**'
+      - 'app/watch-wire/**'
+      - 'tests/watch-desk-wire-demand.browser.cjs'
+      - '.github/workflows/watch-desk-browser.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'public/watch-desk/**'
+      - 'app/watch-wire/**'
+      - 'tests/watch-desk-wire-demand.browser.cjs'
+      - '.github/workflows/watch-desk-browser.yml'
+permissions:
+  contents: read
+jobs:
+  watch-desk-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Watch Desk Wire and word-map lifecycle
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: |
+          set -eu
+          export CHROMIUM_EXECUTABLE="$(command -v google-chrome)"
+          test -x "$CHROMIUM_EXECUTABLE"
+          npm exec --yes --package=playwright@1.63.0 -- sh -eu -c '
+            export PLAYWRIGHT_MODULE="$(dirname "$(readlink -f "$(command -v playwright)")")"
+            node --disable-warning=ExperimentalWarning --test tests/watch-desk-wire-demand.browser.cjs
+          '

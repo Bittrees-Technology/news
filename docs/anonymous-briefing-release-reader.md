@@ -173,3 +173,412 @@ this function does not atomically couple an external source transaction to a
 network socket or recall bytes already delivered. No signature/lease or TTL
 alone supplies that missing guarantee. Production identity, independent replica,
 withdrawal fencing and interactive route parity remain unverified and unmounted.
+
+## Dormant anonymous listing compiler
+
+`readBriefingListingSnapshot` accepts a source-cut callback on the same
+repeatable-read connection as the existing reader gates. The callback must
+return a complete cut of affected item IDs, or explicitly request a complete
+bootstrap. It must include newly eligible rows that share a publication
+timestamp, the effects of translation or source changes, rows that disappeared,
+and any closed and reopened approval. A source change advances the cut identity
+even when the resulting display and its publication timestamp stay equal.
+Wall-clock timestamps, a latest-row query, and a processing cursor alone are
+insufficient.
+
+The compiler builds the existing listing registry, eight-item pages, ordered
+continuation directory, and exact approved step payloads. Pinned briefings use
+the current Briefings alias and retain their original source URL. Eligible
+unpinned briefings retain their current story path and null CID. It never uses a
+mutable source body as an IPFS document. It preserves the exact PostgreSQL
+microsecond plus item-ID sort key. A trusted publication renderer must provide
+HTML, with RSC optional. The tests supply a synthetic renderer. A production
+renderer, browser-compatible continuation handling, and global short-ID
+uniqueness beyond the compiled cohort still need qualification.
+
+The compiler tracks the last accepted cut and hashes each approved display once.
+An unchanged result reuses the entire listing. An additive cut can keep one
+previous view. Any replacement, withdrawal, policy change, or intervening loss
+of authority retires old views. The runtime fence still verifies today's
+authority before using any retained view. At most 128 changed IDs are admitted
+per delta, with a complete bootstrap capped at 8,192 rows and 65,536 fetched
+candidate rows. File size is capped at 60,000 bytes, and unique release bytes
+at 32 MiB. Limits fail the whole candidate. A bootstrap query can still examine
+more rows inside PostgreSQL than it returns. These limits do not establish that
+a production bootstrap fits. The v1 page descriptor binds its edition and
+snapshot. A changed edition rebuilds its bounded page descriptors and exact
+navigation representations while reusing unchanged content-addressed steps.
+Coalesce source changes into bounded publisher cuts. Per-item rebuilds of
+full history should not be scheduled.
+
+### Publication and withdrawal integration
+
+The earliest application-owned mutation seams are:
+
+- `reviewBriefingSemantics` locks the public item and current document, then
+  writes the exact fingerprint decision and audit in one transaction.
+- `reviewTranslation` locks and checks the exact translation result before its
+  decision and audit. Translation settlement in `lib/translation.ts` can
+  invalidate a prior result and also needs to map affected items.
+- `saveStory` first installs the leased draft and `saveStoryCid` updates the
+  pin and inserts its immutable version in their existing transactions.
+- `storeItems` changes title, source evidence, metadata and archive selection
+  in its own transaction. Public summary writers in `editor-worker.ts` and
+  `publish.ts`, separate archive maintenance, and policy/source catalogue
+  changes must be reconciled before relying on the journal. The private
+  newspaper workflow in `reviewed-publication.ts` is a different authority.
+
+No single current writer owns all these mutations. The live hook is dormant.
+An activation needs a complete journal and a current-generation fence that
+closes before eligibility changes are externally observable. Begin on the
+existing independent fence before changing source visibility. Reconcile
+unknown outcomes using current committed readback. Condition source install on
+the exact source cut and prior installed generation in one transaction. Sign
+the existing shared manifest domain and require private stage and exact byte
+readback of its signed manifest and every required descriptor at both independent
+stores. Reused CIDs remain in the readback plan. A private staging receipt
+carries zero authority to serve. On rollback, a publisher restored behind the
+independent fence cannot open a retired view.
+
+Fixture tests use the published reader and its synthetic PostgreSQL approvals,
+then separately exercise two private byte stores and the existing signed
+observer, atomic fence and listing reader. These tests establish no production
+mirror, approval journal, staging capability or serving contract.
+
+## Source mutation journal and guarded install rehearsal
+
+The journal adapter is dormant. Its journal and install DDL lives only in the disposable
+PostgreSQL check and is absent from application migrations. A singleton row
+serializes committed mutations and stores the last exact install. A bounded operation ledger prevents a later plan from reusing a historic install ID. An event
+records a stable operation ID, a content-bound source revision, sorted affected
+item IDs, a monotonic position, and a conservative closed-approval marker. The
+reviewed caller derives the intent digest from its complete inputs, including
+the original revision, lease or decision. The journal carries no source text.
+A committed mutation, its position and its journal record share one transaction.
+A repeated identical operation returns its receipt without applying the source
+write again. Conflicting reuse fails. The rehearsal holds after 4,096 committed
+events; a single cut reads at most 128 consecutive events and 128 distinct IDs.
+Gaps, stale checkpoints and larger cuts fail closed. No compaction or retention
+change is included.
+
+Mutation requires an exact pending **withheld** plan from the same independent
+store used by the shared fence. The source transaction binds the plan to the
+incarnation, previously installed generation and source revision, mutation
+operation and next revision. It writes the editorial mutation and marker
+together. While that operation is pending, the independent fence cannot return
+serving authority. The held install reconciles only after current PostgreSQL
+readback confirms the same operation. Publication then uses a separate exact
+pending plan for the installed source cut. A receipt from an older cut, a
+different manifest or operation, or a restored older database cannot reopen the
+fence. The eventual transport must supply the authenticated linearizable
+pending-plan read. The fixture uses an independent in-memory compare-and-swap
+store and a separate real PostgreSQL database for source state.
+
+| Writer seam | Current qualification and remaining work |
+|---|---|
+| `briefing-semantic-review.ts` `reviewBriefingSemantics` | Disposable test uses the real fingerprint, row locks, decision and audit SQL on the journal transaction. The normal route still uses its existing transaction. A production caller must bind the full reviewed decision to the exact pending operation after site authorization. |
+| `translation-review.ts` `reviewTranslation` | Disposable test runs the real translation fingerprint, result lock, decision and audit SQL. The trusted origin fixture supplies a reverse mapping for enrolled jobs. Existing diagnostics, review routes and legacy jobs have no production mapping. |
+| `translation.ts` result settlement, lease defer/expiry and stale/failed disposition | The dormant adapters resolve the persisted origin and check source, payload and claim in the journal transaction. The fixture proves exact claim and expiry scopes, rollback, and exact reapproval. Legacy or held items without matching origin, idle scheduler turns, and `quality-review.ts` decision replacement still need production coverage. |
+| `collect.ts` `storeItems` and direct item writes | The dormant adapter journals only the exact accepted public IDs from the existing upsert. It checks the entire planned set in the same transaction. An unexpected ID, private write or losing provider revision incorrectly included in the plan aborts successful siblings and queue resets. The candidate plans must come from the collector and reconcile safely when they disagree. Other item and lifecycle writers stay unmounted. |
+| `story-documents.ts` `saveStory`, `saveStoryCid` | The dormant pin-receipt adapter uses the existing public approval and lease checks, binds the full CID and item, and journals the current-row update, immutable version and outcome atomically. The fixture covers stale leases and rollback. `saveStory`, actual Kubo pin work and maintenance/cleanup stay unmounted. |
+| Archive/history operations on Acer or database maintenance | Unwired. Protect archived fallback and aliases during replacement, cleanup, restoration and cutover. No archive or cleanup scripts were run for this check. |
+| `editor-worker.ts`, `publish.ts`, `coverage-store.ts` and source or display policy | The extractive summary SQL seam is qualified locally. The actual edition result and fallback publisher are unenrolled. Track any effect on approved display and ordering, including translation keys and future time boundaries. Policy version changes require new qualification; refresh must never renew an obsolete decision. |
+| `reviewed-publication.ts` | Private newspaper authority. It is outside this anonymous listing journal. |
+
+Real writer installation still needs full coverage, lock-order and latency
+review, safe capacity/retention with restart reconciliation, and an independent
+production fence and mirror. A conservative rewind keeps the independent gate
+closed. If a restored source is behind a pending operation, reconcile the
+current source and independent state before permitting any recovery write.
+
+The candidate writer intents are size-bounded, stable and built before the
+external pending-withheld plan. Each applies the original SQL through the
+journal connection. The listing translation lookup covers one current
+approved source projection, including the archived fallback when it is the
+selected display. A worker result contains a key and lease, but no trusted item
+ID. The dormant binding resolves an item from the immutable enqueue association
+and verifies the exact current projection. Unknown or obsolete provenance fails
+closed, including unrelated or historical-only cohorts. A production scheduler still needs a
+source-owned identity and complete coverage of claims, approval changes, and
+source/archival mutations. It must not infer ownership by scanning or accepting
+provider payload text.
+
+The production entry points still use their original transactions. No caller
+mounts the journal, storage adapter, publisher or Kubo writer. The archive test
+validates receipt SQL using a synthetic CID. It does not run cleanup, and a
+reader withholding after evidence changes does not delete the archive row.
+
+### Translation provenance and additional writer qualification
+
+The dormant producer derives the translation key and exact input from the
+current public reader projection. It uses the existing queue insertion SQL
+and writes one key-to-item association in the same PostgreSQL transaction.
+An existing queue row needs the same payload. The association has foreign keys
+to both the queue key and public item, and cannot be rebound by a result
+caller. Settlement resolves the key from that association, rechecks current
+reader input and verifies the recorded public claim's lease, phase and exact
+content revision. Legacy jobs without origin, a changed source, a corrupt
+association or payload, and a mismatched claim are held. Nothing scans source
+text to guess a historical key.
+
+The candidate claim adapter plans exact keys and resolves their affected IDs
+from the origin table. In the journal transaction, the expiry set is bounded
+and checked against all eligible terminal expiries. The real scheduler still
+chooses by the existing turn, ordering and lease query. A different winner,
+an unexpected expiration or missing provenance rolls back the lease, expiry,
+job ledger and turn together. Empty turns have no affected IDs and still
+belong to the existing unmodified scheduler. Production routing needs complete
+enrollment of all public translation producers, planning for idle and legacy
+jobs, and lock order/operational review. The exact source preparation uses
+PostgreSQL microseconds so a current item written in the same transaction is
+eligible for mapping.
+
+The draft adapter locks the public item and verifies its evidence revision and
+exact generation claim before calling the existing draft writer. The summary
+adapter checks the same source revision, verifies an exact excerpt, then calls
+the SQL helper shared with the existing editor. The actual editor result also
+enqueues translation through a separate pool path, and the fallback edition
+publisher makes separate summary writes. Neither is enrolled. Catalogue
+changes, direct evidence/ownership mutations, legacy diagnostics and
+historical-only translation producers still need full inventory and review.
+
+The saved Acer `archive-news.mjs` calls
+`recovery_control.archive_news_timings` after existing matching backup proof.
+The SQL deletes only aged, exact-fingerprint `processing_stages` timing rows.
+The disposable check exercised that predicate and left the journal position
+and source revision unchanged. It did not run the Acer job or change its
+retention. Content-changing archive recovery remains an operator operation
+behind the independent fence. An older restore cannot recreate a trusted
+origin by inference or advance a newer independent serving generation.
+
+No production writer is connected to these adapters.
+
+### Exact selection and pending release recovery
+
+The dormant compiler uses the PostgreSQL transaction's UTC microsecond
+timestamp for eligibility, ordering and the source checkpoint. The exposed
+snapshot keeps the existing millisecond ceiling. Crossing a stored eligibility
+time can produce an incremental cut under the same journal revision, even when
+the public timestamp stays the same. Each cut gets a distinct signed release
+identity even when it reuses every prior view and content byte. A replacement
+retires the preceding view. The planner also records the next known boundary and stops if the
+crossed changes exceed its bound or translation provenance is missing.
+No scheduled activity is added. Before binding a real source, qualify the
+clock query with realistic indexes and historical data, and enroll all source
+writers that can change membership or the next boundary.
+
+The pending adapter stores the exact operation, source position and cutoff,
+manifest and artifact together on the independent fence before installation.
+A restart recovers that record and requires a fresh exact source check plus
+complete byte readback at both custodians. A source receipt can prevent
+replaying the install after a lost acknowledgment. It does not open the fence
+by itself. The final compare-and-swap conditions atomically on the store
+revision and the store's own half-open time window. A read at or after the
+boundary is unavailable even with the previous artifact in cache. A window
+that closes before the public millisecond activation cannot be installed.
+Use the persisted exact operation ID throughout; a replacement restore must
+first invalidate the independent revision and keep serving closed.
+
+This requires a production store with fresh authoritative time and atomic
+deadline-checked CAS, bounded clock skew between that store and PostgreSQL,
+an authenticated source observation under the same policy and incarnation,
+and verified genuinely independent readback. A disposable check does not
+grant any of those bindings or approve serving a restored snapshot.
+
+### Translation and edition enrollment
+
+Legacy origin recovery accepts one authenticated original enqueue receipt
+from a future reviewed archive adapter. The receipt must name the exact
+public item, source revision, translation key, queued time and immutable
+payload digest, and identify the claim used to link that historical job to
+the current row. The persisted claim must agree with the exact key, lease
+and payload. An absent, conflicting or stale receipt leaves the row held
+from enrollment. Re-enqueueing an old key cannot confer provenance.
+Enrollment records a digest only and does not change results or approve
+translations. The current checked-in enqueue and claim paths do not retain
+an independent original enqueue receipt. Synthetic archive evidence tests
+the protocol. The dormant compiler also holds translated rows missing the
+exact item/key association, even if they have an old editorial approval.
+There is no production evidence adapter or backfill.
+
+The candidate editor completion and publisher-excerpts fallback share the
+existing SQL for the issue and terminal job. The journal binds the exact
+attempt and source inputs, and one transaction writes summaries, compatible
+translation queue rows and their origins, issue, terminal status and
+journal receipt. Source edits, different attempt times and duplicate issues
+abort the candidate write. Jobs with no compatible current briefing,
+older unproven queue rows, generated fallback summaries, and an editor
+dispatch without independently bound attempt identity stay outside the
+candidate. Existing public controllers still use their original path.
+
+The candidate empty translation turn calls the same scheduler with no
+allowed expiries and no allowed claim, then stores a replay-safe receipt
+with its exact previous and resulting turn. It touches neither listing
+revision nor publication gate. An unexpected expiry or claim rolls back
+the turn and any job change. The existing oldest-work turn remains in the
+scheduler. The candidate stops at receipt capacity; production needs
+a bounded retention and restore protocol and an enrolled scheduler owner.
+
+| Callable writer | Candidate coverage and remaining enrollment |
+| --- | --- |
+| `api /jobs/collect`, `collect`, `storeItems` | Exact public upserts, evidence changes and briefing resets already have a dormant adapter. The subsequent pooled `withTranslations(recentPublicWork(...))` producer still needs routing. |
+| `api /editor/claim`, `claimEditor`; `api /editor/result`, `saveEditorResult` | Completion and compatible enqueue have the candidate above. Dispatch still needs an authenticated attempt identity and a handoff to the fenced transaction. |
+| `api /jobs/prepare`, `prepare`; `api /jobs/publish`, `publish` | Trusted publisher-excerpt finalization has the candidate above. The initial job claim, queued editor branch, model-generated fallback and edition publication remain outside it. |
+| `withTranslations` from RSS, delivery/dispatch, edition API, brief/paper APIs and newspaper selection | These call the pooled enqueue helper. Each producer still needs to stop per-reader writes or issue an independently approved publisher command. Named/private paper data stays out of the public listing. |
+| `api /editor/translation/claim`, `claimTranslation` | Nonempty claims and terminal expiry have a dormant affected-key adapter; exact no-work turns now have the receipt adapter. One owner must install and route both, plus separate non-listing translation jobs. |
+| `api /editor/translation/result`, `saveTranslation`; `api /staff/translation-reviews`, `reviewTranslation` | Settlement and review SQL are exercised under the journal. Both require trusted key provenance and authenticated live handlers. Read-only translation status does not enroll or settle work. |
+| Briefing worker claim, retry, draft/result and archive receipt; `saveStory`, `saveStoryCid` | Dormant draft and exact pin receipt adapters exist. Claim/retry are scheduler and lease writes; production needs coordinated routing and an independently verified pin, with no broadened publication. |
+| Staff briefing-semantic review, evidence, catalogue and manual correction paths | Exact review SQL and extractive summary are qualified in fixtures. Source policy changes, diagnostics/manual repairs and direct owner/publisher-field changes still require explicit fenced routing. |
+| Priority/tag maintenance, private curation, timing cleanup and archive/restore | Priority and claims can affect future work; tag/display mutations require enrollment. Owner-scoped curation stays outside public source. Timing-only cleanup has no content effect in the fixture. Actual archive import/restore requires fencing and verified reconciliation before replacing input. |
+
+No handler, scheduler, historical import, production fence or offsite
+mirror is activated by these additions.
+
+### Read-only translation projection and producer
+
+The dormant bare News RSS and anonymous edition source projections reuse the
+existing ranking, completion, English-copy and response code. They read on one
+repeatable snapshot and cannot write translation jobs or source observations.
+They require the exact translated item/key association in addition to the current
+approval. RSS computes its normal body validator after that check. The
+qualification handler keeps responses private to the test with no-store.
+It does not replace the versioned release reader or the serving-time withdrawal
+check. Bare News RSS is distinct from the Feed host wire/RSS routes.
+
+| Existing caller | Ownership and candidate treatment |
+| --- | --- |
+| Bare and named `GET /rss.xml` | Bare source compilation moves to the read-only projection. Named published newspapers and sections remain separate routes. |
+| Anonymous `GET /api/edition` | Exact published edition only. The handler's injection is absent from the live route. |
+| Signed-in edition, `GET /api/feed` / `personal-feed` and `GET /api/saved` | Authentication, preferences, reading and owner scope stay on the native path. Those paths still use the legacy helper and need independent migration. |
+| Newspaper/draft generation | Operator or account-owned workflows stay outside public compilation, even if a particular newspaper is later published. |
+| `jobs/deliver` / `jobs/dispatch` and direct digests | Scheduled delivery remains a separate write-capable producer with its existing consent and recipient gates. It is not a public reader. |
+| `jobs/collect`, editor results and fallback prepare | Candidate collection, draft, extractive summary, pin and semantic review wake the producer in their source transaction. Candidate editor/fallback settle compatible jobs in their own transaction. Their existing live pooled paths remain unenrolled. |
+| `staff/quality` | Candidate translation diagnostics use a separate exact-attempt record so they cannot replace an editorial approval or rejection. The current live endpoint still needs a reviewed migration. |
+
+The producer has no route or schedule. It consumes at most sixteen exact
+wake operations from the indexed durable queue under the same journal and
+closed publication fence. One per-item wake is written in the committed
+source transaction. A missing current briefing or unproven legacy key
+stays recorded with a reason until an authorized source or enrollment
+change wakes it. A native English or newly private item produces no job.
+A current public foreign-language item enters the existing leased translation
+queue with immutable origin. The exact wake is acknowledged in that same
+transaction. The normal claim/settlement/approval gates still apply in
+sequence. Full public-source enrollment, a controlled historical cohort
+reconciliation, and an operator wake/retention policy are required before
+replacing existing producers. No automatic replay, backfill, model access,
+or change to live approval rules is added by this branch.
+
+### Time-driven translation wakes and writer ownership
+
+The dormant scheduler reads the exact installed release operation and
+source-cut evidence through the independent current-control adapter. The
+scheduler can observe a recorded activation after its public time window
+has expired. That observation cannot authorize a public response. A
+pending, withdrawn, mismatched or unproved control state cannot schedule.
+The journal locks the same source singleton as other candidate mutations
+and rechecks the control state before committing scheduling metadata.
+
+A sweep freezes one PostgreSQL microsecond interval and pages over at most
+sixteen distinct item IDs at a time. It records the frozen endpoint and
+cursor through a restart, persists the exact operation receipt with its
+wakes, and checks prior generation, incarnation and source position before
+resuming from a newer release. A newer release cannot jump the last fully
+swept interval. A wake that is already due keeps its original place in
+the queue. Unknown translation origins are recorded as held for the exact
+interval. The producer's authoritative source checks still decide whether
+to create a translation job. No claim, approval, edition, or release pointer
+is written by the temporal sweep. A held race after the final verification
+can leave only scheduling metadata. The separate producer still needs
+the exact new fenced transaction to create queue work.
+
+All candidate production writers should enter through the existing
+authenticated handler, derive their affected IDs from exact current data,
+close or verify independent authority as appropriate, and commit their SQL
+and operation receipt on one source connection. A later receipt readback
+is required before reopening publication. Source transactions are not
+authorized by a result body, browser read, lease UUID alone, or restored DB.
+
+| Callable writer | Candidate and remaining activation work |
+| --- | --- |
+| `api /editor/story/claim` → `claimStory` | Existing selector, per-lane fairness and ledger are exercised. Candidate dispatch still needs an exact selected-ID plan and durable lease delivery receipt before a run may be acknowledged or replayed. |
+| `api /editor/story/retry` → `retryStory` | Candidate uses the real retry SQL with exact artifact, source digest, phase and active lease. Outcome and backoff commit with the operation receipt. The live handler still needs authenticated routing through the journal. |
+| `api /editor/story/result` and `/pinned` | Candidate draft and exact pin adapters exist. Route enrollment must retain server-derived evidence, lease and independent verified CID custody. |
+| Semantic review, translation review and diagnostic review | Reviewer capability and exact current fingerprint remain mandatory. Semantic decision wakes inside the candidate transaction. Diagnostics use a separate record. All live review entry points need routing before the switch. |
+| `jobs/collect`, `scheduleCatalogSources`, `storeItems` and source fixes | Exact public source/evidence upsert and invalidating reset have a candidate. Catalogue scheduler state alone is administrative. Source language, visibility, trusted content policy, attribution and manual repairs need a reviewed policy-digest update and before-write withdrawal rule. |
+| Editor/fallback, per-reader enqueues and delivery | Existing adapter coverage is as above. Candidate public SQL is compiler input only. Scope-specific owners must remove pooled request writes, route necessary publisher events, and keep private/account/delivery objects outside the public release. |
+| Historical reconcile, backfills and restore | Proved queue origins only. A rollback of source, policy or fence identity cannot reauthorize an older release. Operator duties, durable receipts and restart integration remain gated by verified recovery. |
+
+No process or schedule is enabled. Qualify the boundary-query plans and
+receipt retirement at realistic scale before an actual binding. The first
+production proof still needs one authenticated News-owned current-control
+and pin path, independent readback of approved bytes, real withdrawal and
+outage behavior before cache, and verified rollback. MyCloud remains private.
+
+### Authenticated story-claim delivery
+
+The dormant claim path plans against the existing selector and per-lane
+scheduler. Before issuing a lease it re-runs that selector under the
+original locks and requires the exact item, lane, and bounded worker-input
+digest. It also checks the independent currently active publication proof
+and the worker's server-authenticated identity and grant. The authority
+window used for dispatch must still be active. A historical activation
+visible to the administrative clock is insufficient for delivery.
+
+A successful claim commits the usual lease, scheduler turn, and job ledger
+with a compact receipt keyed by worker and sequence. Request identity,
+policy-bound publisher operation, and worker grant are part of the receipt
+digest. No source body or credential is stored with it. A separated
+after-commit read rehydrates the smallest necessary worker fields from the
+exact current source row, locks it, and checks active lease, deadline, source
+authorization, grant, and authority again before handing over work. A lost
+acknowledgment can recover that exact lease with the same sequence and
+plan. Changes after data already crossed the handoff cannot recall it.
+No command is dispatched by the receipt read itself.
+
+One authenticated worker has at most one outstanding deliverable lease.
+An expired receipt is undeliverable. New authorized claims remove at most
+sixteen expired receipt rows at a time. The fixture accepts at most 256
+receipts and 16 distinct worker streams. Stream high-water marks survive
+receipt retirement, so a replay cannot create a fresh lease. Capacity
+exhaustion holds. Restores require outside revocation and reconciliation of
+worker sequence state before resuming; never roll back an active stream by
+restoring source rows alone. Production sizing and stream retirement are
+separate operational reviews.
+
+The existing bearer handler and workers still use the legacy path. To
+enroll them, the News worker owner must bind authenticated, lane-scoped
+stable worker identity and grant epochs, persist the exact plan before
+request and the lease before work, and use the registered replay sequence
+for retries. Withdrawals, source eligibility changes and policy changes
+must already use the independent authority and journal gates. Nothing here
+enables network calls, pins, model work, or permission to serve a briefing.
+
+### Fenced semantic review route
+
+The dormant binding uses the existing News staff POST, native session,
+effective staff capability, and same-origin check. It requires a UUID
+`Idempotency-Key` for one decision. Only the authenticated account, the
+normalized exact decision, and the request key can form that mutation.
+Existing routes supply no binding. The staff client must persist the same
+key before sending a decision if this path is eventually enrolled.
+
+The candidate verifies the original fingerprint without changing editorial
+state, closes the exact independent generation, then rechecks actor and
+fingerprint before the real approval/withdrawal SQL. The decision, audit,
+producer wake and source journal receipt commit together. The journal
+reconfirms the exact pending gate before commit. Recovery after an
+uncertain begin, source commit, or final close reads the same operation.
+A replay cannot change the prior decision, open a newer generation, or
+schedule legacy index callbacks. A conflicting key is rejected. An old
+operation superseded by newer independent state requires reconciliation
+rather than inventing historic confirmation.
+
+A successful review leaves the authority withheld until the authorized
+publisher compiles the new current source cut, verifies approvals and
+independent bytes, and installs the exact signed release separately.
+A stale source or revoked reviewer after the gate closes leaves it held.
+No automatic rollback to an older public view is allowed. Remaining
+enrollment includes the client key, reviewer/publisher routing, audited
+recovery for stuck operations, safe downstream indexing and the verified
+offsite serving and monotonic authority bindings.
