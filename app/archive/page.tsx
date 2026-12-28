@@ -22,7 +22,10 @@ export async function generateMetadata({
       "Browse past editions of The Bittrees News, with source-linked world, economy, technology and science reporting.",
       "/archive",
     );
-  const e = await latestEdition(id);
+  const e = (await pool().query<{ publish_at: Date }>(
+    "SELECT publish_at FROM editions WHERE id=$1 AND published_at IS NOT NULL",
+    [id],
+  )).rows[0];
   if (!e) return privateMetadata;
   return pageMetadata(
     "Edition " +

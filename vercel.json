@@ -28,7 +28,8 @@
   ],
   "git": {
     "deploymentEnabled": {
-      "perf/health-edition-metadata": false
+      "perf/health-edition-metadata": false,
+      "perf/archive-edition-metadata": false
     }
   }
 }
