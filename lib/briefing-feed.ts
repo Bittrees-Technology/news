@@ -6,7 +6,7 @@ import {eligibleForWatch} from './watch-desk';
 import {briefingTranslationInput,publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
 import type {BriefingListingCut} from './briefing-listing-compiler';
 import {exactBriefingClock,publicBriefingClock} from './briefing-listing-clock';
-import {sourceIsEnglish} from './translation';
+import {readTranslationOrigins,sourceIsEnglish} from './translation';
 // A post appears once. Prefer the current document, including an editorial hold.
 // If only immutable history survives, use the latest archived version of that post.
 // For the live wire, publication begins when the last required editorial gate opens.
@@ -200,12 +200,8 @@ async function listingEntries(rows:any[],db:ReaderDb){
  const entries=await publishedBriefingEntries(rows,db);
  const translated=entries.filter(item=>!sourceIsEnglish(item));
  if(!translated.length)return entries;
- const origins=await db.query<{item_id:string}>(`SELECT o.item_id FROM news_briefing_translation_origins o
-  JOIN unnest($1::text[],$2::text[]) AS wanted(item_id,translation_key)
-  ON o.item_id=wanted.item_id AND o.translation_key=wanted.translation_key`,
-  [translated.map(item=>item.id),translated.map(item=>item.translation_key)]);
- const approved=new Set(origins.rows.map(row=>row.item_id));
- return entries.filter(item=>sourceIsEnglish(item)||approved.has(item.id));
+ const approved=await readTranslationOrigins(db,translated.map(item=>({id:item.id,key:item.translation_key})));
+ return entries.filter(item=>sourceIsEnglish(item)||approved.has(item.id+":"+item.translation_key));
 }
 
 // Only the dormant compiler uses this entry point. readCut must observe the

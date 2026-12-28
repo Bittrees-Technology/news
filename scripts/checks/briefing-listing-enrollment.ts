@@ -9,7 +9,10 @@ import {createPublicationFence} from '../../lib/news-publication-fence.mjs';
 import {enqueueListingTranslation,translationEnqueuePayloadDigest} from '../../lib/briefing-listing-translation-origin';
 import {
  prepareLegacyListingTranslation,prepareListingClaim,prepareListingEditorResult,prepareListingFallbackEdition,
+ prepareListingCollection,prepareListingDraft,prepareListingSummary,prepareListingTranslationProduction,prepareListingTranslationDiagnostic,
 } from '../../lib/briefing-listing-writers';
+import {checkPublicTranslationProjection} from './public-translation-projection';
+import {translationFingerprint,reviewTranslation} from '../../lib/translation-review';
 import {translationKey,translationStatus} from '../../lib/translation';
 import {sourceEvidence} from '../../lib/source-evidence';
 import {recordClaim} from '../../lib/job-ledger';
@@ -28,11 +31,11 @@ type FenceValue={phase:'pending';operation:Plan}|{phase:'current';sourceRevision
 export async function checkBriefingListingEnrollment(pool:Pool){
  const namespace='listing_enrollment_'+randomUUID().replaceAll('-','');
  let failBefore=false,loseAck=false;
- async function transaction<T>(callback:(db:PoolClient)=>Promise<T>){
+ async function transaction<T>(callback:(db:PoolClient)=>Promise<T>,readOnly=false){
   const db=await pool.connect();
   let committed=false;
   try{
-   await db.query('BEGIN');
+   await db.query(readOnly?'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY':'BEGIN');
    await db.query(`SET LOCAL search_path TO "${namespace}",public`);
    const value=await callback(db);
    if(failBefore){failBefore=false;throw Error('Crash before commit');}
@@ -239,6 +242,97 @@ export async function checkBriefingListingEnrollment(pool:Pool){
   assert.deepEqual(await transaction(async db=>(await db.query(
    "SELECT artifact_id FROM public_job_claims WHERE task='translation' AND lease<>$1",[legacyLease])).rows),
    [{artifact_id:oldestKey}]);
+  const actor=randomUUID();
+  const collectedItem={...editorItem,id:id(16),title:'Universidade publica dados de uma pesquisa florestal',
+   excerpt:'A universidade publica dados e relata um estudo sobre árvores numa floresta.',
+   url:'https://example.invalid/producer',summary:undefined,published_at:new Date().toISOString()};
+  const collected=prepareListingCollection(randomUUID(),[collectedItem],[collectedItem.id]);
+  const collectOp=await begin(collected.mutation);
+  await journal.mutate(collected.mutation,collected.apply,signal);
+  await fence.reconcile(collectOp,signal);
+  const oldSummary=prepareListingSummary(randomUUID(),{id:unproven.id,
+   sourceRevision:sourceEvidence(unproven).revision,summary:unproven.excerpt});
+  const oldOp=await begin(oldSummary.mutation);
+  await journal.mutate(oldSummary.mutation,oldSummary.apply,signal);
+  await fence.reconcile(oldOp,signal);
+  const fromDue=()=>transaction(db=>prepareListingTranslationProduction(db,randomUUID()));
+  const waiting=await fromDue();
+  assert(waiting);
+  const waitingOp=await begin(waiting.mutation);
+  await journal.mutate(waiting.mutation,waiting.apply,signal);
+  await fence.reconcile(waitingOp,signal);
+  assert.deepEqual(await transaction(async db=>(await db.query(
+   'SELECT item_id,state FROM news_briefing_translation_due ORDER BY item_id')).rows),[
+   {item_id:unproven.id,state:'held_legacy_origin'},{item_id:collectedItem.id,state:'waiting_for_briefing'},
+  ]);
+  assert.equal(await fromDue(),null);
+  const draftLease=randomUUID();
+  const sourceProof=await transaction(async db=>{
+   const item=(await db.query<Item>('SELECT * FROM items WHERE id=$1',[collectedItem.id])).rows[0];
+   await db.query('UPDATE story_documents SET claimed_at=now(),lease=$2 WHERE item_id=$1',[item.id,draftLease]);
+   await recordClaim(db,publicJob('briefing',item.id,[item.title,item.source_context||item.excerpt],draftLease));
+   return sourceEvidence(item).revision;
+  });
+  const draft=prepareListingDraft(randomUUID(),{id:collectedItem.id,sourceRevision:sourceProof,lease:draftLease,model:'fixture',
+   briefing:{overview:'The university published data from an observational forest survey and one research site.',
+    points:['The report describes an observational forestry survey.'],context:'Researchers compiled the source observations.',
+    limitations:'The survey reports only one sample and does not establish cause.'}});
+  const draftOp=await begin(draft.mutation);
+  await journal.mutate(draft.mutation,draft.apply,signal);
+  await fence.reconcile(draftOp,signal);
+  const batch=await fromDue();
+  assert(batch);
+  assert.deepEqual(batch.mutation.affectedIds,[collectedItem.id]);
+  const batchOp=await begin(batch.mutation),newKey=translationKey(collectedItem);
+  const queued=()=>transaction(async db=>(await db.query("SELECT key,status FROM translations WHERE key=$1",[newKey])).rows);
+  failBefore=true;
+  await assert.rejects(journal.mutate(batch.mutation,batch.apply,signal),/Crash before/);
+  assert.deepEqual(await queued(),[]);
+  loseAck=true;
+  await assert.rejects(journal.mutate(batch.mutation,batch.apply,signal),/Lost commit/);
+  journal=makeJournal();fence=makeFence();
+  assert.equal((await journal.mutate(batch.mutation,batch.apply,signal)).replayed,true);
+  await fence.reconcile(batchOp,signal);
+  assert.deepEqual(await queued(),[{key:newKey,status:'pending'}]);
+  assert.equal(await fromDue(),null);
+  await transaction(db=>db.query("UPDATE translations SET available_at=now()+interval '1 hour' WHERE key<>$1 AND status='pending'",[newKey]));
+  const arrived=await transaction(db=>prepareListingClaim(db,randomUUID(),{expiredKeys:[],claimedKey:newKey}));
+  const arriveOp=await begin(arrived.mutation);
+  await journal.mutate(arrived.mutation,arrived.apply,signal);
+  assert.equal((await journal.mutate(arrived.mutation,arrived.apply,signal)).replayed,true);
+  await fence.reconcile(arriveOp,signal);
+  assert.deepEqual(await queued(),[{key:newKey,status:'working'}]);
+
+  // Recover a review of a failed attempt without replacing the existing
+  // exact editorial decision for the same key.
+  const englishTranslation={language:'pt',title:'Researchers study the coast',summary:'Researchers conducted a coastal survey.'};
+  const approve=async(db:PoolClient,translationKey:string)=>{
+   const row=(await db.query('UPDATE translations SET status=$2,result=$3,completed_at=now() WHERE key=$1 RETURNING payload',
+    [translationKey,'done',JSON.stringify(englishTranslation)])).rows[0];
+   await reviewTranslation(actor,{key:translationKey,fingerprint:translationFingerprint(translationKey,row.payload,englishTranslation),
+    decision:'approve',note:'Synthetic approval for the exact translated text.'},fn=>fn(db));
+  };
+  await transaction(db=>approve(db,oldestKey));
+  const editorialDecision=()=>transaction(async db=>(await db.query("SELECT category,note FROM quality_reviews WHERE task='translation' AND artifact_id=$1",
+   [oldestKey])).rows);
+  const approved=await editorialDecision();
+  await transaction(db=>db.query("UPDATE translations SET status='failed' WHERE key=$1",[oldestKey]));
+  const diagnostic=await transaction(db=>prepareListingTranslationDiagnostic(db,randomUUID(),actor,
+   {task:'translation',id:oldestKey,category:'transport',note:'Synthetic diagnostic for the failed worker attempt.'}));
+  const diagnosticOp=await begin(diagnostic.mutation);
+  await journal.mutate(diagnostic.mutation,diagnostic.apply,signal);
+  await fence.reconcile(diagnosticOp,signal);
+  assert.deepEqual(await editorialDecision(),approved);
+  assert.equal(await transaction(async db=>(await db.query(`SELECT count(*)::int AS n FROM news_briefing_translation_diagnostics
+   WHERE translation_key=$1 AND category='transport'`,[oldestKey])).rows[0].n),1);
+  await transaction(async db=>{
+   await db.query("UPDATE translations SET status='done' WHERE key=$1",[oldestKey]);
+   await db.query("UPDATE items SET published_at=now()-interval '2 days' WHERE id=ANY($1::text[])",
+    [[legacy.id,fallbackItem.id,unproven.id]]);
+  });
+  await assert.rejects(transaction(diagnostic.apply),/failure changed/);
+  await checkPublicTranslationProjection(transaction,{editorId,unproven,approve,expectedIds:[editorItem.id,english.id],pendingKey:newKey});
+  console.log('PASS: durable translation producer waits for source, holds legacy jobs, replays after lost acknowledgment and claims exactly once.');
   console.log('PASS: exact legacy translation provenance and holds, edition summary/enqueue atomic recovery, idle crash/replay, and oldest job on turn ten.');
  }finally{await pool.query(`DROP SCHEMA "${namespace}" CASCADE`);}
 }

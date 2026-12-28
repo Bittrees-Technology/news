@@ -37,6 +37,21 @@ export const briefingListingJournalFixtureSchema=`
   item_id text NOT NULL REFERENCES items(id) ON DELETE CASCADE,
   recovered_evidence text CHECK (recovered_evidence ~ '^[0-9a-f]{64}$')
  );
+ CREATE TABLE news_briefing_translation_due (
+  item_id text PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  wake_operation uuid NOT NULL,
+  queued_at timestamptz NOT NULL DEFAULT now(),
+  state text NOT NULL DEFAULT 'due' CHECK (state IN ('due','waiting_for_briefing','held_legacy_origin'))
+ );
+ CREATE INDEX news_briefing_translation_due_order ON news_briefing_translation_due(queued_at,item_id) WHERE state='due';
+ CREATE TABLE news_briefing_translation_diagnostics (
+  translation_key text NOT NULL REFERENCES translations(key) ON DELETE CASCADE,
+  fingerprint text NOT NULL CHECK (fingerprint ~ '^[0-9a-f]{64}$'),
+  actor uuid NOT NULL,
+  category text NOT NULL,
+  note text NOT NULL,
+  PRIMARY KEY (translation_key,fingerprint)
+ );
  CREATE TABLE news_briefing_listing_idle_turns (
   operation_id uuid PRIMARY KEY,
   prior_turn bigint NOT NULL CHECK (prior_turn>=0),

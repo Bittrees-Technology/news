@@ -4,6 +4,7 @@ import { pool, tx } from "./db";
 import { sourceHealth } from "./source-health";
 import { edit, diverse } from "./editor";
 import type { Edition, Item } from "./model";
+import type {ReaderDb} from './public-reader-snapshot';
 export function slotFor(now = new Date()) {
   const h = now.getUTCHours();
   const slot = h < 8 ? 7 : h < 12 ? 11 : 19;
@@ -121,13 +122,14 @@ export async function publish() {
     return { published: r.rows.map((x) => x.id) };
   });
 }
-export async function latestEdition(id?: string): Promise<Edition | null> {
+export async function latestEdition(id?: string,db?:ReaderDb): Promise<Edition | null> {
+  const read=db??pool();
   const r = id
-    ? await pool().query(
+    ? await read.query(
         "SELECT * FROM editions WHERE id=$1 AND published_at IS NOT NULL",
         [id],
       )
-    : await pool().query(
+    : await read.query(
         "SELECT * FROM editions WHERE published_at IS NOT NULL ORDER BY publish_at DESC LIMIT 1",
       );
   const edition = r.rows[0];

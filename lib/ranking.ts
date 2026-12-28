@@ -13,27 +13,32 @@ import {
 } from "./scoring";
 import { defaults, preferencesSchema, selectItems, type Item } from "./model";
 import { sources } from "./catalog";
+import type {ReaderDb} from './public-reader-snapshot';
 const publicHistoryCache = boundedPublicCache<{source_id: string; samples: number; score: number}[]>(60_000);
 const historySQL = "SELECT source_id,count(*)::int samples,round(100.0*count(*) FILTER(WHERE status='healthy')/count(*),1)::float score FROM source_observations WHERE observed_at>now()-interval '30 days' AND source_id=ANY($1::text[]) GROUP BY source_id";
-export async function sourceScores(accountId?: string) {
+
+export async function sourceScores(accountId?: string,db?:ReaderDb) {
+  if(db&&accountId)throw Error('Private ranking is outside the public source snapshot');
+  const read=db??pool();
   const rows = (
-    await pool().query(
-      "SELECT id,status,checked_at,false AS is_private FROM sources UNION ALL SELECT 'private:'||id::text,status,checked_at,true AS is_private FROM connections WHERE account_id=$1",
-      [accountId || null],
+    await read.query(
+      db ? "SELECT id,status,checked_at,false AS is_private FROM sources" :
+        "SELECT id,status,checked_at,false AS is_private FROM sources UNION ALL SELECT 'private:'||id::text,status,checked_at,true AS is_private FROM connections WHERE account_id=$1",
+      db ? [] : [accountId || null],
     )
   ).rows;
-  await pool().query(
+  if(!db)await read.query(
     "INSERT INTO source_observations(source_id,observed_at,status) SELECT 'private:'||id::text,checked_at,status FROM connections WHERE account_id=$1 AND checked_at IS NOT NULL ON CONFLICT DO NOTHING",
     [accountId || null],
   );
   const publicIds = rows.filter(r => !r.is_private).map(r => r.id).sort();
   const privateIds = rows.filter(r => r.is_private).map(r => r.id);
   const [publicHistory, privateHistory] = await Promise.all([
-    publicHistoryCache(JSON.stringify(publicIds), async () => (await pool().query(historySQL, [publicIds])).rows),
-    privateIds.length ? pool().query(historySQL, [privateIds]).then(r => r.rows) : Promise.resolve([]),
+    db ? read.query(historySQL,[publicIds]).then(result=>result.rows) : publicHistoryCache(JSON.stringify(publicIds), async () => (await read.query(historySQL, [publicIds])).rows),
+    privateIds.length ? read.query(historySQL, [privateIds]).then(r => r.rows) : Promise.resolve([]),
   ]);
   const history = [...publicHistory, ...privateHistory];
-  const feedback=(await pool().query("SELECT source_id,count(*)::int voters,sum(vote)::float total FROM (SELECT i.source_id,f.account_id,avg(f.value)::float vote FROM article_feedback f JOIN items i ON i.id=f.item_id WHERE f.updated_at>now()-interval '90 days' AND i.source_id=ANY($1::text[]) AND (i.owner_id IS NULL OR i.owner_id=$2) GROUP BY i.source_id,f.account_id) per_reader GROUP BY source_id",[rows.map(r=>r.id),accountId||null])).rows;
+  const feedback=(await read.query("SELECT source_id,count(*)::int voters,sum(vote)::float total FROM (SELECT i.source_id,f.account_id,avg(f.value)::float vote FROM article_feedback f JOIN items i ON i.id=f.item_id WHERE f.updated_at>now()-interval '90 days' AND i.source_id=ANY($1::text[]) AND (i.owner_id IS NULL OR i.owner_id=$2) GROUP BY i.source_id,f.account_id) per_reader GROUP BY source_id",[rows.map(r=>r.id),accountId||null])).rows;
   const adjustments=new Map(feedback.map(r=>[r.source_id,communityAdjustment(r.total,r.voters,10)]));
   return {
     scores: Object.fromEntries(history.map((r) => [r.source_id, Math.max(0,Math.min(100,r.score+(adjustments.get(r.source_id)||0)))])),
@@ -46,12 +51,14 @@ export async function rankedItems(
   profile: RankingProfile = defaultRanking,
   accountId?: string,
   limit = 100,
+  publicSnapshot?:{db:ReaderDb;at:Date},
 ) {
-  const { scores } = await sourceScores(accountId);
-  const feedback=(await pool().query("SELECT item_id,count(*)::int voters,sum(value)::int total,sum(CASE WHEN account_id=$2 THEN value ELSE 0 END)::int own FROM article_feedback WHERE item_id=ANY($1::text[]) AND updated_at>now()-interval '90 days' GROUP BY item_id",[items.map(i=>i.id),accountId||null])).rows;
+  const read=publicSnapshot?.db??pool();
+  const { scores } = await sourceScores(accountId,publicSnapshot?.db);
+  const feedback=(await read.query("SELECT item_id,count(*)::int voters,sum(value)::int total,sum(CASE WHEN account_id=$2 THEN value ELSE 0 END)::int own FROM article_feedback WHERE item_id=ANY($1::text[]) AND updated_at>now()-interval '90 days' GROUP BY item_id",[items.map(i=>i.id),accountId||null])).rows;
   const adjustments=Object.fromEntries(feedback.map(r=>[r.item_id,communityAdjustment(r.total,r.voters,5)+5*r.own]));
   if(accountId){
-    const reading=(await pool().query("SELECT item_id,saved,is_read FROM reading WHERE account_id=$1 AND item_id=ANY($2::text[])",[accountId,items.map(i=>i.id)])).rows;
+    const reading=(await read.query("SELECT item_id,saved,is_read FROM reading WHERE account_id=$1 AND item_id=ANY($2::text[])",[accountId,items.map(i=>i.id)])).rows;
     for(const row of reading) adjustments[row.item_id]=(adjustments[row.item_id]||0)+(row.saved?3:0)-(row.is_read?1:0);
   }
   return rankArticles(
@@ -60,12 +67,12 @@ export async function rankedItems(
     profile,
     scores,
     limit,
-    new Date(),
+    publicSnapshot?.at??new Date(),
     adjustments,
   );
 }
-export async function publicRanked(items: Item[]) {
-  return rankedItems(items, defaults, defaultRanking, undefined, items.length);
+export async function publicRanked(items: Item[],snapshot?:{db:ReaderDb;at:Date}) {
+  return rankedItems(items, defaults, defaultRanking, undefined, items.length,snapshot);
 }
 export async function accountCandidates(accountId: string, publicOnly = false) {
   const account = (
@@ -138,8 +145,11 @@ export async function historyFor(accountId: string) {
 const publicCandidates=unstable_cache(async()=>{
  return (await pool().query(`SELECT ${rankingColumns},fetched_at FROM items WHERE owner_id IS NULL AND published_at>=now()-interval '24 hours' AND published_at<=now() ORDER BY published_at DESC`)).rows;
 },['public-ranking-candidates-v1'],{revalidate:900});
-export async function recentPublicRanked(snapshot=new Date().toISOString()){
+export async function recentPublicRanked(snapshot=new Date().toISOString(),db?:ReaderDb){
  const at=Date.parse(snapshot);
- const items=(await publicCandidates()).filter(i=>new Date(i.published_at).getTime()<=at && new Date(i.fetched_at).getTime()<=at && new Date(i.published_at).getTime()>=at-86400000) as Item[];
- return recentUniqueStories(await publicRanked(items),at);
+ const rows=db?(await db.query(`SELECT ${rankingColumns},fetched_at FROM items WHERE owner_id IS NULL
+  AND published_at>=$1::timestamptz-interval '24 hours' AND published_at<=$1 AND fetched_at<=$1 ORDER BY published_at DESC`,[snapshot])).rows:
+  await publicCandidates();
+ const items=rows.filter(i=>new Date(i.published_at).getTime()<=at && new Date(i.fetched_at).getTime()<=at && new Date(i.published_at).getTime()>=at-86400000) as Item[];
+ return recentUniqueStories(await publicRanked(items,db?{db,at:new Date(at)}:undefined),at);
 }

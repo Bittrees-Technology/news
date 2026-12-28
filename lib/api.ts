@@ -127,7 +127,8 @@ async function body(r: Request) {
 }
 export function api(r: Request) {return apiWithReviewReceipt(r);}
 // Optional route-local receipt. No caller-supplied ID or response payload controls indexing.
-export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:string)=>void) {
+export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:string)=>void,
+  projectPublicEdition?:(request:Request)=>Promise<Response>) {
   try {
     const url = new URL(r.url),
       path = url.pathname.replace(/^\/api\//, ""),
@@ -166,6 +167,7 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
       });
     }
     if (path === "edition" && method === "GET") {
+      if(projectPublicEdition)return projectPublicEdition(r);
       const viewer = await currentAccount(r, false);
       const edition = await latestEdition(url.searchParams.get("id") || undefined);
       if (edition) edition.data.items = await publishedReaderItems(await withTranslations(edition.data.items));

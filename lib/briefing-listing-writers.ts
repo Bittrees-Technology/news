@@ -9,6 +9,10 @@ import {sourceEvidence} from './source-evidence';
 import {editorResultSchema,saveEditorResult,writePublicEditorSummary} from './editor-worker';
 import {writeFallbackEdition} from './publish';
 import {exactBriefingClock} from './briefing-listing-clock';
+import {dueListingTranslations,settleListingTranslationWake,wakeListingTranslations} from './briefing-listing-translation-producer';
+import {reviewBriefingSemantics} from './briefing-semantic-review';
+import {qualityReviewSchema} from './quality-review';
+import {translationFingerprint} from './translation-review';
 import {publicJob} from './job-contract';
 import {storeItems} from './collect';
 import {saveStory,saveStoryCid} from './story-documents';
@@ -33,7 +37,51 @@ export async function prepareLegacyListingTranslation(operationId:string,key:str
  readOriginal:ReadOriginalTranslationEnqueues,signal:AbortSignal){
  const receipt=await readLegacyTranslationEvidence(key,readOriginal,signal);
  return writer(operationId,'legacy-translation-origin',itemIds([receipt.itemId]),receipt,
-  db=>enrollLegacyListingTranslation(db,receipt));
+  async db=>{
+   await enrollLegacyListingTranslation(db,receipt);
+   await wakeListingTranslations(db,operationId,[receipt.itemId]);
+  });
+}
+
+// A producer plan comes from the actual durable queue, not item IDs supplied
+// by a visitor. The existing journal/fence authorize applying that exact cut.
+export async function prepareListingTranslationProduction(db:PoolClient,operationId:string){
+ const due=await dueListingTranslations(db);
+ if(!due.length)return null;
+ return writer(operationId,'public-translation-production',itemIds(due.map(job=>job.item_id)),due,
+  connection=>settleListingTranslationWake(connection,due));
+}
+
+export function prepareListingSemanticDecision(operationId:string,actor:string,id:string,input:unknown){
+ const decision=structuredClone(input);
+ const affectedIds=itemIds([id]);
+ return writer(operationId,'public-semantic-decision',affectedIds,{actor,decision},async db=>{
+  const result=await reviewBriefingSemantics(actor,decision,fn=>fn(db));
+  if(result.itemId!==id)throw Error('Briefing review affected an unexpected item');
+  await wakeListingTranslations(db,operationId,affectedIds);
+ });
+}
+
+export async function prepareListingTranslationDiagnostic(db:PoolClient,operationId:string,actor:string,input:unknown){
+ const diagnostic=qualityReviewSchema.parse(input);
+ if(diagnostic.task!=='translation')throw Error('Not a translation diagnostic');
+ const itemId=await requireListingTranslationOrigin(db,diagnostic.id);
+ const readFailure=async(connection:PoolClient)=>{
+  const row=(await connection.query(`SELECT key,payload,result,lease,attempts,
+   to_char(completed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS completed
+   FROM translations WHERE key=$1 AND status='failed' FOR UPDATE`,[diagnostic.id])).rows[0];
+  if(!row)throw Error('Translation failure changed before diagnosis');
+  return createHash('sha256').update(canonical(['diagnostic-v1',translationFingerprint(row.key,row.payload,row.result),
+   row.lease,row.attempts,row.completed])).digest('hex');
+ };
+ const fingerprint=await readFailure(db);
+ return writer(operationId,'public-translation-diagnostic',itemIds([itemId]),{actor,diagnostic,fingerprint},async connection=>{
+  if(await requireListingTranslationOrigin(connection,diagnostic.id)!==itemId||await readFailure(connection)!==fingerprint)
+   throw Error('Translation failure changed before diagnosis');
+  await connection.query(`INSERT INTO news_briefing_translation_diagnostics(translation_key,fingerprint,actor,category,note)
+   VALUES($1,$2,$3,$4,$5) ON CONFLICT(translation_key,fingerprint) DO UPDATE SET actor=EXCLUDED.actor,
+   category=EXCLUDED.category,note=EXCLUDED.note`,[diagnostic.id,fingerprint,actor,diagnostic.category,diagnostic.note]);
+ });
 }
 
 export async function prepareListingTranslation(db:PoolClient,operationId:string,input:unknown){
@@ -82,6 +130,7 @@ export function prepareListingCollection(operationId:string,items:readonly Item[
   // this entire transaction, including successful siblings and queue resets.
   if(result.privateWrite||canonical(result.publicIds.sort())!==canonical(affectedIds))
    throw Error('Collection affected IDs changed before commit');
+  await wakeListingTranslations(db,operationId,affectedIds);
  });
 }
 
@@ -91,6 +140,7 @@ export function prepareListingPin(operationId:string,input:{id:string;lease:stri
  return writer(operationId,'archive-pin-receipt',affectedIds,pin,async db=>{
   // This is the existing lease/approval-checked SQL receipt, with no IPFS calls.
   await saveStoryCid(pin,fn=>fn(db));
+  await wakeListingTranslations(db,operationId,affectedIds);
  });
 }
 
@@ -111,6 +161,7 @@ export function prepareListingSummary(operationId:string,input:{id:string;source
   if(!isSourcePassage(summary.summary,item.excerpt||item.title))throw Error('Summary must be an exact source passage');
   if(await writePublicEditorSummary(db,summary.id,summary.summary,'extractive')!==1)
    throw Error('Public summary changed before commit');
+  await wakeListingTranslations(db,operationId,[summary.id]);
  });
 }
 
@@ -180,5 +231,6 @@ export function prepareListingDraft(operationId:string,input:{
    [draft.lease,draft.id,claim.contentRevision]);
   if(proof.rowCount!==1)throw Error('Briefing lease has no matching public source claim');
   await saveStory(draft,fn=>fn(db));
+  await wakeListingTranslations(db,operationId,[draft.id]);
  });
 }

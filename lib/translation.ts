@@ -72,14 +72,23 @@ export async function translationStatus(keys: string[],db?:Pick<import('pg').Poo
       ? {language:'en',model:row.result.model}
       : row.result});
 }
+const cleanTranslationItems=(items:Item[])=>items.map(i=>({
+ ...cleanFailureText(correctProstDisplay(i)),translation:undefined,translation_reviewed:false,
+}));
 export async function withTranslations(items: Item[]): Promise<Item[]> {
-  items = items.map(i => ({...cleanFailureText(correctProstDisplay(i)), translation:undefined, translation_reviewed:false}));
+  const clean=cleanTranslationItems(items);
   try {
-    return await attachTranslations(items);
+    return await attachTranslations(clean,undefined,true);
   } catch {
     console.warn("Translation cache unavailable; serving original source text");
-    return items;
+    return clean;
   }
+}
+
+// Used on the same read-only connection as the candidate publication source.
+// An unknown projection or origin must not trigger instruction or queue work.
+export async function readPublicTranslations(items:Item[],db:Pick<import('pg').Pool,'query'>){
+ return attachTranslations(cleanTranslationItems(items.filter(item=>!item.owner_id&&!item.source_id.startsWith('private:'))),db,false);
 }
 export async function selectPublicTranslationInputs(items:Item[],db?:Pick<import('pg').Pool,'query'>){
   // The public editorial worker only receives public-source text, never private curation or account data.
@@ -105,21 +114,22 @@ export async function selectPublicTranslationInputs(items:Item[],db?:Pick<import
   });
   return {candidates,publicItems,byId};
 }
-async function attachTranslations(items: Item[]): Promise<Item[]> {
-  const {candidates,publicItems,byId}=await selectPublicTranslationInputs(items);
+async function attachTranslations(items: Item[],db:Pick<import('pg').Pool,'query'>|undefined,enqueue:boolean): Promise<Item[]> {
+  const {candidates,publicItems,byId}=await selectPublicTranslationInputs(items,db);
   if(!candidates.length)return items.map(knownEnglish);
   if (!publicItems.length) return items;
   const keys = publicItems.map(translationKey);
-  const rows = await translationStatus(keys);
+  const rows = await translationStatus(keys,db);
   const found = new Map(rows.map((r) => [r.key, r]));
-  await enqueuePublicTranslations(pool(),publicItems.map(i=>({
+  if(enqueue)await enqueuePublicTranslations(pool(),publicItems.map(i=>({
     key:translationKey(i),priority:editorialBase(byId.get(i.id)!),item_published_at:byId.get(i.id)!.published_at,
     payload:{title:i.title,summary:i.summary||i.excerpt},
   })));
+  const origins=db?await readTranslationOrigins(db,publicItems.map(item=>({id:item.id,key:translationKey(item)}))):null;
   return items.map((i) => {
     if (!publicItems.includes(i)) return knownEnglish(i);
     const key = translationKey(i),
-      row = found.get(key);
+      row = origins&&!origins.has(i.id+":"+key)?undefined:found.get(key);
     const supported = !row?.result || translationNumbersSupported({title:i.title,summary:i.summary||i.excerpt},row.result);
     return {
       ...i,
@@ -130,6 +140,15 @@ async function attachTranslations(items: Item[]): Promise<Item[]> {
     };
   });
 }
+export async function readTranslationOrigins(db:Pick<import('pg').Pool,'query'>,items:readonly {id:string;key:string}[]){
+ if(!items.length)return new Set<string>();
+ const origins=await db.query<{item_id:string;translation_key:string}>(`SELECT o.item_id,o.translation_key FROM news_briefing_translation_origins o
+  JOIN unnest($1::text[],$2::text[]) AS wanted(item_id,translation_key)
+  ON o.item_id=wanted.item_id AND o.translation_key=wanted.translation_key`,
+  [items.map(item=>item.id),items.map(item=>item.key)]);
+ return new Set(origins.rows.map(row=>row.item_id+":"+row.translation_key));
+}
+
 function knownEnglish(i: Item): Item {
   if (!sourceIsEnglish(i)) return i;
   return {...i, translation_key:translationKey(i), translation_status:'done',

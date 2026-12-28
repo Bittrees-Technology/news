@@ -433,3 +433,38 @@ a bounded retention and restore protocol and an enrolled scheduler owner.
 
 No handler, scheduler, historical import, production fence or offsite
 mirror is activated by these additions.
+
+### Read-only translation projection and producer
+
+The dormant bare News RSS and anonymous edition source projections reuse the
+existing ranking, completion, English-copy and response code. They read on one
+repeatable snapshot and cannot write translation jobs or source observations.
+They require the exact translated item/key association in addition to the current
+approval. RSS computes its normal body validator after that check. The
+qualification handler keeps responses private to the test with no-store.
+It does not replace the versioned release reader or the serving-time withdrawal
+check. Bare News RSS is distinct from the Feed host wire/RSS routes.
+
+| Existing caller | Ownership and candidate treatment |
+| --- | --- |
+| Bare and named `GET /rss.xml` | Bare source compilation moves to the read-only projection. Named published newspapers and sections remain separate routes. |
+| Anonymous `GET /api/edition` | Exact published edition only. The handler's injection is absent from the live route. |
+| Signed-in edition, `GET /api/feed` / `personal-feed` and `GET /api/saved` | Authentication, preferences, reading and owner scope stay on the native path. Those paths still use the legacy helper and need independent migration. |
+| Newspaper/draft generation | Operator or account-owned workflows stay outside public compilation, even if a particular newspaper is later published. |
+| `jobs/deliver` / `jobs/dispatch` and direct digests | Scheduled delivery remains a separate write-capable producer with its existing consent and recipient gates. It is not a public reader. |
+| `jobs/collect`, editor results and fallback prepare | Candidate collection, draft, extractive summary, pin and semantic review wake the producer in their source transaction. Candidate editor/fallback settle compatible jobs in their own transaction. Their existing live pooled paths remain unenrolled. |
+| `staff/quality` | Candidate translation diagnostics use a separate exact-attempt record so they cannot replace an editorial approval or rejection. The current live endpoint still needs a reviewed migration. |
+
+The producer has no route or schedule. It consumes at most sixteen exact
+wake operations from the indexed durable queue under the same journal and
+closed publication fence. One per-item wake is written in the committed
+source transaction. A missing current briefing or unproven legacy key
+stays recorded with a reason until an authorized source or enrollment
+change wakes it. A native English or newly private item produces no job.
+A current public foreign-language item enters the existing leased translation
+queue with immutable origin. The exact wake is acknowledged in that same
+transaction. The normal claim/settlement/approval gates still apply in
+sequence. Full public-source enrollment, a controlled historical cohort
+reconciliation, and an operator wake/retention policy are required before
+replacing existing producers. No automatic replay, backfill, model access,
+or change to live approval rules is added by this branch.
