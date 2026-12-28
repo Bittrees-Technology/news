@@ -13,7 +13,7 @@ const next = require.resolve('next/dist/bin/next');
 const fixture = await mkdtemp(join(repo, '.news-home-link-'));
 const trace = join(fixture, 'home-executions');
 const env = { PATH: process.env.PATH, CI: 'true', NEXT_TELEMETRY_DISABLED: '1', FIXTURE_TRACE: trace };
-let browser, server;
+let browser, server, fixtureOrigin;
 
 async function put(file, source) {
   const target = join(fixture, file);
@@ -34,11 +34,22 @@ try {
   const header = await readFile(join(repo, 'components/client.tsx'), 'utf8');
   const current = '<Link prefetch={false} className="brand" href="/">';
   assert.equal(header.split(current).length, 2);
+  const briefingsLink = '<Link prefetch={false} href="/briefings">Briefings</Link>';
+  assert.equal(header.split(briefingsLink).length, 2);
+  await put('components/briefings-baseline.js', compile(
+    header.replace(briefingsLink, '<Link href="/briefings">Briefings</Link>'), 'client.tsx'));
   await put('components/candidate.js', compile(header, 'client.tsx'));
   await put('components/baseline.js', compile(header.replace(current, '<Link className="brand" href="/">'), 'client.tsx'));
-  for (const file of ['app/page.tsx', 'lib/browser-api.ts', 'lib/seo.ts']) {
+  for (const file of [
+    'app/page.tsx', 'lib/browser-api.ts', 'lib/seo.ts', 'app/briefings/page.tsx', 'app/briefings/loading.tsx',
+    'app/api/briefings/route.ts', 'app/story/[id]/page.tsx', 'components/briefing-reader.tsx',
+    'components/briefing-links.tsx', 'lib/briefing-cursor.ts', 'lib/briefing-prefetch.ts', 'lib/briefing-links.ts',
+    'lib/briefing-reader-appearance.ts', 'lib/briefing-appearance.ts', 'lib/reading-sync.ts',
+    'lib/permissions.ts', 'lib/briefing-seo.ts', 'lib/briefing-search-review.ts',
+  ]) {
     await put(file.replace(/\.tsx?$/, '.js'), compile(await readFile(join(repo, file), 'utf8'), file));
   }
+  await put('components/client.js', 'export * from "./candidate";');
   await put('package.json', '{"name":"news-home-link-fixture","private":true}');
   await put('jsconfig.json', '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./*"]}}}');
   await put('next.config.js', 'module.exports = { experimental: { cpus: 1 } };');
@@ -53,15 +64,18 @@ try {
     import { usePathname } from 'next/navigation';
     import { Header as Baseline } from './baseline';
     import { Header as Candidate } from './candidate';
+    import { Header as BriefingsBaseline } from './briefings-baseline';
     export function Shell({ children }) {
-      const Header = usePathname() === '/briefings/baseline' ? Baseline : Candidate;
+      const path = usePathname();
+      const Header = path === '/briefings/baseline' ? Baseline
+        : path === '/briefings-link/baseline' ? BriefingsBaseline : Candidate;
       return <><Header/><main>{children}</main></>;
     }
   `);
   for (const mode of ['baseline', 'candidate']) {
     await put(`app/briefings/${mode}/page.js`, 'export default function Page(){return <h1>Briefings fixture</h1>}');
+    await put(`app/briefings-link/${mode}/page.js`, 'export default function Page(){return <h1>Navigation fixture</h1>}');
   }
-  await put('app/briefings/page.js', 'export const dynamic="force-dynamic"; export default function Page(){return <h1>Latest Briefings fixture</h1>}');
   await put('app/saved/page.js', 'export default function Page(){return <h1>Saved fixture item</h1>}');
   await put('app/api/session/route.js', `
     import { cookies } from 'next/headers';
@@ -91,6 +105,7 @@ try {
       return <h1>{edition ? 'Current fixture edition' : 'Edition unavailable'} {initiallySignedIn ? '(member)' : '(guest)'}</h1>;
     }
   `);
+  await writeBriefingsFixture();
   await put('home-executions', '');
   execFileSync(process.execPath, [next, 'build', '--webpack'], { cwd: fixture, env, stdio: 'inherit', timeout: 120_000 });
   await writeFile(trace, '');
@@ -106,6 +121,7 @@ try {
       if (match) { clearTimeout(timeout); resolveOrigin('http://127.0.0.1:' + match[1]); }
     });
   });
+  fixtureOrigin = origin;
   browser = await chromium.launch({
     executablePath: process.env.CHROMIUM_EXECUTABLE,
     args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
@@ -183,6 +199,12 @@ try {
   const memberBefore = await lane('baseline', true);
   const memberAfter = await lane('candidate', true);
   console.log('Homepage brand navigation', { guestBefore, guestAfter, memberBefore, memberAfter });
+  const briefingsBefore = await briefingsLane('baseline');
+  const briefingsAfter = await briefingsLane('candidate');
+  assert.equal(briefingsBefore.batchRequests, briefingsAfter.batchRequests);
+  assert.equal(briefingsBefore.appearanceWrites, briefingsAfter.appearanceWrites);
+  assert.equal(briefingsBefore.sessionRequests, briefingsAfter.sessionRequests);
+  console.log('Briefings header link', { briefingsBefore, briefingsAfter });
 } finally {
   await browser?.close();
   if (server && server.exitCode === null) {
@@ -191,4 +213,200 @@ try {
     await stopped;
   }
   await rm(fixture, { recursive: true, force: true });
+}
+
+async function writeBriefingsFixture() {
+  await put('components/article-feedback.js', 'export function ArticleFeedback(){return null;}');
+  await put('components/story-content.js', `
+    export function StoryContent({item}) { return <article><h2>{item.title}</h2><a href={item.url}>Source</a></article>; }
+  `);
+  await put('lib/briefings-fixture.js', `
+    import { cookies } from 'next/headers';
+    import { appendFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    export const snapshot = '2026-01-03T00:00:00.000Z';
+    export const track = (name, data) => appendFileSync(
+      join(process.cwd(), 'briefings-trace'), JSON.stringify({name, ...data}) + '\\n');
+    export async function fixtureEntries() {
+      const prefix = (await cookies()).get('fixture-lane')?.value === 'baseline' ? 'a' : 'b';
+      return Array.from({length: 6}, (_, i) => {
+        const id = prefix.repeat(63) + i;
+        return {id, title: 'Fixture briefing ' + (i + 1), url: 'https://sources.invalid/' + id,
+          briefing_published_at: '2026-01-02T00:00:00.000000Z',
+          document: {evidence: {revision: id}, briefing: {overview: 'Approved fixture overview'}}};
+      });
+    }
+  `);
+  await put('lib/briefing-feed.js', `
+    import { briefingCursor } from './briefing-cursor';
+    import { fixtureEntries, snapshot, track } from './briefings-fixture';
+    export async function latestReader() {
+      const entries = await fixtureEntries();
+      track('latest', {id: entries[0].id});
+      return {snapshot, entries: entries.slice(0, 5), next: briefingCursor(entries[4])};
+    }
+    export async function briefingBatch(before, story, at) {
+      const entries = await fixtureEntries();
+      if (before) {
+        track('older', {before, at});
+        if (before !== briefingCursor(entries[4]) || at !== snapshot) throw Error('Wrong cursor or snapshot');
+        return {snapshot, entries: entries.slice(5), next: null};
+      }
+      return {snapshot, entries: entries.filter(item => item.id === story), next: null};
+    }
+    export async function matchingBriefingAppearanceRows(db, shown, at) {
+      return (await db.query('fixture appearance lookup', [[...shown.keys()], at])).rows;
+    }
+  `);
+  await put('lib/db.js', `
+    import { track } from './briefings-fixture';
+    export function pool() {
+      return {async query(sql, values) {
+        if (sql === 'fixture appearance lookup') {
+          track('appearance lookup', {ids: values[0], at: values[1]});
+          return {rows: values[0].map(id => ({
+            id, draft: '2026-01-01T00:00:00.000Z', approval: '2026-01-02T00:00:00.000Z'
+          }))};
+        }
+        if (!sql.startsWith('INSERT INTO news_briefing_appearances')) throw Error('Unexpected SQL');
+        track('appearance write', {rows: JSON.parse(values[0]), at: values[1]});
+        return {rows: []};
+      }};
+    }
+  `);
+  await put('app/api/reading/route.js', `
+    import { cookies } from 'next/headers';
+    import { track } from '../../../lib/briefings-fixture';
+    export async function GET() {
+      return Response.json([], {headers: {'cache-control':'no-store'}});
+    }
+    export async function POST(request) {
+      if ((await cookies()).get('fixture-session')?.value !== 'signed')
+        return Response.json({error: 'Sign in'}, {status: 401});
+      track('reading write', await request.json());
+      return Response.json({ok: true});
+    }
+  `);
+  await put('briefings-trace', '');
+}
+
+async function briefingsLane(mode) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const snapshot = '2026-01-03T00:00:00.000Z';
+  const prefix = (mode === 'baseline' ? 'a' : 'b').repeat(63);
+  const cursor = '2026-01-02T00:00:00.000000Z~' + prefix + '4';
+  const openingWrites = (await briefingsTrace()).length;
+  try {
+    await context.addCookies([
+      {name: 'fixture-session', value: 'signed', url: fixtureOrigin, httpOnly: true},
+      {name: 'fixture-lane', value: mode, url: fixtureOrigin, httpOnly: true},
+    ]);
+    const outside = [];
+    await context.route('**/*', route => {
+      if (new URL(route.request().url()).origin === fixtureOrigin) return route.continue();
+      outside.push(new URL(route.request().url()).origin);
+      return route.abort();
+    });
+    const page = await context.newPage();
+    const seen = [];
+    page.on('requestfinished', request => seen.push(request));
+    const pathname = request => new URL(request.url()).pathname;
+    const linkCount = () => seen.filter(request => pathname(request) === '/briefings').length;
+    const sessionCount = () => seen.filter(request => pathname(request) === '/api/session').length;
+    const start = fixtureOrigin + '/briefings-link/' + mode;
+    const session = page.waitForResponse(response => pathname(response.request()) === '/api/session' && response.ok());
+    await page.goto(start);
+    await session;
+    await page.locator('header a[href="/saved"]').waitFor();
+    const link = page.getByRole('link', {name: 'Briefings', exact: true});
+    await link.hover();
+    if (mode === 'baseline') await waitUntil(() => linkCount() > 0, 'automatic Briefings Flight');
+    await delay(1100);
+    const backgroundRequests = linkCount();
+    assert.equal(backgroundRequests > 0, mode === 'baseline');
+    assert.equal((await briefingsTrace()).length, openingWrites, 'Speculative shell entered the publication or appearance port');
+
+    await link.press('Enter');
+    await page.getByRole('heading', {name: 'Fixture briefing 1', exact: true}).waitFor();
+    await page.waitForURL(fixtureOrigin + '/story/' + prefix + '0');
+    await page.locator('.briefing-toolbar').getByRole('button', {name: '☆ Save'}).waitFor();
+    assert.equal(linkCount() - backgroundRequests, 1, 'Expected one demand Briefings request');
+    const older = page.getByRole('link', {name: 'Older briefings'});
+    const olderUrl = new URL(await older.getAttribute('href'), fixtureOrigin);
+    assert.equal(olderUrl.searchParams.get('before'), cursor);
+    assert.equal(olderUrl.searchParams.get('snapshot'), snapshot);
+    await page.locator('.briefing-toolbar').getByRole('button', {name: '☆ Save'}).click();
+    await page.locator('.briefing-toolbar').getByRole('button', {name: '★ Saved'}).waitFor();
+
+    const next = page.locator('.briefing-toolbar').getByRole('button', {name: 'Next briefing'});
+    for (let i = 2; i <= 6; i++) {
+      await next.press('Enter');
+      await page.getByRole('heading', {name: 'Fixture briefing ' + i, exact: true}).waitFor();
+    }
+    await page.getByText('You’ve reached the oldest available briefing.').waitFor();
+    const batch = seen.filter(request => pathname(request) === '/api/briefings');
+    assert.equal(batch.length, 1);
+    const requested = new URL(batch[0].url());
+    assert.equal(requested.searchParams.get('before'), cursor);
+    assert.equal(requested.searchParams.get('snapshot'), snapshot);
+    await waitUntil(async () => (await briefingsTrace()).slice(openingWrites).filter(row => row.name === 'appearance write').length === 2, 'post-response appearance writes');
+
+    const beforeFocus = sessionCount();
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await delay(100);
+    assert.equal(sessionCount(), beforeFocus);
+    assert.equal(beforeFocus, 1);
+    await page.goBack();
+    await page.waitForURL(start);
+    await page.getByRole('heading', {name: 'Navigation fixture'}).waitFor();
+    await page.goForward();
+    await page.getByRole('heading', {name: /^Fixture briefing [1-6]$/}).waitFor();
+    await page.goBack();
+    await page.waitForURL(start);
+
+    const popup = context.waitForEvent('page');
+    await page.getByRole('link', {name: 'Briefings', exact: true}).click({modifiers: ['Control']});
+    const tab = await popup;
+    await tab.getByRole('heading', {name: 'Fixture briefing 1', exact: true}).waitFor();
+    assert.equal(page.url(), start);
+    await tab.close();
+
+    const drained = (await briefingsTrace()).slice(openingWrites);
+    const reads = drained.filter(row => row.name === 'older');
+    const lookups = drained.filter(row => row.name === 'appearance lookup');
+    const writes = drained.filter(row => row.name === 'appearance write');
+    assert.equal(reads.length, 1);
+    assert.equal(lookups.length, 2);
+    assert.equal(writes.length, 2);
+    const firstServeIds = [prefix + '0', prefix + '5'];
+    assert.deepEqual(lookups.flatMap(row => row.ids), firstServeIds);
+    assert.deepEqual(writes.flatMap(row => row.rows.map(release => release.id)), firstServeIds);
+    assert.deepEqual(writes.map(row => row.at), lookups.map(row => row.at));
+    assert(writes.every(row => row.rows.every(release => Date.parse(release.approval) < Date.parse(row.at))));
+    assert.deepEqual(drained.filter(row => row.name === 'reading write'), [
+      {name: 'reading write', id: prefix + '0', field: 'saved', value: true},
+    ]);
+    assert.deepEqual(outside, []);
+    return { backgroundRequests, backgroundPublicationCalls: 0, batchRequests: reads.length,
+      appearanceLookups: lookups.length, appearanceWrites: writes.length, sessionRequests: beforeFocus };
+  } finally {
+    await context.close();
+  }
+}
+
+async function briefingsTrace() {
+  const rows = (await readFile(join(fixture, 'briefings-trace'), 'utf8')).trim();
+  return rows ? rows.split('\n').map(line => JSON.parse(line)) : [];
+}
+
+async function waitUntil(check, label) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await delay(50);
+  }
+  throw Error('Unsettled browser evidence: ' + label);
 }
