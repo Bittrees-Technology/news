@@ -436,7 +436,7 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
           const {ok}=await fencedSemanticReview({actorId,operationId:r.headers.get('idempotency-key'),decision,signal:r.signal,
             async authorize(){
               const confirmed=await currentAccount(r);
-              if(confirmed?.id!==actorId)throw new HttpError(403,'Editorial authority changed.');
+              if(!confirmed||confirmed.id!==actorId)throw new HttpError(403,'Editorial authority changed.');
               requireScores(confirmed.role);
             }});
           return json({ok});
