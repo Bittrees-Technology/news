@@ -21,12 +21,12 @@ const policyDigest = '3'.repeat(64);
 const seal = (domain, value) => Buffer.from(canonical({keyId, value,
   signature: sign(null, Buffer.from(domain + canonical(value)), keys.privateKey).toString('base64')}));
 
-async function fixture(url, bytes, releaseId = randomUUID()) {
+async function fixture(url, bytes, releaseId = randomUUID(), generation = 1) {
   const route = publicationRoute(url);
   const scope = {version: 1, issuer: 'https://news.bittrees.org', ...route};
   const artifact = await describeFile(bytes);
   assert.equal(artifact.cid, inlineRelease(bytes).cid);
-  const identity = {incarnation: randomUUID(), generation: 1, epoch: 1, policyDigest, releaseId};
+  const identity = {incarnation: randomUUID(), generation, epoch: 1, policyDigest, releaseId};
   const manifestBytes = seal(domains.manifest, {...scope, ...identity, kind: 'news-publication-manifest', artifact, custody: mirrors});
   const manifest = await describeFile(manifestBytes);
   const current = {...identity, status: 'published', manifest};
@@ -137,4 +137,63 @@ test('the buffered permalink requires the common decision before releasing bytes
   const withdrawn = await read();
   assert.equal(withdrawn.status, 404);
   assert.doesNotMatch(await withdrawn.text(), /Synthetic approved English briefing/);
+});
+
+test('a paused permalink with a stale session and warm offsite bytes is denied by the independent withdrawal fence', async () => {
+  const inner = briefingReleaseFixture();
+  const url = `https://news.bittrees.org/briefings/${inner.shortId}`;
+  const {transport} = inner.dependency;
+  const signal = new AbortController().signal;
+  const ref = JSON.parse(await transport.current({shortId: inner.shortId, nonce: randomUUID()}, signal)).value;
+  const manifest = await transport.pinnedFile(ref.manifestCid, {releaseId: ref.releaseId, epoch: ref.epoch},
+    {maximumBytes: 8192, signal});
+  const f = await fixture(url, manifest, ref.releaseId, 41);
+  f.state.unavailable.add(mirrors[0]);
+  const observe = await f.observer();
+  const mirrorRead = Promise.withResolvers(), resume = Promise.withResolvers();
+  let hold = false, bodyReads = 0;
+  const generations = [];
+  const legacy = {...transport, async pinnedFile(cid, lease, options) {
+    assert.deepEqual(options.availableMirrors, [mirrors[1]]);
+    const bytes = await transport.pinnedFile(cid, lease, options);
+    if (cid !== ref.manifestCid) {
+      bodyReads++;
+      if (hold) { mirrorRead.resolve(); await resume.promise; }
+    }
+    return bytes;
+  }};
+  const serve = () => finalBriefingResponse(new Request(url, {headers: {'If-None-Match': '"stale-41"'}}), inner.shortId,
+    {...inner.dependency, transport: bindPermalinkAuthority(url, observe, legacy)}, true);
+
+  const first = await serve();
+  assert.equal(first.status, 200);
+  assert.match(await first.text(), /Synthetic approved English briefing/);
+  const old = structuredClone(f.state.current);
+  f.state.mutate = value => { generations.push(value.generation); return value; };
+  hold = true;
+  const waiting = serve();
+  try {
+    await Promise.race([mirrorRead.promise, waiting.then(() => assert.fail('missing paused display read'))]);
+    assert.equal(bodyReads, 2);
+    f.withdraw();
+    assert.equal(f.state.fence.generation, 42);
+    const latest = f.state.current;
+    f.state.current = old; // A freshly signed observation can still report old session data.
+    resume.resolve();
+    const blocked = await waiting;
+    assert.equal(blocked.status, 503);
+    assert.equal(blocked.headers.get('etag'), null);
+    assert.doesNotMatch(await blocked.text(), /Synthetic approved English briefing/);
+    assert.deepEqual(generations, [41, 41]);
+
+    f.state.current = latest;
+    inner.state.withheld = true;
+    inner.state.epoch++;
+    const withdrawn = await serve();
+    assert.equal(generations.at(-1), 42);
+    assert.equal(withdrawn.status, 404);
+    assert.doesNotMatch(await withdrawn.text(), /Synthetic approved English briefing/);
+    assert.equal(bodyReads, 2);
+    assert.equal(inner.records.length, 0, 'No first-serve work scheduled by a withheld response');
+  } finally { resume.resolve(); }
 });

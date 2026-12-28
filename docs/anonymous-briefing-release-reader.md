@@ -603,3 +603,32 @@ checks recursive pinning and `Gateway.NoFetch` before and after the single
 bounded gateway GET. It checks the signed publication again before returning
 only a digest/length receipt. It cannot grant access, pin a file, serve a
 public request, or provide an independent offsite mirror.
+
+### Final authority observation and HTTP handoff
+
+For a future D1-backed reader, the last observation must read the authoritative
+primary after the mirror body is buffered and verified. Use the primary-only
+database binding or a **new** `withSession('first-primary')` with that read as
+its first statement. An existing session can read a replica on its second
+statement, and a bookmark supplies a lower bound. Keep comparing the complete
+signed head against the independent, non-restored high-water authority. A
+primary read alone cannot detect an older database restored in place.
+
+The handler admits a response at its last successful current-authority
+decision. A withdrawal that closes the gate before this decision prevents
+admission, even when the request already holds an old ETag and verified mirror
+bytes. Divergent, missing or unavailable authority yields 503. Fresh coherent
+withdrawal yields 404. Neither path returns any protected payload, old 304,
+or first-serve work. Confirming at the handler does not cover intervening edge
+caches or the runtime's later HTTP handoff.
+
+The loopback qualification pauses after the handler has admitted and buffered
+a response, before Node writes its headers. The next request sees the committed
+withdrawal and is denied. The paused response can still be written after
+withdrawal. A stronger promise that the server emits no previously admitted
+bytes after acknowledging withdrawal requires a shared admission and drain
+fence. The writer must close admission first, wait for or cancel admitted
+responses through their tracked handoff, and acknowledge only when the drain
+is complete. If that cannot be established, the gate stays closed and drain
+remains unconfirmed. Already delivered bytes and bytes buffered outside the
+server's control cannot be recalled. No drain or D1 binding is mounted here.

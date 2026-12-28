@@ -168,11 +168,18 @@ test('lost install acknowledgment reconciles current release without restaging a
 });
 
 
-test('loopback HTTP keeps the same permalink on primary loss, withdrawal and lost authority', async () => {
+test('loopback HTTP protects new admissions after withdrawal and exposes the already-admitted handoff boundary', async () => {
   const x = fixture(); await x.publisher.publish();
+  const readyToWrite = Promise.withResolvers<number>(), finishWrite = Promise.withResolvers<void>();
+  let pauseBeforeWrite = false;
   const server = createServer(async (req, res) => {
     const response = await finalBriefingResponse(new Request('https://news.bittrees.org' + req.url,
       { method: req.method, headers: req.headers as Record<string, string> }), x.f.shortId, x.publisher.dependency, true);
+    if (pauseBeforeWrite) {
+      pauseBeforeWrite = false;
+      readyToWrite.resolve(response.status);
+      await finishWrite.promise;
+    }
     res.writeHead(response.status, Object.fromEntries(response.headers));
     res.end(Buffer.from(await response.arrayBuffer()));
   });
@@ -187,16 +194,26 @@ test('loopback HTTP keeps the same permalink on primary loss, withdrawal and los
     const mirror = await fetch(url, { headers: { 'If-None-Match': '"old"' } });
     assert.equal(mirror.status, 200);
     assert.equal(await mirror.text(), body);
+    pauseBeforeWrite = true;
+    const previouslyAdmitted = fetch(url, {signal: AbortSignal.timeout(3000)});
+    assert.equal(await Promise.race([readyToWrite.promise,
+      previouslyAdmitted.then(() => assert.fail('response escaped the handoff barrier'))]), 200);
     x.state.withheld = true; x.decision.epoch++;
     const withheld = await fetch(url, { headers: { 'If-None-Match': '"old"' } });
     assert.equal(withheld.status, 404);
     assert(!(await withheld.text()).includes(marker));
+    finishWrite.resolve();
+    const admitted = await previouslyAdmitted;
+    assert.equal(admitted.status, 200);
+    assert.equal(await admitted.text(), body, 'Admission does not close an already-admitted HTTP handoff');
+    assert.equal(x.counters.receipt, 0);
     x.state.noAuthority = true;
     const unknown = await fetch(url, { headers: { 'If-None-Match': '"old"' } });
     assert.equal(unknown.status, 503);
     assert(!(await unknown.text()).includes(marker));
     assert.equal(guard.sql, 0);
   } finally {
+    finishWrite.resolve();
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
