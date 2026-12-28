@@ -68,13 +68,13 @@ try {
     export function Shell({ children }) {
       const path = usePathname();
       const Header = path === '/briefings/baseline' ? Baseline
-        : path === '/briefings-link/baseline' ? BriefingsBaseline : Candidate;
+        : path === '/reader-shell-probe/baseline' ? BriefingsBaseline : Candidate;
       return <><Header/><main>{children}</main></>;
     }
   `);
   for (const mode of ['baseline', 'candidate']) {
     await put(`app/briefings/${mode}/page.js`, 'export default function Page(){return <h1>Briefings fixture</h1>}');
-    await put(`app/briefings-link/${mode}/page.js`, 'export default function Page(){return <h1>Navigation fixture</h1>}');
+    await put(`app/reader-shell-probe/${mode}/page.js`, 'export default function Page(){return <h1>Navigation fixture</h1>}');
   }
   await put('app/saved/page.js', 'export default function Page(){return <h1>Saved fixture item</h1>}');
   await put('app/api/session/route.js', `
@@ -313,7 +313,7 @@ async function briefingsLane(mode) {
     const pathname = request => new URL(request.url()).pathname;
     const linkCount = () => seen.filter(request => pathname(request) === '/briefings').length;
     const sessionCount = () => seen.filter(request => pathname(request) === '/api/session').length;
-    const start = fixtureOrigin + '/briefings-link/' + mode;
+    const start = fixtureOrigin + '/reader-shell-probe/' + mode;
     const session = page.waitForResponse(response => pathname(response.request()) === '/api/session' && response.ok());
     await page.goto(start);
     await session;
