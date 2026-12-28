@@ -154,7 +154,8 @@ export async function claimTranslation() {return tx(async d=>{
  });}
 export async function saveTranslation(
   b: z.infer<typeof translationResultSchema>,
-) {return tx(async d=>{
+  transaction:typeof tx=tx,
+) {return transaction(async d=>{
   const active = (
     await d.query(
       "SELECT payload FROM translations WHERE key=$1 AND lease=$2 AND status='working' AND claimed_at>now()-interval '40 minutes'",

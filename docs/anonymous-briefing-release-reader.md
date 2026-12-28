@@ -278,9 +278,9 @@ store and a separate real PostgreSQL database for source state.
 |---|---|
 | `briefing-semantic-review.ts` `reviewBriefingSemantics` | Disposable test uses the real fingerprint, row locks, decision and audit SQL on the journal transaction. The normal route still uses its existing transaction. A production caller must bind the full reviewed decision to the exact pending operation after site authorization. |
 | `translation-review.ts` `reviewTranslation` | Disposable test runs the real translation fingerprint, result lock, decision and audit SQL. Production needs a bounded exact reverse mapping from a translation key to every affected current and archived item, including classification and retranslation. |
-| `translation.ts` result settlement, lease defer/expiry and stale/failed disposition | Unwired. Compare exact before-and-after deliverable visibility and affected translation keys under the result transaction. `quality-review.ts` diagnostic writes also use the translation review key and can replace a decision. |
-| `collect.ts` `storeItems` and direct item writes | Unwired. Include affected item IDs for changes in source evidence, metadata and visibility, and for current document reset or removal. Include updates and deletes from maintenance or operator routes that can change reader output. |
-| `story-documents.ts` `saveStory`, `saveStoryCid` | Unwired. Journal the exact leased draft, pin and immutable archive row in their owning transactions. A CID or timestamp change need not equal a new editorial decision. |
+| `translation.ts` result settlement, lease defer/expiry and stale/failed disposition | The dormant settlement adapter checks a candidate item against the exact current reader translation key on the journal transaction, then uses the existing lease/result SQL. The fixture proves stale-lease rejection, rollback of the result and outcome, loss of prior approval, and exact reapproval. Claims, expiry outside result settlement, enqueue provenance for older or held items, and `quality-review.ts` decision replacement stay unmounted. |
+| `collect.ts` `storeItems` and direct item writes | The dormant adapter journals only the exact accepted public IDs from the existing upsert. It checks the entire planned set in the same transaction. An unexpected ID, private write or losing provider revision incorrectly included in the plan aborts successful siblings and queue resets. The candidate plans must come from the collector and reconcile safely when they disagree. Other item and lifecycle writers stay unmounted. |
+| `story-documents.ts` `saveStory`, `saveStoryCid` | The dormant pin-receipt adapter uses the existing public approval and lease checks, binds the full CID and item, and journals the current-row update, immutable version and outcome atomically. The fixture covers stale leases and rollback. `saveStory`, actual Kubo pin work and maintenance/cleanup stay unmounted. |
 | Archive/history operations on Acer or database maintenance | Unwired. Protect archived fallback and aliases during replacement, cleanup, restoration and cutover. No archive or cleanup scripts were run for this check. |
 | `editor-worker.ts`, `publish.ts`, `coverage-store.ts` and source or display policy | Unwired. Track any effect on approved display and ordering, including translation keys and future time boundaries. Policy version changes require new qualification; refresh must never renew an obsolete decision. |
 | `reviewed-publication.ts` | Private newspaper authority. It is outside this anonymous listing journal. |
@@ -290,3 +290,20 @@ review, safe capacity/retention with restart reconciliation, and an independent
 production fence and mirror. A conservative rewind keeps the independent gate
 closed. If a restored source is behind a pending operation, reconcile the
 current source and independent state before permitting any recovery write.
+
+The candidate writer intents are size-bounded, stable and built before the
+external pending-withheld plan. Each applies the original SQL through the
+journal connection. The listing translation lookup covers one current
+approved source projection, including the archived fallback when it is the
+selected display. A worker result contains a key and lease, but no trusted item
+ID. The lookup verifies a supplied candidate ID and fails closed on unknown or
+obsolete provenance. It does not discover the ID or authorize a write to an
+unrelated or historical-only cohort. A production scheduler still needs a
+source-owned identity and complete coverage of claims, approval changes, and
+source/archival mutations. It must not infer ownership by scanning or accepting
+provider payload text.
+
+The production entry points still use their original transactions. No caller
+mounts the journal, storage adapter, publisher or Kubo writer. The archive test
+validates receipt SQL using a synthetic CID. It does not run cleanup, and a
+reader withholding after evidence changes does not delete the archive row.

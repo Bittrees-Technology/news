@@ -4,7 +4,10 @@ import type {Pool,PoolClient} from 'pg';
 import {schema} from '../../lib/db';
 import {reviewBriefingSemantics,briefingFingerprintSql} from '../../lib/briefing-semantic-review';
 import {reviewTranslation,translationFingerprint} from '../../lib/translation-review';
-import {translationKey} from '../../lib/translation';
+import {translationKey,translationStatus} from '../../lib/translation';
+import {prepareListingCollection,prepareListingPin,prepareListingTranslation} from '../../lib/briefing-listing-writers';
+import {briefingListingTranslationKey} from '../../lib/briefing-feed';
+import {inlineRelease} from '../../tests/briefing-release-fixture';
 import {sourceEvidence} from '../../lib/source-evidence';
 import {briefingListingUrl} from '../../lib/news-briefing-listing.mjs';
 import {createPublicationFence} from '../../lib/news-publication-fence.mjs';
@@ -56,7 +59,7 @@ export async function checkBriefingListingJournal(pool:Pool){
   const key=translationKey(source);
   const document={version:2,id:item,title:source.title,source:{url:source.url},evidence:sourceEvidence(source),
    briefing:{overview:'Researchers describe a controlled experiment and its reported outcome.',points:['The report includes the outcome of an experiment.'],
-    limitations:'The experiment describes only a single sample.'}};
+    context:'The experiment used a controlled research setting.',limitations:'The experiment describes only a single sample.'}};
   const payload={title:source.title,summary:source.excerpt};
   const translation={language:'pt',title:'The government announces a plan',summary:'The government announced a new measure.'};
   const fp=await transaction(async db=>{
@@ -229,5 +232,107 @@ export async function checkBriefingListingJournal(pool:Pool){
   assert.equal((await transaction(installed)).operationId,baseInstall.operationId,'Restored source did not advance either authority');
   assert.equal(installWrites,3);
   console.log('PASS: listing journal atomic rollback, two real review writers, stable-ID cut, concurrent retry, lost acknowledgments and restored-source fence.');
+
+  // Start a distinct synthetic writer trial from the restored fixture baseline.
+  // Never perform this reset against a production fence.
+  record={revision:record.revision+1,value:{phase:'current',sourceRevision:origin,heads:baseInstall.heads}};
+  adapter=makeAdapter();fence=makeFence();
+  async function beginWriter(input:Parameters<typeof adapter.mutate>[0]){
+   const head=await fence.readFence({url:briefingListingUrl,signal:signal()}) as Head;
+   const prior=await transaction(installed) as Install;
+   const plan:Plan={operationId:input.operationId,sourceRevision:briefingListingMutationRevision(input),
+    expectedSourceRevision:prior.sourceRevision,expectedGeneration:head.generation,heads:{
+     [briefingListingUrl]:{...head,generation:head.generation+1,epoch:head.epoch+1,status:'withheld',releaseId:null,manifest:null},
+    }};
+   await fence.begin(plan,signal());
+   return plan;
+  }
+  const lease=randomUUID();
+  const proposed={key,lease,language:'pt',title:translation.title,summary:'The government outlined a new measure.',model:'synthetic'};
+  const settlement=prepareListingTranslation(randomUUID(),item,proposed);
+  const wrongOrigin=prepareListingTranslation(randomUUID(),ids(1000),proposed);
+  await assert.rejects(transaction(wrongOrigin.apply),/outside the current briefing listing/);
+  const settlementPlan=await beginWriter(settlement.mutation);
+  await assert.rejects(adapter.mutate(settlement.mutation,settlement.apply,signal()),/lease is no longer active/);
+  assert.equal(await thin(),0);
+  await transaction(async db=>{
+   await db.query("UPDATE translations SET status='working',lease=$2,claimed_at=now() WHERE key=$1",[key,lease]);
+   await db.query(`INSERT INTO public_job_claims(lease,task,artifact_id,content_revision,phase,deadline,envelope)
+    VALUES($1,'translation',$2,$3,'generation',now()+interval '10 minutes','{}')`,[lease,key,origin]);
+  });
+  const resultState=()=>transaction(async db=>(await db.query('SELECT status,result FROM translations WHERE key=$1',[key])).rows[0]);
+  const eventsFor=(id:string)=>transaction(async db=>(await db.query('SELECT event FROM public_job_events WHERE lease=$1',[id])).rows);
+  const originalWorking=await resultState();
+  beforeCommitFailure=true;
+  await assert.rejects(adapter.mutate(settlement.mutation,settlement.apply,signal()),/before commit/);
+  assert.deepEqual(await resultState(),originalWorking);
+  assert.deepEqual(await eventsFor(lease),[]);
+  assert.equal(await thin(),0);
+  assert.equal((await adapter.mutate(settlement.mutation,settlement.apply,signal())).replayed,false);
+  assert.equal((await resultState()).result.summary,proposed.summary);
+  assert.deepEqual(await eventsFor(lease),[{event:'translated'}]);
+  assert.equal((await transaction(db=>translationStatus([key],db)))[0].status,'review','Old approval cannot authorize the new result');
+  await fence.reconcile(settlementPlan.operationId,signal());
+
+  const updatedFp=translationFingerprint(key,payload,(await resultState()).result);
+  const translationReview={operationId:randomUUID(),affectedIds:[item],intentDigest:sha([key,updatedFp,'approve',note])};
+  const reviewPlan=await beginWriter(translationReview);
+  await adapter.mutate(translationReview,db=>reviewTranslation(actor,{key,fingerprint:updatedFp,decision:'approve',note},fn=>fn(db)),signal());
+  await fence.reconcile(reviewPlan.operationId,signal());
+  assert.equal((await transaction(db=>translationStatus([key],db)))[0].status,'done');
+
+  const archiveLease=randomUUID(),cid=inlineRelease(Buffer.from('Synthetic original archived briefing')).cid;
+  const pin=prepareListingPin(randomUUID(),{id:item,lease:archiveLease,cid});
+  const pinPlan=await beginWriter(pin.mutation);
+  await assert.rejects(adapter.mutate(pin.mutation,pin.apply,signal()),/Public briefing not found/);
+  await transaction(async db=>{
+   await db.query(`UPDATE story_documents SET lease=$2,claimed_at=now(),
+    content_key=(SELECT md5(i.title||'|'||coalesce(i.source_context,i.excerpt)) FROM items i WHERE i.id=$1) WHERE item_id=$1`,
+    [item,archiveLease]);
+   await db.query(`INSERT INTO public_job_claims(lease,task,artifact_id,content_revision,phase,deadline,envelope)
+    VALUES($1,'briefing',$2,$3,'archive',now()+interval '10 minutes','{}')`,[archiveLease,item,origin]);
+  });
+  const archiveState=()=>transaction(async db=>(await db.query(`SELECT s.cid AS current_cid, v.cid AS archived_cid
+   FROM story_documents s LEFT JOIN briefing_versions v ON v.item_id=s.item_id WHERE s.item_id=$1`,[item])).rows);
+  beforeCommitFailure=true;
+  await assert.rejects(adapter.mutate(pin.mutation,pin.apply,signal()),/before commit/);
+  assert.deepEqual(await archiveState(),[{current_cid:null,archived_cid:null}]);
+  assert.deepEqual(await eventsFor(archiveLease),[]);
+  await adapter.mutate(pin.mutation,pin.apply,signal());
+  assert.deepEqual(await archiveState(),[{current_cid:cid,archived_cid:cid}]);
+  assert.deepEqual(await eventsFor(archiveLease),[{event:'archived'}]);
+  await fence.reconcile(pinPlan.operationId,signal());
+
+  const stale={...source,id:ids(1002),date_basis:'provider_revision',released_at:fixed};
+  await transaction(async db=>{
+   await db.query(`INSERT INTO items(id,source_id,topic,kind,title,url,excerpt,published_at,date_basis,released_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'provider_revision',$8)`,
+    [stale.id,stale.source_id,stale.topic,stale.kind,stale.title,stale.url,stale.excerpt,fixed]);
+  });
+  const revised={...source,source_context:'A publisher corrected the underlying evidence.'};
+  const collection=prepareListingCollection(randomUUID(),[stale,revised],[item]);
+  const collectionPlan=await beginWriter(collection.mutation);
+  beforeCommitFailure=true;
+  await assert.rejects(adapter.mutate(collection.mutation,collection.apply,signal()),/before commit/);
+  assert.deepEqual(await archiveState(),[{current_cid:cid,archived_cid:cid}]);
+  assert.equal(await transaction(db=>briefingListingTranslationKey(db,item)),key);
+  await adapter.mutate(collection.mutation,collection.apply,signal());
+  assert.deepEqual(await archiveState(),[{current_cid:null,archived_cid:cid}],'Edition reset preserves the immutable archive row');
+  assert.equal(await transaction(db=>briefingListingTranslationKey(db,item)),null,'Fresh evidence invalidates old archived display provenance');
+  await fence.reconcile(collectionPlan.operationId,signal());
+  const collected=(await transaction(db=>readBriefingListingCut(db,base,policyDigest),true))!;
+  assert.equal(collected.position,4);
+  assert.deepEqual(collected.cut.changedIds,[item],'Losing provider revision was not journaled');
+  assert(collected.cut.invalidateRetained);
+
+  const sibling={...source,id:ids(1003),url:'https://example.invalid/sibling'};
+  const mismatch=prepareListingCollection(randomUUID(),[stale,sibling],[stale.id,sibling.id]);
+  await beginWriter(mismatch.mutation);
+  await assert.rejects(adapter.mutate(mismatch.mutation,mismatch.apply,signal()),/affected IDs changed/);
+  assert.equal(await transaction(async db=>(await db.query('SELECT id FROM items WHERE id=$1',[sibling.id])).rowCount),0);
+  assert.equal(await thin(),4,'The rollback removed the otherwise successful sibling and journal record');
+  await assert.rejects(fence.readFence({url:briefingListingUrl,signal:signal()}),/unavailable/);
+  console.log('PASS: listing writer coverage for exact translation settlement, reapproval, pin receipt and collection; stale lease, sibling rollback and retained-view invalidation.');
+
  }finally{await pool.query(`DROP SCHEMA "${namespace}" CASCADE`);}
 }

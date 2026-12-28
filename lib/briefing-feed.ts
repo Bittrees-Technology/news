@@ -3,7 +3,7 @@ import {briefingCursor,briefingItemId,parseBriefingCursor} from './briefing-curs
 import {publicReaderSnapshot,type ReaderDb} from './public-reader-snapshot';
 import {englishSourceIds,firstDraftSql,noBriefingReviewRequiredSql} from './briefing-semantic-review';
 import {eligibleForWatch} from './watch-desk';
-import {publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
+import {inspectBriefingEntries,publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
 import type {BriefingListingCut} from './briefing-listing-compiler';
 // A post appears once. Prefer the current document, including an editorial hold.
 // If only immutable history survives, use the latest archived version of that post.
@@ -225,4 +225,19 @@ export async function readBriefingListingSnapshot(readCut:(db:ReaderDb)=>Promise
   }while(before);
   return {cut,entries};
  });
+}
+
+
+// Dormant writer guard: use the same display text as the listing reader to
+// derive the exact item-bound translation key, even before translation is ready.
+export async function briefingListingTranslationKey(db:ReaderDb,id:string){
+ if(!briefingItemId(id))return null;
+ const locked=await db.query('SELECT id FROM items WHERE id=$1 AND owner_id IS NULL FOR UPDATE',[id]);
+ if(!locked.rowCount)return null;
+ const clock=await db.query<{snapshot:Date}>('SELECT transaction_timestamp() AS snapshot');
+ const rows=(await db.query(historyQuery(false,true)+`
+  SELECT *,${stampSql} AS briefing_published_at FROM history
+  WHERE publication_time<=$1`,[clock.rows[0].snapshot.toISOString(),[id],englishSourceIds])).rows;
+ if(rows.length!==1)return null;
+ return (await inspectBriefingEntries(rows,db)).keys.get(id)??null;
 }
