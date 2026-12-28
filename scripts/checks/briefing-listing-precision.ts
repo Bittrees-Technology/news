@@ -211,6 +211,7 @@ export async function checkBriefingListingPrecision(pool:Pool) {
   assert.equal(await control.reconcile(op,signal),'current');
   assert.equal(installWrites,1);
   assert.deepEqual(await current(),plan.heads[briefingListingUrl]);
+  assert.equal((await control.readStoryClaimAuthority(signal))?.installOperation,op);
 
   clock=noDisplayBoundary;
   await assert.rejects(current(),/unavailable/);
@@ -218,6 +219,7 @@ export async function checkBriefingListingPrecision(pool:Pool) {
   assert.equal(scheduleAuthority?.installOperation,op);
   assert.equal(scheduleAuthority?.selectionThrough,proof.selectionThrough);
   assert.equal(scheduleAuthority?.nextBoundary,noDisplayBoundary);
+  assert.equal(await control.readStoryClaimAuthority(signal),null);
   now=exact('004200');
   const sameDisplayCut=(await capture(checkpoint(source)))!;
   assert.equal(sameDisplayCut.nextBoundary,scheduled);

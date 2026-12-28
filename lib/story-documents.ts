@@ -23,12 +23,12 @@ export function completeReaderBriefing(document:{version?:number;briefing?:unkno
  if(document.version===1)return !!cid&&archivedV1Schema.safeParse(document.briefing).success;
  return briefingSchema.safeParse(document.briefing).success;
 }
-export async function claimStory(input:unknown={},transaction:typeof tx=tx){const {phase}=z.object({phase:z.enum(['generation','archive','both']).default('both')}).parse(input);return transaction(async d=>{
- // Serialize the slot decision and advance only after a real claim in this transaction.
- const scheduler='scheduler-briefing-slots';
- await d.query("INSERT INTO worker_state(id) VALUES($1) ON CONFLICT DO NOTHING",[scheduler]);
- const slots=(await d.query('SELECT data FROM worker_state WHERE id=$1 FOR UPDATE',[scheduler])).rows[0].data;
- const row=(await d.query(`SELECT s.*,${queueScoreSql('briefing')} AS dispatch_priority,i.title,i.url,i.kind,i.source_id,i.published_at,i.authors,i.publication,i.source_context,i.excerpt
+export const storyClaimPhaseSchema=z.enum(['generation','archive','both']);
+export type StoryClaimPhase=z.infer<typeof storyClaimPhaseSchema>;
+type StorySelector=Pick<import('pg').PoolClient,'query'>;
+const storyScheduler='scheduler-briefing-slots';
+async function selectStoryClaim(db:StorySelector,slots:{generation?:number;archive?:number},phase:StoryClaimPhase,lock:boolean){
+ return (await db.query(`SELECT s.*,${queueScoreSql('briefing')} AS dispatch_priority,i.title,i.url,i.kind,i.source_id,i.published_at,i.authors,i.publication,i.source_context,i.excerpt
    FROM story_documents s JOIN items i ON i.id=s.item_id
    WHERE i.owner_id IS NULL AND s.cid IS NULL
    AND NOT ${failureSql("coalesce(nullif(i.source_context,''),i.excerpt)")}
@@ -39,11 +39,25 @@ export async function claimStory(input:unknown={},transaction:typeof tx=tx){cons
    ORDER BY (s.document IS NOT NULL) DESC,
      CASE WHEN (s.document IS NULL AND $1) OR (s.document IS NOT NULL AND $3) THEN coalesce(s.enqueued_at,i.fetched_at) END ASC NULLS LAST,
      (i.published_at>=now()-interval '24 hours') DESC,dispatch_priority DESC,i.published_at DESC,s.item_id
-   FOR UPDATE OF s SKIP LOCKED LIMIT 1`,[slots.generation===9,phase,slots.archive===9,englishSourceIds])).rows[0];
+   ${lock?'FOR UPDATE OF s SKIP LOCKED':''} LIMIT 1`,[slots.generation===9,phase,slots.archive===9,englishSourceIds])).rows[0];
+}
+export async function previewStoryClaim(db:StorySelector,phase:StoryClaimPhase){
+ const row=(await db.query('SELECT data FROM worker_state WHERE id=$1',[storyScheduler])).rows[0];
+ return selectStoryClaim(db,row?.data??{},phase,false);
+}
+export async function claimStory(input:unknown={},transaction:typeof tx=tx,
+ selectExact?:(row:Awaited<ReturnType<typeof previewStoryClaim>>)=>void){
+ const {phase}=z.object({phase:storyClaimPhaseSchema.default('both')}).parse(input);
+ return transaction(async d=>{
+ // Serialize the slot decision and advance only after a real claim in this transaction.
+ await d.query("INSERT INTO worker_state(id) VALUES($1) ON CONFLICT DO NOTHING",[storyScheduler]);
+ const slots=(await d.query('SELECT data FROM worker_state WHERE id=$1 FOR UPDATE',[storyScheduler])).rows[0].data;
+ const row=await selectStoryClaim(d,slots,phase,true);
+ selectExact?.(row);
  if(!row)return null;
  const lane=row.document?'archive':'generation';
  slots[lane]=((slots[lane]||0)+1)%10;
- await d.query('UPDATE worker_state SET data=$2,updated_at=now() WHERE id=$1',[scheduler,JSON.stringify(slots)]);
+ await d.query('UPDATE worker_state SET data=$2,updated_at=now() WHERE id=$1',[storyScheduler,JSON.stringify(slots)]);
  const claim=(await d.query('UPDATE story_documents SET claimed_at=now(),lease=gen_random_uuid(),attempts=CASE WHEN claimed_at<now()-interval \'30 minutes\' THEN attempts ELSE least(attempts+1,12) END WHERE item_id=$1 RETURNING lease',[row.item_id])).rows[0];
  const job=await recordClaim(d,publicJob('briefing',row.item_id,[row.title,row.source_context||row.excerpt],claim.lease,row.dispatch_priority),row.document?'archive':'generation');
  return {...row,queue_wait_ms:row.enqueued_at?Math.max(0,Date.now()-new Date(row.enqueued_at).getTime()):null,lease:claim.lease,job};

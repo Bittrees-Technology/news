@@ -514,3 +514,42 @@ receipt retirement at realistic scale before an actual binding. The first
 production proof still needs one authenticated News-owned current-control
 and pin path, independent readback of approved bytes, real withdrawal and
 outage behavior before cache, and verified rollback. MyCloud remains private.
+
+### Authenticated story-claim delivery
+
+The dormant claim path plans against the existing selector and per-lane
+scheduler. Before issuing a lease it re-runs that selector under the
+original locks and requires the exact item, lane, and bounded worker-input
+digest. It also checks the independent currently active publication proof
+and the worker's server-authenticated identity and grant. The authority
+window used for dispatch must still be active. A historical activation
+visible to the administrative clock is insufficient for delivery.
+
+A successful claim commits the usual lease, scheduler turn, and job ledger
+with a compact receipt keyed by worker and sequence. Request identity,
+policy-bound publisher operation, and worker grant are part of the receipt
+digest. No source body or credential is stored with it. A separated
+after-commit read rehydrates the smallest necessary worker fields from the
+exact current source row, locks it, and checks active lease, deadline, source
+authorization, grant, and authority again before handing over work. A lost
+acknowledgment can recover that exact lease with the same sequence and
+plan. Changes after data already crossed the handoff cannot recall it.
+No command is dispatched by the receipt read itself.
+
+One authenticated worker has at most one outstanding deliverable lease.
+An expired receipt is undeliverable. New authorized claims remove at most
+sixteen expired receipt rows at a time. The fixture accepts at most 256
+receipts and 16 distinct worker streams. Stream high-water marks survive
+receipt retirement, so a replay cannot create a fresh lease. Capacity
+exhaustion holds. Restores require outside revocation and reconciliation of
+worker sequence state before resuming; never roll back an active stream by
+restoring source rows alone. Production sizing and stream retirement are
+separate operational reviews.
+
+The existing bearer handler and workers still use the legacy path. To
+enroll them, the News worker owner must bind authenticated, lane-scoped
+stable worker identity and grant epochs, persist the exact plan before
+request and the lease before work, and use the registered replay sequence
+for retries. Withdrawals, source eligibility changes and policy changes
+must already use the independent authority and journal gates. Nothing here
+enables network calls, pins, model work, or permission to serve a briefing.

@@ -8,6 +8,9 @@ import {briefingListingClock,exactBriefingClock} from './briefing-listing-clock'
 import type {BriefingListingEvidence} from './briefing-listing-pending';
 import {listingTranslationScheduleSchema,sweepListingTranslationClock,validTranslationClockAuthority,
  type TranslationClockAuthority} from './briefing-listing-translation-schedule';
+import {storyClaimPhaseSchema,type StoryClaimPhase} from './story-documents';
+import {commitListingStoryClaim,plannedStoryClaimSchema,previewListingStoryClaim,readListingStoryClaim,
+ storyClaimDeliverySchema,storyWorkerGrantSchema,type StoryWorkerGrant} from './briefing-listing-story-claim';
 
 const journalLimit=4096;
 const cutLimit=128;
@@ -35,6 +38,7 @@ type CompilerBase={position:number;sourceRevision:string;sequence:number;policyD
 // Deliberately separate from lib/db schema and every application startup path.
 export const briefingListingJournalFixtureSchema=`
  ${listingTranslationScheduleSchema}
+ ${storyClaimDeliverySchema}
  CREATE TABLE news_briefing_translation_origins (
   translation_key text PRIMARY KEY REFERENCES translations(key) ON DELETE CASCADE,
   item_id text NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -171,9 +175,12 @@ export async function verifyBriefingListingCut(db:Db,evidence:BriefingListingEvi
 // readPending is an authenticated linearizable read from the same independent
 // store used by createPublicationFence. It only returns an exact pending plan.
 // It is not a cache, a signed assertion from a request, or the publisher DB.
-export function createBriefingListingJournal({transaction,readPending,readTranslationClockAuthority}:{
+export function createBriefingListingJournal({transaction,readPending,readTranslationClockAuthority,
+ readStoryClaimAuthority,readStoryWorkerGrant}:{
  transaction:Transaction;readPending(operationId:string,signal:AbortSignal):Promise<Plan|null>;
  readTranslationClockAuthority?:(signal:AbortSignal)=>Promise<TranslationClockAuthority|null>;
+ readStoryClaimAuthority?:(signal:AbortSignal)=>Promise<TranslationClockAuthority|null>;
+ readStoryWorkerGrant?:(phase:StoryClaimPhase,signal:AbortSignal)=>Promise<StoryWorkerGrant|null>;
 }){
  async function observe<T>(read:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal){
   const deadline=AbortSignal.any([signal,AbortSignal.timeout(1500)]);
@@ -199,21 +206,60 @@ export function createBriefingListingJournal({transaction,readPending,readTransl
   signal.throwIfAborted();
   return row;
  }
+ function currentAuthority(row:State,authority:TranslationClockAuthority|null){
+  const current=head(row.installed.heads);
+  if(!authority||!validTranslationClockAuthority(authority)||current.status!=='published'||
+     row.installed.operationId!==authority.installOperation||row.source_revision!==authority.sourceRevision||
+     row.installed.sourceRevision!==authority.sourceRevision||row.position!==authority.sourcePosition||
+     current.incarnation!==authority.incarnation||current.generation!==authority.generation||
+     current.epoch!==authority.epoch||current.policyDigest!==authority.policyDigest||
+     current.manifest.digest!==authority.manifestDigest)throw unavailable();
+  return authority;
+ }
+ async function observeStoryClaim(row:State,phase:StoryClaimPhase,signal:AbortSignal){
+  if(!readStoryClaimAuthority||!readStoryWorkerGrant)throw unavailable();
+  const authority=currentAuthority(row,await observe(readStoryClaimAuthority,signal));
+  const worker=storyWorkerGrantSchema.safeParse(await observe(deadline=>readStoryWorkerGrant(phase,deadline),signal));
+  if(!worker.success)throw unavailable();
+  return {worker:worker.data,publisherOperation:authority.installOperation,authority};
+ }
+ const withStoryClaim=async<T>(phase:StoryClaimPhase,signal:AbortSignal,perform:(db:PoolClient,
+  control:Awaited<ReturnType<typeof observeStoryClaim>>,confirm:()=>Promise<void>)=>Promise<T>)=>
+  transaction(async db=>{
+   const row=await guardedState(db,signal);
+   const control=await observeStoryClaim(row,phase,signal);
+   return perform(db,control,async()=>{
+    if(!equal(await observeStoryClaim(row,phase,signal),control))throw unavailable();
+   });
+  });
  return {
+  previewStoryClaim(phase:StoryClaimPhase,signal:AbortSignal){
+   return withStoryClaim(storyClaimPhaseSchema.parse(phase),signal,async(db,control,confirm)=>{
+    const plan=await previewListingStoryClaim(db,phase,control);
+    await confirm();
+    return plan;
+   });
+  },
+  async claimPlannedStory(input:unknown,signal:AbortSignal){
+   const plan=plannedStoryClaimSchema.parse(input);
+   await withStoryClaim(plan.requestPhase,signal,
+    (db,control,confirm)=>commitListingStoryClaim(db,plan,control,confirm));
+   // Do not return source work from within the write transaction. Treat
+   // withdrawal between commit and delivery as a held recoverable receipt.
+   return withStoryClaim(plan.requestPhase,signal,(db,control,confirm)=>readListingStoryClaim(db,plan,control,confirm));
+  },
+  readStoryClaimDelivery(input:unknown,signal:AbortSignal){
+   const plan=plannedStoryClaimSchema.parse(input);
+   return withStoryClaim(plan.requestPhase,signal,(db,control,confirm)=>readListingStoryClaim(db,plan,control,confirm));
+  },
   // Administrative scheduling only. Use the same singleton as publication
   // changes, and never reconstruct current authority from a restored database.
   sweepTranslationClock(operationId:string,expectedInstall:string,signal:AbortSignal){
    if(!match(uuid,operationId)||!match(uuid,expectedInstall)||!readTranslationClockAuthority)throw unavailable();
    return transaction(async db=>{
     const row=await guardedState(db,signal);
-    const current=head(row.installed.heads);
-    const authority=await observe(readTranslationClockAuthority,signal);
-    if(!authority||!validTranslationClockAuthority(authority)||current.status!=='published'||
-       expectedInstall!==authority.installOperation||row.installed.operationId!==expectedInstall||
-       row.source_revision!==authority.sourceRevision||row.installed.sourceRevision!==authority.sourceRevision||
-       row.position!==authority.sourcePosition||current.incarnation!==authority.incarnation||
-       current.generation!==authority.generation||current.epoch!==authority.epoch||
-       current.policyDigest!==authority.policyDigest||current.manifest.digest!==authority.manifestDigest)throw unavailable();
+    const authority=currentAuthority(row,await observe(readTranslationClockAuthority,signal));
+    if(expectedInstall!==authority.installOperation)throw unavailable();
     return sweepListingTranslationClock(db,operationId,authority,async()=>{
      if(!equal(await observe(readTranslationClockAuthority,signal),authority))throw unavailable();
     });

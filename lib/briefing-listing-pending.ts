@@ -101,6 +101,19 @@ export function createBriefingListingPending({store,source,verifyPublished}:{
   }});
  }
 
+ async function producerAuthority(signal:AbortSignal,active:boolean):Promise<TranslationClockAuthority|null>{
+   const row=await read(signal),value=row.value;
+   if(value.phase!=='current'||!value.operation||!value.evidence)return null;
+   const head=value.heads[briefingListingUrl],evidence=value.evidence;
+   if(head?.status!=='published'||!equal(value.heads,value.operation.heads)||
+      value.sourceRevision!==value.operation.sourceRevision)return null;
+   const window=windowFor(value.operation,evidence);
+   if(active&&!inside(row.observedAt,window))return null;
+   return {installOperation:value.operation.operationId,incarnation:head.incarnation,generation:head.generation,
+    epoch:head.epoch,policyDigest:head.policyDigest,manifestDigest:head.manifest.digest,sourceRevision:value.sourceRevision,
+    sourcePosition:evidence.sourcePosition,selectionThrough:evidence.selectionThrough,nextBoundary:evidence.nextBoundary};
+ }
+
  return {
   async readPending(operationId:string,signal:AbortSignal){
    const row=await verifiedPending(operationId,signal);
@@ -120,17 +133,8 @@ export function createBriefingListingPending({store,source,verifyPublished}:{
   },
   // The publisher scheduler needs the exact historical activation record even
   // when its time window has elapsed. This lookup cannot serve a public reply.
-  async readTranslationClockAuthority(signal:AbortSignal):Promise<TranslationClockAuthority|null>{
-   const row=await read(signal),value=row.value;
-   if(value.phase!=='current'||!value.operation||!value.evidence)return null;
-   const head=value.heads[briefingListingUrl],evidence=value.evidence;
-   if(head?.status!=='published'||!equal(value.heads,value.operation.heads)||
-      value.sourceRevision!==value.operation.sourceRevision)return null;
-   windowFor(value.operation,evidence);
-   return {installOperation:value.operation.operationId,incarnation:head.incarnation,generation:head.generation,
-    epoch:head.epoch,policyDigest:head.policyDigest,manifestDigest:head.manifest.digest,sourceRevision:value.sourceRevision,
-    sourcePosition:evidence.sourcePosition,selectionThrough:evidence.selectionThrough,nextBoundary:evidence.nextBoundary};
-  },
+  readTranslationClockAuthority:(signal:AbortSignal)=>producerAuthority(signal,false),
+  readStoryClaimAuthority:(signal:AbortSignal)=>producerAuthority(signal,true),
   async readFence(request:{url:string;signal:AbortSignal}){
    const row=await read(request.signal);
    if(row.value.phase!=='current')throw unavailable();
