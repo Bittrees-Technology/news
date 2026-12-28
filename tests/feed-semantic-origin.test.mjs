@@ -5,6 +5,8 @@ import { createServer, request as httpRequest } from 'node:http';
 import { Socket } from 'node:net';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
+import { createFeedGateway, createFeedIngressGateway } from '../edge/feed-gateway.mjs';
+import { createPublicationObserver, describeFile, publicationRoute } from '../lib/news-publication-authority.mjs';
 import { createFeedArtifactOriginGate, createFeedSemanticOriginGate, feedArtifactOriginParams, feedSemanticOriginParams } from '../lib/feed-semantic-origin.mjs';
 import { denyFeedRequest, feedNoStoreHeaders } from '../edge/feed-wire.mjs';
 import { parseBriefingCursor } from '../lib/briefing-cursor.ts';
@@ -485,4 +487,175 @@ test('actual Feed-host and internal origin HTTP requests cannot reuse a pre-barr
   assert.deepEqual(blocked.route.calls, []);
   await blocked.route.drain();
   assert.equal(outbound, 0);
+});
+
+function readSourceFixture(path) {
+  return readFileSync(new URL('../' + path, import.meta.url), 'utf8');
+}
+
+function loadWatchRss() {
+  const sources = ['lib/rss.ts', 'lib/watch-desk.ts'].map(path =>
+    readSourceFixture(path).replace(/^import .*;$/gm, '').replace(/^export /gm, ''));
+  return new Function(stripTypeScriptTypes(sources.join('\n')) + '\nreturn watchRss;')();
+}
+
+test('filtered Wire and RSS contract preserves first source, bytes, order, and cursor', async t => {
+  const sources = ['nasa', 'esa', 'cisa-kev'];
+  const catalog = JSON.parse(readSourceFixture('lib/catalog.json'));
+  for (const id of sources) assert.ok(catalog.some(source => source.id === id && !source.retired), id);
+
+  const stories = ['a', 'b'].map((letter, index) => {
+    const id = letter.repeat(64);
+    return {
+      id, title: 'Fixture & title ' + letter, summary: 'Synthetic <coverage>',
+      published: '2026-12-27T22:00:00.123Z', order: '2026-12-27T22:00:00.' + (123800 - index * 100) + 'Z~' + id,
+      sourceAt: '2026-12-27T21:00:00.000Z', source: 'NASA', url: 'https://news.bittrees.org/story/' + id,
+      original: 'https://source.invalid/' + letter, terms: ['Space & science'], termGroups: {},
+      breaking: null, thread: id,
+    };
+  });
+  const first = { stories, next: stories[1].order, appearances: [{ id: stories[0].id }, { id: stories[1].id }] };
+  const changed = { ...first, stories: [{ ...stories[0], title: 'Updated fixture title' }, stories[1]] };
+  const empty = { stories: [], next: null, appearances: [] };
+  const reads = [];
+  let generation = 1;
+  const route = setup(feedSemanticOriginParams, {
+    allSources: catalog,
+    watchRss: loadWatchRss(),
+    async watchSnapshot(id) {
+      reads.push(id);
+      assert.ok(sources.includes(id), 'A filtered request cannot read the global snapshot');
+      return id !== 'nasa' ? empty : generation === 1 ? first : changed;
+    },
+  });
+
+  async function get(asset, query, validator) {
+    return route.get(new Request(artifactExternal(asset) + '?' + query, {
+      headers: validator ? { 'If-None-Match': validator } : {},
+    }), asset);
+  }
+  async function representation(asset, query, id, validator) {
+    const before = reads.length;
+    const response = await get(asset, query, validator);
+    assert.equal(response.status, 200);
+    assert.deepEqual(reads.slice(before), [id]);
+    await route.drain(1);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const artifact = await describeFile(bytes);
+    assert.equal(response.headers.get('etag'), '"' + artifact.digest + '"');
+    assert.equal(response.headers.get('content-type'), asset === 'wire.json'
+      ? 'application/json; charset=utf-8' : 'application/rss+xml; charset=utf-8');
+    return { bytes, artifact, etag: response.headers.get('etag') };
+  }
+  const artifacts = { 'wire.json': new Map(), 'rss.xml': new Map() };
+  for (const [asset, bySource] of Object.entries(artifacts)) {
+    for (const id of sources) bySource.set(id, await representation(asset, 'source=' + id, id));
+    const baseline = bySource.get('nasa');
+    const emptyBody = new TextDecoder().decode(bySource.get('esa').bytes);
+    const body = new TextDecoder().decode(baseline.bytes);
+    if (asset === 'wire.json') {
+      assert.equal(body, JSON.stringify({ stories, next: first.next }));
+      assert.equal(emptyBody, '{"stories":[],"next":null}');
+      assert.deepEqual(parseBriefingCursor(JSON.parse(body).next), {
+        time: '2026-12-27T22:00:00.123700Z', id: stories[1].id,
+      });
+    } else {
+      assert.match(body, /<language>en<\/language>/);
+      assert.match(emptyBody, /<language>en<\/language>/);
+      assert.doesNotMatch(emptyBody, /<item>/);
+      assert.match(body, /href="https:\/\/feed\.bittrees\.org\/rss\.xml" rel="self"/);
+      assert.deepEqual(Array.from(body.matchAll(/<guid isPermaLink="false">tbn:([a-f0-9]+)<\/guid>/g), m => m[1]),
+        stories.map(story => story.id));
+      for (const story of stories) assert.ok(body.includes('<link>' + story.url + '</link>'));
+      assert.ok(body.includes('<title>Fixture &amp; title a</title>'));
+    }
+    for (const alias of ['ignored=1&source=nasa', '%73ource=%6Easa&source=esa', 'source=nasa&source=']) {
+      assert.deepEqual(await representation(asset, alias, 'nasa'), baseline);
+    }
+    const beforeConditional = reads.length;
+    const conditional = await get(asset, 'source=nasa&source=esa', 'W/' + baseline.etag);
+    assert.equal(conditional.status, 304);
+    assert.equal(await conditional.text(), '');
+    assert.deepEqual(reads.slice(beforeConditional), ['nasa']);
+    await route.drain();
+    const beforeInvalid = reads.length;
+    for (const invalid of ['source=&source=nasa', 'source&source=nasa', 'source=unknown&source=nasa',
+      'source=NASA', 'source=+nasa', 'source=nasa%20', 'source=%256Easa']) {
+      const response = await get(asset, invalid, baseline.etag);
+      assert.equal(response.status, 404);
+      assert.equal(response.headers.get('etag'), null);
+    }
+    assert.equal(reads.length, beforeInvalid);
+    await route.drain();
+    assert.deepEqual(bySource.get('esa'), bySource.get('cisa-kev'));
+  }
+
+  const stored = new Map(Object.values(artifacts).flatMap(bySource => Array.from(bySource.values(),
+    ({ artifact }) => [artifact.cid, artifact.bytes])));
+  assert.equal(stored.size, 4);
+  const initialBytes = Array.from(stored.values()).reduce((sum, size) => sum + size, 0);
+  generation = 2;
+  for (const [asset, bySource] of Object.entries(artifacts)) {
+    const baseline = bySource.get('nasa');
+    const update = await representation(asset, 'source=nasa', 'nasa', baseline.etag);
+    assert.notEqual(update.etag, baseline.etag);
+    assert.notEqual(update.artifact.cid, baseline.artifact.cid);
+    stored.set(update.artifact.cid, update.artifact.bytes);
+    for (const id of ['esa', 'cisa-kev']) {
+      assert.deepEqual(await representation(asset, 'source=' + id, id), bySource.get(id));
+    }
+  }
+  assert.equal(stored.size, 6);
+  assert.equal(route.callbacks.length, 0);
+  const totalBytes = Array.from(stored.values()).reduce((sum, size) => sum + size, 0);
+  t.diagnostic('Filtered fixture has 6 route references, 4 unique files / ' + initialBytes +
+    ' B initially, and 2 additional files / ' + (totalBytes - initialBytes) + ' B after a one-source update');
+});
+
+test('the actual edge rejects unregistered filtered scopes before authority, cache, or legacy fallback', async () => {
+  let invocations = 0;
+  let bindingCalls = 0;
+  let legacyCalls = 0;
+  const trap = () => { bindingCalls++; assert.fail('Unexpected binding access'); };
+  const authority = { readCurrent: trap, readFence: trap, readManifest: trap };
+  const context = { waitUntil: trap };
+  const gateway = createFeedGateway({
+    authority, mirrors: new Map([['primary', trap], ['secondary', trap]]),
+    cacheStorage: { open: trap }, recordFirstServe: trap,
+  });
+  const ingress = createFeedIngressGateway({
+    originHostnames: ['origin.fixture.invalid'],
+    dispatch(request, ctx) { invocations++; return gateway(request, ctx); },
+  });
+  async function request(url, originalUrl = url, targetsProtectedOrigin = false) {
+    const response = await ingress(new Request(url, { headers: { 'If-None-Match': '"old-filtered-etag"' } }),
+      { originalUrl, targetsProtectedOrigin }, context);
+    if (response === null) legacyCalls++;
+    return response;
+  }
+
+  for (const asset of ['wire.json', 'rss.xml']) {
+    const filtered = artifactExternal(asset) + '?source=nasa';
+    assert.throws(() => publicationRoute(filtered));
+    await assert.rejects(createPublicationObserver({ ...authority, url: filtered }));
+    for (const query of ['source=nasa', '%73ource=%6Easa&source=esa', 'ignored=1&source=nasa',
+      'source=&source=nasa', 'source=unknown&source=nasa']) {
+      const denied = await request(artifactExternal(asset) + '?' + query);
+      assert.equal(denied.status, 404);
+      assert.equal(await denied.text(), '');
+      assert.equal(denied.headers.get('etag'), null);
+      for (const [header, value] of Object.entries(feedNoStoreHeaders)) {
+        assert.equal(denied.headers.get(header), value);
+      }
+    }
+    const rewritten = await request('https://origin.fixture.invalid/watch-wire/' + asset, filtered, true);
+    assert.equal(rewritten.status, 404);
+    assert.equal(await rewritten.text(), '');
+    const stripped = await request(artifactExternal(asset), filtered, true);
+    assert.equal(stripped.status, 404);
+    assert.equal(await stripped.text(), '');
+  }
+  assert.deepEqual({ invocations, bindingCalls, legacyCalls }, { invocations: 0, bindingCalls: 0, legacyCalls: 0 });
+  assert.equal(await request('https://news.bittrees.org/rss.xml?source=nasa'), null);
+  assert.equal(legacyCalls, 1);
 });
