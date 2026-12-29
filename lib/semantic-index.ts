@@ -34,6 +34,7 @@ export async function refreshSemanticIndex(ids?:string[]){
     WHERE s.activity<=transaction_timestamp() AND
       ${pendingRevision} ${ids?'AND s.id=ANY($3::text[])':''}
     ORDER BY s.activity DESC,s.id LIMIT $2`,ids?[semanticFormat,ids.length,ids]:[semanticFormat,batchSize])).rows;
+  let watchEligible=0,projectedWithTerms=0;
   if(pending.length){
    // Leave headroom for a bounded transaction and the GIN indexes. Live revision
    // checks keep stale evidence hidden even if indexing must wait for more room.
@@ -47,7 +48,10 @@ export async function refreshSemanticIndex(ids?:string[]){
     const base={id,revision,translation_key:keys.get(id)??null};
     if(!item)return {...base,terms:{}};
     const {family,origin,copy}=reportingKeys(item);
-    return {...base,terms:storedSemanticTerms(item),published_at:item.briefing_published_at,source_id:item.source_id,
+    const terms=storedSemanticTerms(item);
+    watchEligible++;
+    if(Object.keys(terms).length)projectedWithTerms++;
+    return {...base,terms,published_at:item.briefing_published_at,source_id:item.source_id,
       publisher:item.publication||sourceName(item.source_id),family,origin,copy,title:item.title,url:briefingPath(item)};
    });
    await db.query(`INSERT INTO news_semantic_documents(item_id,revision,translation_key,translation_revision,format,
@@ -65,7 +69,8 @@ export async function refreshSemanticIndex(ids?:string[]){
   }
   if(!ids)await db.query(`INSERT INTO worker_state(id,data,updated_at) VALUES('semantic-index',$1,now())
      ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,data=excluded.data`,
-    [JSON.stringify({format:semanticFormat,caughtUp:pending.length<batchSize,processed:pending.length})]);
+    [JSON.stringify({format:semanticFormat,caughtUp:pending.length<batchSize,processed:pending.length,
+      stages:{version:1,watchEligible,projectedWithTerms}})]);
   return pending.length;
  });
 }

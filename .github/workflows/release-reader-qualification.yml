@@ -13,6 +13,9 @@ on:
       - 'lib/briefing-*.ts'
       - 'lib/news-briefing-listing.mjs'
       - 'lib/news-publication-*.mjs'
+      - 'lib/news-semantic-*.mjs'
+      - 'lib/processing.ts'
+      - 'tests/news-processing-stage-receipt.test.mjs'
       - 'lib/browser-api.ts'
       - 'lib/auth.ts'
       - 'lib/roles.ts'
@@ -58,7 +61,7 @@ jobs:
       - name: Shared signed News and Feed authority qualification
         run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/news-publication-authority.test.mjs
       - name: Semantic overview independent publication fence
-        run: node --test scripts/qualification/news-semantic-fence.test.mjs
+        run: node --test scripts/qualification/news-semantic-fence.test.mjs scripts/qualification/news-semantic-recent.test.mjs tests/news-processing-stage-receipt.test.mjs
       - name: Exact signed multipart Feed History qualification
         run: node --test scripts/qualification/news-history-multipart.test.mjs
       - name: Private one-permalink SQLite fence and custody qualification
