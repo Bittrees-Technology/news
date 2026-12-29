@@ -175,8 +175,11 @@ export async function claimTranslation(transaction:typeof tx=tx,scope?:{expiredK
   if(scope&&scope.expiredKeys.length===0&&scope.claimedKey===null){
    // Administrative idle turns cannot write translations, even if a candidate
    // has arrived since planning. The normal worker continues on its usual CTE.
-   if((await d.query(`SELECT 1 FROM translations WHERE (${terminalExpiry}) OR (${translationClaimable}) LIMIT 1`)).rowCount)
-    throw Error('Translation idle turn is no longer empty');
+   const idle=(await d.query<{expired:boolean;claimable:boolean}>(`SELECT
+    EXISTS(SELECT 1 FROM translations WHERE ${terminalExpiry} LIMIT 1) AS expired,
+    EXISTS(SELECT 1 FROM translations WHERE ${translationClaimable} LIMIT 1) AS claimable`)).rows[0];
+   if(idle.expired)throw Error('Translation expiry affected keys changed before commit');
+   if(idle.claimable)throw Error('Translation claim changed before commit');
    await d.query(translationTurn);
    return null;
   }

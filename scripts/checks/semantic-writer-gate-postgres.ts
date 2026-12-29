@@ -256,7 +256,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  const turn=async()=>(await db.query("SELECT data->>'claims' turn FROM worker_state WHERE id='scheduler-translation'")).rows[0].turn;
  assert.equal(await turn(),'9');
  const beforeIdle=control.revision;
- await assert.rejects(writer.idleTranslationTurn(randomUUID(),'9',authorize,signal),/idle turn is no longer empty/);
+ await assert.rejects(writer.idleTranslationTurn(randomUUID(),'9',authorize,signal),/expiry affected keys changed/);
  assert.equal(await turn(),'9');
  assert.equal(control.revision,beforeIdle);
 
