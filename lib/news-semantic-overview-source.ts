@@ -20,6 +20,9 @@ type ApprovalCut={
 };
 export type ReadSemanticApprovalCut=(db:ReaderDb)=>Promise<ApprovalCut>;
 
+export const semanticOverviewSourceRevision=(sourceRevision:string,indexRevision:string,indexUpdatedAtMs:number)=>
+ digest(encoder.encode(canonical([sourceRevision,indexRevision,indexUpdatedAtMs])));
+
 // The source owner must supply a current journal record for both semantic
 // scopes on this exact connection. The derived index is not source authority.
 export async function readSemanticOverviewPair(readApprovalCut:ReadSemanticApprovalCut){
@@ -37,7 +40,7 @@ export async function readSemanticOverviewPair(readApprovalCut:ReadSemanticAppro
   const indexUpdatedAtMs=new Date(index?.updated_at??'').valueOf();
   if(!index?.revision||index.data?.format!==semanticFormat||index.data.caughtUp!==true||
      !positive(indexUpdatedAtMs)||indexUpdatedAtMs>snapshotAtMs||snapshotAtMs-indexUpdatedAtMs>=600000)throw unavailable();
-  const sourceRevision=await digest(encoder.encode(canonical([approval.sourceRevision,index.revision,indexUpdatedAtMs])));
+  const sourceRevision=await semanticOverviewSourceRevision(approval.sourceRevision,index.revision,indexUpdatedAtMs);
   const membership=await readSemanticOverviewMembership(db);
   if(!membership)throw unavailable();
   const policyValidThrough=Math.min(approval.policyValidThrough,...deadlines.filter(at=>at!==null).map(at=>Math.floor(at/1000)));

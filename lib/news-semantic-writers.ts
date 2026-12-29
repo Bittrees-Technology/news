@@ -1,0 +1,195 @@
+import {createHash} from 'node:crypto';
+import type {PoolClient} from 'pg';
+import {canonical} from './news-publication-authority.mjs';
+import {createSemanticWriterGate,semanticScopedIdentity} from './news-semantic-writer-gate.mjs';
+import {publishSemanticOverviewPair} from './news-semantic-overview-publisher.mjs';
+import {readSemanticOverviewPair,semanticOverviewSourceRevision,type ReadSemanticApprovalCut} from './news-semantic-overview-source';
+import {readSemanticIndexState} from './semantic-map';
+import {refreshSemanticIndexInTransaction} from './semantic-index';
+import {briefingSemanticDecisionSchema,reviewBriefingSemantics} from './briefing-semantic-review';
+import {reviewTranslation,translationDecisionSchema} from './translation-review';
+import {qualityReviewSchema,saveQualityReview} from './quality-review';
+import {saveTranslation,translationResultSchema} from './translation';
+
+const limit=4096;
+const equal=(a:unknown,b:unknown)=>canonical(a)===canonical(b);
+const fingerprint=(value:unknown)=>createHash('sha256').update(canonical(value)).digest('hex');
+const unavailable=()=>Error('Enrolled semantic writer is unavailable');
+type Transaction=<T>(fn:(db:PoolClient)=>Promise<T>)=>Promise<T>;
+type Command={operationId:string;expectedEpoch:number;expectedSourceRevision:string};
+type Intent=Command&{intentDigest:string};
+type Authorization=()=>Promise<void>;
+type State={incarnation:string;epoch:number;source_revision:string};
+type Result={ok:boolean;itemId?:string}|{processed:number|null};
+type Receipt={intent:Intent;incarnation:string;epoch:number;sourceRevision:string;result:Result};
+type PendingPolicy=Omit<Awaited<ReturnType<ReadSemanticApprovalCut>>,'status'|'sourceRevision'>;
+
+// Disposable only. There is deliberately no startup migration or production binding.
+export const semanticWriterFixtureSchema=`
+ CREATE TABLE news_semantic_writer_source (
+  singleton boolean PRIMARY KEY CHECK(singleton),incarnation uuid NOT NULL,epoch integer NOT NULL,
+  source_revision text NOT NULL CHECK(source_revision ~ '^[0-9a-f]{64}$'),position integer NOT NULL
+ );
+ CREATE TABLE news_semantic_writer_receipts (
+  operation_id uuid PRIMARY KEY,epoch integer NOT NULL UNIQUE,receipt jsonb NOT NULL,publisher_plan jsonb,installation jsonb
+ );`;
+
+export function createSemanticWriters({transaction,store,readScopedInstall,verifyPublicTranslation}:{
+ transaction:Transaction;store:Parameters<typeof createSemanticWriterGate>[0]['store'];
+ readScopedInstall:Parameters<typeof createSemanticWriterGate>[0]['readScopedInstall'];
+ verifyPublicTranslation:(db:PoolClient,key:string)=>Promise<void>;
+}){
+ async function marker(db:Pick<PoolClient,'query'>,lock=false){
+  const row=(await db.query<State&{position:number}>(`SELECT incarnation,epoch,source_revision,position
+   FROM news_semantic_writer_source WHERE singleton${lock?' FOR UPDATE':''}`)).rows[0];
+  if(!row)throw unavailable();
+  return row;
+ }
+ async function stored(db:Pick<PoolClient,'query'>,operationId:string){
+  return (await db.query<{receipt:Receipt;publisher_plan:any;installation:any}>(
+   'SELECT receipt,publisher_plan,installation FROM news_semantic_writer_receipts WHERE operation_id=$1',[operationId])).rows[0];
+ }
+ function sameEpoch(row:State,receipt:Receipt){
+  return row.incarnation===receipt.incarnation&&row.epoch===receipt.epoch&&row.source_revision===receipt.sourceRevision;
+ }
+ const gate=createSemanticWriterGate({store,readScopedInstall,async readCurrentCommit(closed:any,signal:AbortSignal){
+  return transaction(async db=>{
+   signal.throwIfAborted();
+   const row=await marker(db,true);
+   const saved=await stored(db,closed.intent.operationId);
+   signal.throwIfAborted();
+   if(!saved||!sameEpoch(row,saved.receipt)||!equal(saved.receipt.intent,closed.intent))return null;
+   return saved.installation;
+  });
+ }});
+ async function execute(command:Command,kind:string,input:unknown,authorize:Authorization,
+  apply:(db:PoolClient)=>Promise<Result>,signal:AbortSignal){
+  await authorize();
+  const intent={operationId:command.operationId,expectedEpoch:command.expectedEpoch,
+   expectedSourceRevision:command.expectedSourceRevision,intentDigest:fingerprint([kind,input])};
+  const existing=await gate.readControl(signal);
+  const reopened=existing.value.phase==='open'&&existing.value.lastOperationId===intent.operationId;
+  const closed=reopened?existing.value:await gate.close(intent,signal);
+  return transaction(async db=>{
+   await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+   await db.query("SET LOCAL lock_timeout='2s'; SET LOCAL statement_timeout='5s'");
+   const row=await marker(db,true);
+   const previous=await stored(db,intent.operationId);
+   if(previous){
+    if(!equal(previous.receipt.intent,intent)||!sameEpoch(row,previous.receipt)||
+       previous.receipt.incarnation!==closed.incarnation||previous.receipt.epoch!==closed.epoch)throw unavailable();
+    if(!reopened)await gate.requireClosed(intent,signal);
+    return previous.receipt;
+   }
+   if(reopened||row.incarnation!==closed.incarnation||row.epoch!==intent.expectedEpoch||
+      row.source_revision!==intent.expectedSourceRevision||row.position>=limit)throw unavailable();
+   await authorize();
+   await gate.requireClosed(intent,signal);
+   const result=await apply(db);
+   await gate.requireClosed(intent,signal);
+   signal.throwIfAborted();
+   const sourceRevision=fingerprint([closed.incarnation,closed.epoch,intent]);
+   const receipt={intent,incarnation:closed.incarnation,epoch:closed.epoch,sourceRevision,result};
+   await db.query('INSERT INTO news_semantic_writer_receipts(operation_id,epoch,receipt) VALUES($1,$2,$3)',
+    [intent.operationId,receipt.epoch,JSON.stringify(receipt)]);
+   await db.query('UPDATE news_semantic_writer_source SET epoch=$1,source_revision=$2,position=position+1 WHERE singleton',
+    [receipt.epoch,sourceRevision]);
+   return receipt;
+  });
+ }
+ // Existing writer implementations participate in exactly the journal transaction.
+ function transactionOn(db:PoolClient):Transaction{return fn=>fn(db);}
+ return {
+  gate,
+  reviewBriefing(command:Command,actor:string,input:unknown,authorize:Authorization,signal:AbortSignal){
+   const decision=briefingSemanticDecisionSchema.parse(input);
+   return execute(command,'briefing-approval',{actor,decision},authorize,
+    db=>reviewBriefingSemantics(actor,decision,transactionOn(db)),signal);
+  },
+  reviewTranslation(command:Command,actor:string,input:unknown,authorize:Authorization,signal:AbortSignal){
+   const decision=translationDecisionSchema.parse(input);
+   return execute(command,'translation-approval',{actor,decision},authorize,async db=>{
+    await verifyPublicTranslation(db,decision.key);
+    return reviewTranslation(actor,decision,transactionOn(db));
+   },signal);
+  },
+  diagnoseTranslation(command:Command,actor:string,input:unknown,authorize:Authorization,signal:AbortSignal){
+   const decision=qualityReviewSchema.parse(input);
+   if(decision.task!=='translation')throw unavailable();
+   return execute(command,'translation-diagnostic',{actor,decision},authorize,async db=>{
+    await verifyPublicTranslation(db,decision.id);
+    return saveQualityReview(actor,decision,db);
+   },signal);
+  },
+  settleTranslation(command:Command,input:unknown,authorize:Authorization,signal:AbortSignal){
+   const settlement=translationResultSchema.parse(input);
+   return execute(command,'translation-result',settlement,authorize,async db=>{
+    await verifyPublicTranslation(db,settlement.key);
+    return saveTranslation(settlement,transactionOn(db));
+   },signal);
+  },
+  refreshIndex(command:Command,ids:readonly string[]|undefined,authorize:Authorization,signal:AbortSignal){
+   const scope=ids?[...ids]:undefined;
+   if(scope&&(!scope.length||scope.length>512||new Set(scope).size!==scope.length||
+      scope.some(id=>id.length!==64||!/^[a-f0-9]{64}$/.test(id))))throw unavailable();
+   return execute(command,'semantic-index',scope??null,authorize,async db=>({processed:await refreshSemanticIndexInTransaction(db,scope)}),signal);
+  },
+  async publish(receipt:Receipt,readPolicy:(db:Pick<PoolClient,'query'>)=>Promise<PendingPolicy>,
+   publisher:Omit<Parameters<typeof publishSemanticOverviewPair>[1],'assertCurrent'>,signal:AbortSignal){
+   const {intent}=receipt;
+   const control=(await gate.readControl(signal)).value;
+   if(control.phase==='open'&&control.lastOperationId===intent.operationId){
+    const current=await gate.install(intent.operationId,signal);
+    if(current.sourceRevision!==receipt.sourceRevision||current.epoch!==receipt.epoch)throw unavailable();
+    return current;
+   }
+   const confirm=()=>gate.requireClosed(intent,signal);
+   await confirm();
+   const previouslySaved=await transaction(db=>stored(db,intent.operationId));
+   const observed=previouslySaved?.publisher_plan?null:await readSemanticOverviewPair(async db=>{
+    const row=await marker(db);
+    const saved=await stored(db,intent.operationId);
+    if(!saved||!sameEpoch(row,receipt)||!equal(saved.receipt,receipt))throw unavailable();
+    return {...await readPolicy(db),status:'approved',sourceRevision:receipt.sourceRevision};
+   });
+   // Preserve the exact bytes and scoped operations across a partial or
+   // unacknowledged mirror pass. Recompiling would change counted_at and the CID.
+   const prepared=await transaction(async db=>{
+    const row=await marker(db,true);
+    const saved=await stored(db,intent.operationId);
+    if(!sameEpoch(row,receipt)||!saved||!equal(saved.receipt,receipt))throw unavailable();
+    const plan=saved.publisher_plan??(observed&&{plans:publisher.plans,cut:{...observed,
+     views:observed.views.map(view=>({...view,body:Buffer.from(view.body).toString('base64')}))}});
+    if(!plan||!equal(plan.plans,publisher.plans))throw unavailable();
+    const index=await readSemanticIndexState(db,true);
+    const updatedAt=new Date(index?.updated_at??'').valueOf();
+    if(!index?.revision||!Number.isFinite(updatedAt)||await semanticOverviewSourceRevision(row.source_revision,index.revision,updatedAt)!==plan.cut.sourceRevision)
+     throw unavailable();
+    await confirm();
+    if(!saved.publisher_plan)await db.query('UPDATE news_semantic_writer_receipts SET publisher_plan=$1 WHERE operation_id=$2',
+     [JSON.stringify(plan),intent.operationId]);
+    return {...plan.cut,views:plan.cut.views.map((view:{body:string})=>({...view,body:Buffer.from(view.body,'base64')}))};
+   });
+   const releases=await publishSemanticOverviewPair(prepared,{...publisher,async assertCurrent(){await confirm();}},signal);
+   await transaction(async db=>{
+    const row=await marker(db,true);
+    const saved=await stored(db,intent.operationId);
+    const index=await readSemanticIndexState(db,true);
+    const updatedAt=new Date(index?.updated_at??'').valueOf();
+    if(!sameEpoch(row,receipt)||!saved||!equal(saved.receipt,receipt)||!index?.revision||
+       !Number.isFinite(updatedAt)||await semanticOverviewSourceRevision(row.source_revision,index.revision,updatedAt)!==prepared.sourceRevision)
+     throw unavailable();
+    const scopeInstalls=Object.fromEntries(releases.map((release:{url:string;operationId:string;head:any})=>[release.url,
+     {operationId:release.operationId,head:semanticScopedIdentity(release.url,release.head)}]));
+    const installation={result:'committed',operationId:intent.operationId,incarnation:receipt.incarnation,epoch:receipt.epoch,
+     intentDigest:intent.intentDigest,previousSourceRevision:intent.expectedSourceRevision,sourceRevision:receipt.sourceRevision,
+     publicationRevision:prepared.sourceRevision,validThrough:prepared.validThrough,scopeInstalls};
+    if(saved.installation&&!equal(saved.installation,installation))throw unavailable();
+    await confirm();
+    if(!saved.installation)await db.query('UPDATE news_semantic_writer_receipts SET installation=$1 WHERE operation_id=$2',
+     [JSON.stringify(installation),intent.operationId]);
+   });
+   return gate.install(intent.operationId,signal);
+  },
+ };
+}
