@@ -57,6 +57,15 @@ export function translatedResult(
     model: b.model,
   };
 }
+type TranslationStatusRow = Parameters<typeof isTranslationApproved>[0] & {status:string};
+
+const checkedStatus = (row:TranslationStatusRow) =>
+  row.status==='done' && row.result && !isTranslationApproved(row)
+    ? {key:row.key,status:'review',result:null}
+    : {key:row.key,status:row.status,result:row.result?.language==='en'
+      ? {language:'en',model:row.result.model}
+      : row.result};
+
 export async function translationStatus(keys: string[],db?:Pick<import('pg').Pool,'query'>) {
   if (!keys.length) return [];
   return (
@@ -66,12 +75,44 @@ export async function translationStatus(keys: string[],db?:Pick<import('pg').Poo
        WHERE t.key=ANY($1::text[])`,
       [keys],
     )
-  ).rows.map(row => row.status==='done' && row.result && !isTranslationApproved(row)
-    ? {key:row.key,status:'review',result:null}
-    : {key:row.key,status:row.status,result:row.result?.language==='en'
-      ? {language:'en',model:row.result.model}
-      : row.result});
+  ).rows.map(checkedStatus);
 }
+
+// The public reader already has each candidate's source text. Reuse it only
+// when the stored payload is exactly the two strings covered by its key.
+// Stale or extended payloads still reach the existing fingerprint verifier.
+export async function readerTranslationStatus(items:Item[],db?:Pick<import('pg').Pool,'query'>){
+  const wanted=new Map(items.map(item=>[translationKey(item),item]));
+  if(!wanted.size)return [];
+  const {rows}=await (db??pool()).query<TranslationStatusRow & {reuse_payload:boolean}>(`
+    WITH input AS (
+      SELECT t.key,t.status,t.payload,t.result,q.category AS review_category,q.note AS review_note,w.item_id,
+        t.status COLLATE "C"='done' AND t.result IS NOT NULL AND
+          CASE WHEN (t.result->>'language') COLLATE "C"='en'
+            THEN q.category COLLATE "C" IS DISTINCT FROM 'translation_rejected'
+            ELSE q.category COLLATE "C"='translation_approved' AND coalesce(q.note,'') COLLATE "C"<>'' END AS needs_payload
+      FROM jsonb_to_recordset($1::jsonb) AS w(key text,item_id text)
+      JOIN translations t ON t.key=w.key
+      LEFT JOIN quality_reviews q ON q.task='translation' AND q.artifact_id=t.key
+    ), checked AS MATERIALIZED (
+      SELECT *,CASE WHEN needs_payload
+        AND jsonb_typeof(payload->'title')='string' AND jsonb_typeof(payload->'summary')='string'
+        AND payload=jsonb_build_object('title',payload->'title','summary',payload->'summary')
+        THEN key=encode(sha256(convert_to(array_to_json(ARRAY['en-v1',item_id,payload->>'title',payload->>'summary'])::text,'UTF8')),'hex')
+        ELSE false END AS reuse_payload
+      FROM input
+    )
+    SELECT key,status,result,review_category,review_note,reuse_payload,
+      CASE WHEN needs_payload AND NOT reuse_payload THEN payload END AS payload
+    FROM checked`,[JSON.stringify([...wanted].map(([key,item])=>({key,item_id:item.id})))]);
+  return rows.map(row=>{
+    const item=wanted.get(row.key)!;
+    return checkedStatus(row.reuse_payload
+      ? {...row,payload:{title:item.title,summary:item.summary||item.excerpt}}
+      : row);
+  });
+}
+
 export async function withTranslations(items: Item[]): Promise<Item[]> {
   items = items.map(i => ({...cleanFailureText(correctProstDisplay(i)), translation:undefined, translation_reviewed:false}));
   try {
