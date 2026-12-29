@@ -17,6 +17,13 @@ export async function refreshSemanticIndex(ids?:string[]){
  if(ids && (!ids.length || ids.length>512))throw Error('Invalid archive batch');
  return tx(async db=>{
   await db.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  return refreshSemanticIndexInTransaction(db,ids);
+ });
+}
+
+// Enrolled writers supply the already-guarded repeatable-read transaction.
+export async function refreshSemanticIndexInTransaction(db:Pick<import('pg').PoolClient,'query'>,ids?:string[]){
+  if(ids && (!ids.length || ids.length>512))throw Error('Invalid archive batch');
   await db.query("SET LOCAL statement_timeout='15s'");
   const lock=await db.query("SELECT pg_try_advisory_xact_lock(hashtextextended('news:semantic-index',0)) AS acquired,transaction_timestamp()::text AS snapshot");
   if(!lock.rows[0].acquired)return null;
@@ -72,7 +79,6 @@ export async function refreshSemanticIndex(ids?:string[]){
     [JSON.stringify({format:semanticFormat,caughtUp:pending.length<batchSize,processed:pending.length,
       stages:{version:1,watchEligible,projectedWithTerms}})]);
   return pending.length;
- });
 }
 
 // A finite list for a one-time historical sweep. Each batch rechecks live approval
