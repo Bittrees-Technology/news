@@ -37,7 +37,7 @@ test('actual edition writer gives the worker its slot claim and acknowledges onl
           return {rows: job && (sql.includes("status='working' FOR UPDATE") ? status === 'working' : status === 'pending') ? [job] : []};
         }
         if (fail && sql.startsWith('UPDATE editions SET published_at')) throw Error('commit failed');
-        return {rows: []};
+        return {rows: [], rowCount:Number(sql.startsWith('INSERT INTO editions')||sql.startsWith('UPDATE editions SET published_at'))};
       }});
       statements = proposed;
       if (proposed.some(sql => sql.startsWith("UPDATE editor_jobs SET status='done'"))) { committed = true; status = 'done'; }
@@ -101,7 +101,8 @@ print(json.dumps(payload[0]))
   fail = false;
   const ack = await (await Response.json(await saveEditorResult(curation))).text();
   assert.equal(committed, true);
-  assert.equal(ack, '{"ok":true}');
-  assert.equal(Buffer.byteLength(ack), 11);
+  assert.deepEqual(JSON.parse(ack),{ok:true,outcome:{version:1,curatedStories:3,editionCreated:true,publishedHere:true}});
+  assert.equal(statements.length,7);
+  assert.ok(Buffer.byteLength(ack)<200);
   await assert.rejects(saveEditorResult(curation), {status: 409});
 });

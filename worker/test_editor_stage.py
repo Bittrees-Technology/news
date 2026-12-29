@@ -112,6 +112,31 @@ class EditorStageTest(unittest.TestCase):
         ])
 
 
+    def test_reports_only_bounded_committed_outcome_fields(self):
+        outcome = {"version": 1, "curatedStories": 3, "editionCreated": True, "publishedHere": False}
+        delay, logs = self.drive(JOB, {"ok": True, "outcome": {**outcome, "extra": PRIVATE_MARKER}})
+        self.assertEqual(delay, 0)
+        self.assertEqual(logs.count("Editor committed outcome: curated=3 edition_created=true published_here=false"), 1)
+        self.assertEqual(logs.count("Edition completed"), 1)
+        self.assertEqual([action for action, _ in self.requests], ["claim", "result"])
+        for invalid in (None, {**outcome, "version": True}, {**outcome, "version": 2},
+                        {**outcome, "curatedStories": 41}, {**outcome, "editionCreated": 1}):
+            self.requests.clear()
+            delay, logs = self.drive(JOB, {"ok": True, "outcome": invalid})
+            self.assertEqual(delay, 0)
+            self.assertNotIn("Editor committed outcome:", logs)
+            self.assertEqual(logs.count("Edition completed"), 1)
+            self.assertEqual([action for action, _ in self.requests], ["claim", "result"])
+
+    def test_lost_result_response_has_no_commit_outcome_or_immediate_replay(self):
+        delay, logs = self.drive(JOB, OSError(PRIVATE_MARKER))
+        self.assertEqual(delay, 60)
+        self.assertIn("phase=result_response category=transport_error status=none", logs)
+        self.assertNotIn("Editor committed outcome:", logs)
+        self.assertNotIn("Edition completed", logs)
+        self.assertEqual([action for action, _ in self.requests], ["claim", "result"])
+
+
     def test_large_legacy_claim_and_duplicate_checkpoint_remain_processable(self):
         first = JOB["items"][0]
         saved = {"id": first["id"], "summary": first["title"]}
