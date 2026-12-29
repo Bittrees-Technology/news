@@ -8,12 +8,12 @@ import {allSources} from './catalog';
 import {publisherFamily} from './diversity-shadow';
 import {pool} from './db';
 import type {Item} from './model';
-import {sourceIsEnglish,translationNumbersSupported,translationKey,translationStatus} from './translation';
+import {sourceIsEnglish,translationNumbersSupported,translationKey,readerTranslationStatus} from './translation';
 export type FeedCategory='all'|'news'|'podcasts'|'data';
 export type FeedPage={next:string|null;snapshot:string;leadIds:string[];balanced?:boolean};
 export async function feedDisplay(items:Item[]){
  items=await completedBriefings(items);
- const found=new Map((await translationStatus(items.map(translationKey))).map(row=>[row.key,row]));
+ const found=new Map((await readerTranslationStatus(items)).map(row=>[row.key,row]));
  // Explicit projection: no source body, model payload or account data in the feed.
  return (await reviewedCoverage(items,'web')).map(raw=>{
   const i=cleanFailureText(correctProstDisplay(raw));

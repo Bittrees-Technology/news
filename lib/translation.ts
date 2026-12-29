@@ -57,11 +57,27 @@ export function translatedResult(
     model: b.model,
   };
 }
-export async function translationStatus(keys: string[],db?:Pick<import('pg').Pool,'query'>) {
+// The existing verifier only reads the source payload for a completed result
+// which can still pass review. The public feed can omit it for the other rows.
+const readerPayload=`CASE WHEN t.status COLLATE "C"='done' AND t.result IS NOT NULL THEN
+  CASE WHEN q.category COLLATE "C"='translation_approved' AND q.note COLLATE "C"<>''
+    THEN t.payload
+    WHEN q.category COLLATE "C" IS DISTINCT FROM 'translation_rejected' AND (t.result->>'language') COLLATE "C"='en'
+    THEN t.payload END END`;
+
+export function translationStatus(keys:string[],db?:Pick<import('pg').Pool,'query'>){
+  return queryTranslationStatus(keys,db,'t.payload');
+}
+
+export function readerTranslationStatus(items:Item[],db?:Pick<import('pg').Pool,'query'>){
+  return queryTranslationStatus(items.map(translationKey),db,readerPayload);
+}
+
+async function queryTranslationStatus(keys:string[],db:Pick<import('pg').Pool,'query'>|undefined,payloadSql:string) {
   if (!keys.length) return [];
   return (
     await (db??pool()).query(
-      `SELECT t.key,t.status,t.payload,t.result,q.category AS review_category,q.note AS review_note
+      `SELECT t.key,t.status,${payloadSql} AS payload,t.result,q.category AS review_category,q.note AS review_note
        FROM translations t LEFT JOIN quality_reviews q ON q.task='translation' AND q.artifact_id=t.key
        WHERE t.key=ANY($1::text[])`,
       [keys],
