@@ -63,7 +63,8 @@ jobs:
         env:
           NEWS_MCP_TEST_DATABASE_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
       - name: Coherent Word Map publisher on disposable PostgreSQL
-        run: npx tsx scripts/checks/semantic-map.ts
+        timeout-minutes: 2
+        run: npx tsx scripts/checks/semantic-map.ts --publisher-fixture
         env:
           NEWS_SEMANTIC_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
       - name: Bounded worker idle polling
