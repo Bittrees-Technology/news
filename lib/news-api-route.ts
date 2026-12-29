@@ -1,4 +1,4 @@
-import {apiWithReviewReceipt} from './api';
+import {apiWithReviewReceipt,type FencedStoryPin} from './api';
 import type {FencedSemanticReview} from './briefing-listing-editorial-route';
 
 const publicationChanges=new Set([
@@ -11,12 +11,13 @@ type RouteEffects={
  refreshIndex(ids?:string[]):Promise<unknown>;
  projectPublicEdition?:(request:Request)=>Promise<Response>;
  fencedSemanticReview?:FencedSemanticReview;
+ fencedStoryPin?:FencedStoryPin;
 };
 
-export function newsApiRoute({after,invalidateWatch,refreshIndex,projectPublicEdition,fencedSemanticReview}:RouteEffects){
+export function newsApiRoute({after,invalidateWatch,refreshIndex,projectPublicEdition,fencedSemanticReview,fencedStoryPin}:RouteEffects){
  return async function handle(request:Request){
   let reviewedItem:string|undefined;
-  const response=await apiWithReviewReceipt(request,id=>{reviewedItem=id;},projectPublicEdition,fencedSemanticReview);
+  const response=await apiWithReviewReceipt(request,id=>{reviewedItem=id;},projectPublicEdition,fencedSemanticReview,fencedStoryPin);
   const path=new URL(request.url).pathname;
   // The enrolled candidate's durable source journal owns publication and
   // downstream delivery. A replay must not schedule legacy callbacks.
@@ -27,6 +28,8 @@ export function newsApiRoute({after,invalidateWatch,refreshIndex,projectPublicEd
    try{invalidateWatch();}
    catch{console.warn('Watch desk invalidation deferred to cache expiry');}
   }
+  // The enrolled pin writer projects the exact changed item before it commits.
+  if(fencedStoryPin&&request.method==='POST'&&path==='/api/editor/story/pinned')return response;
   if(response.ok && (published||path==='/api/jobs/collect')){
    after(async()=>{
     try{
