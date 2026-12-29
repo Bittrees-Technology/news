@@ -6,6 +6,11 @@ on:
       - 'worker/excerpt_selection.py'
       - 'worker/idle_polling.py'
       - 'worker/test_editor_stage.py'
+      - 'lib/editor-worker.ts'
+      - 'lib/publish.ts'
+      - 'lib/grounding.ts'
+      - 'lib/api.ts'
+      - 'tests/editor-worker-contract.test.mjs'
       - 'lib/collect.ts'
       - 'lib/semantic-index.ts'
       - 'tests/news-stage-diagnostics.test.mjs'
@@ -25,4 +30,4 @@ jobs:
         with:
           node-version: 24
       - run: python3 -B -m unittest discover -s worker -p test_editor_stage.py
-      - run: node --test tests/news-stage-diagnostics.test.mjs
+      - run: node --test tests/news-stage-diagnostics.test.mjs tests/editor-worker-contract.test.mjs

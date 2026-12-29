@@ -23,11 +23,13 @@ class EditorFailure(Exception):
         self.status = status
 
 
-def decode_json(stream, limit, status=None):
-    raw = stream.read(limit + 1)
-    if len(raw) > limit:
-        raise EditorFailure("body_too_large", status)
+def decode_json(stream, limit=None, status=None):
     try:
+        if limit is None:
+            return json.load(stream)
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise EditorFailure("body_too_large", status)
         return json.loads(raw)
     except (ValueError, RecursionError):
         raise EditorFailure("invalid_json", status) from None
@@ -39,7 +41,8 @@ def api(config, action, data, open_response=urlopen):
     try:
         with open_response(request, timeout=60) as response:
             status = response.status
-            value = decode_json(response, 8 * 1024**2 if action == "claim" else 4096, status)
+            # A legacy source job has no server-enforced claim byte ceiling.
+            value = decode_json(response, None if action == "claim" else 4096, status)
     except HTTPError as error:
         status = error.code
         error.close()
@@ -102,13 +105,18 @@ def run_cycle(config, state, idle_polling, open_response=urlopen):
         stories = checkpoint(file)
         phase = "curation"
         # Respect server ranking and keep only passages still in current evidence.
-        chosen = job["items"][:24]
-        by_id = {item["id"]: item for item in chosen}
-        stories = [story for story in stories if story["id"] in by_id and " ".join(story["summary"].split())
-                   in " ".join((by_id[story["id"]].get("excerpt") or by_id[story["id"]]["title"]).split())]
-        done = {story["id"] for story in stories}
+        by_id = {}
+        for item in job["items"][:24]:
+            by_id.setdefault(item["id"], item)
+        chosen = list(by_id.values())
+        accepted = {}
+        for story in stories:
+            item = by_id.get(story["id"])
+            if item and " ".join(story["summary"].split()) in " ".join((item.get("excerpt") or item["title"]).split()):
+                accepted.setdefault(story["id"], story)
+        stories = list(accepted.values())
         for item in chosen:
-            if item["id"] in done:
+            if item["id"] in accepted:
                 continue
             text = select_excerpt(item)
             if len(text) < 10:

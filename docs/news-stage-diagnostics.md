@@ -8,7 +8,10 @@ An invalid result response means acknowledgment is unknown. A cycle issues
 one result submission at most. Only the server's affirmative acknowledgment
 produces the existing edition-completed message. The normal server claim
 and conflict rules still own reconciliation. A corrupt checkpoint stays on
-disk. Checkpoint replacement is atomic against a partial write within the
+disk. Duplicate IDs in a checkpoint or claim are reduced to the first
+current grounded passage, matching the server's first-source lookup. Legacy
+claim payloads have no new byte cap. Only the small result acknowledgment
+and local checkpoint have client limits. Checkpoint replacement is atomic against a partial write within the
 worker.
 
 The existing collection receipt now carries versioned counts for distinct

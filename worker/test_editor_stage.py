@@ -54,7 +54,6 @@ class EditorStageTest(unittest.TestCase):
     def test_bad_claim_body_reports_response_phase_and_never_touches_checkpoint(self):
         for body, category in ((b"<html>synthetic-withheld-body", "invalid_json"),
                                (b"\xff", "invalid_json"),
-                               (b"x" * (8 * 1024**2 + 1), "body_too_large"),
                                (b"{}", "invalid_shape"),
                                (b'{"id":"../../other","items":[]}', "invalid_shape")):
             with self.subTest(category=category):
@@ -90,6 +89,7 @@ class EditorStageTest(unittest.TestCase):
     def test_unconfirmed_result_is_never_replayed_by_the_cycle_or_counted(self):
         for response, category, status in (
             (b"synthetic-withheld-body", "invalid_json", 200),
+            (b"x" * 4097, "body_too_large", 200),
             ({"ok": False}, "invalid_shape", 200),
             (HTTPError(CONFIG["site"], 409, PRIVATE_MARKER, {}, io.BytesIO(b"")), "http_error", 409),
         ):
@@ -107,6 +107,20 @@ class EditorStageTest(unittest.TestCase):
         self.assertEqual(delay, 0)
         self.assertEqual(logs.count("Edition completed"), 1)
         self.assertEqual([action for action, _ in self.requests], ["claim", "result"])
+        self.assertEqual(self.requests[1][1]["stories"], [
+            {"id": item["id"], "summary": item["title"]} for item in JOB["items"]
+        ])
+
+
+    def test_large_legacy_claim_and_duplicate_checkpoint_remain_processable(self):
+        first = JOB["items"][0]
+        saved = {"id": first["id"], "summary": first["title"]}
+        self.file.write_text(json.dumps({"stories": [saved, saved]}))
+        duplicate = {**first, "title": "Different passage with the same item ID."}
+        job = {**JOB, "items": [first, duplicate, *JOB["items"][1:]], "legacy": "x" * (8 * 1024**2)}
+        delay, logs = self.drive(job, {"ok": True})
+        self.assertEqual(delay, 0)
+        self.assertEqual(logs.count("Edition completed"), 1)
         self.assertEqual(self.requests[1][1]["stories"], [
             {"id": item["id"], "summary": item["title"]} for item in JOB["items"]
         ])
