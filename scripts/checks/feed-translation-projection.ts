@@ -79,9 +79,11 @@ try{
  assert.equal(proposed.values.get(translationKey(sample[60]))?.status,'review');
  assert.equal(proposed.values.get(translationKey(sample[52]))?.result.language,'en');
  assert.equal(original.queries,1);assert.equal(proposed.queries,1);
- assert.ok(original.outbound-proposed.outbound>sample.length*500);
+ assert.ok(original.outbound-proposed.outbound>20_000);
+ assert.ok(proposed.inbound<=original.inbound+800);
  const eight=sample.slice(0,8),narrowBefore=await measure(false,eight),narrowAfter=await measure(true,eight);
  assert.deepEqual(narrowAfter.values,narrowBefore.values);
+ assert.equal(narrowAfter.outbound,narrowBefore.outbound,'approved source evidence still travels in full');
  const approvable=translationKey(sample[0]);
  await client.query("UPDATE quality_reviews SET category='translation_rejected' WHERE artifact_id=$1",[approvable]);
  const revoked=await measure(true,[sample[0],sample[0]]);
