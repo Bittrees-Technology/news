@@ -255,10 +255,16 @@ async function recentPublicWork(ids:string[]){
  const rows=(await pool().query(`SELECT ${rankingColumns} FROM items WHERE id=ANY($1::text[]) AND owner_id IS NULL AND published_at>=now()-interval '24 hours' AND published_at<=now() ORDER BY published_at DESC LIMIT 2000`,[uniqueChangedIds(ids)])).rows as Item[];
  return rows;
 }
-export async function claimSource(ids:string[]){
+async function claimSources(ids:string[],limit:number){
  return (await pool().query(`WITH candidate AS (
-    SELECT id FROM sources WHERE id=ANY($1::text[]) AND next_poll_at<=now() AND (collection_lease_until IS NULL OR collection_lease_until<now()) ORDER BY next_poll_at,id FOR UPDATE SKIP LOCKED LIMIT 1
-   ) UPDATE sources s SET collection_lease=gen_random_uuid(),collection_lease_until=now()+interval '10 minutes' FROM candidate c WHERE s.id=c.id RETURNING s.*`,[ids])).rows[0];
+    SELECT id FROM sources WHERE id=ANY($1::text[]) AND next_poll_at<=now() AND (collection_lease_until IS NULL OR collection_lease_until<now()) ORDER BY next_poll_at,id FOR UPDATE SKIP LOCKED LIMIT $2
+   ), leased AS (
+    UPDATE sources s SET collection_lease=gen_random_uuid(),collection_lease_until=now()+interval '10 minutes'
+    FROM candidate c WHERE s.id=c.id RETURNING s.*
+   ) SELECT * FROM leased ORDER BY next_poll_at,id`,[ids,limit])).rows;
+}
+export async function claimSource(ids:string[]){
+ return (await claimSources(ids,1))[0];
 }
 // A publisher can move a feed while its old URL is in backoff. Discard only
 // the old endpoint's schedule and validators. A check after the dated change
@@ -281,14 +287,16 @@ export async function scheduleCatalogSources(catalog:Source[],db:Pick<import('pg
 export async function collect() {
  const started=Date.now(),ids=sources.map(s=>s.id);
  await scheduleCatalogSources(sources);
- let ok=0,failed=0,unchanged=0,claimed=0;
+ let ok=0,failed=0,unchanged=0;
  const changedIds:string[]=[];
- // A time and work budget keeps this job below the route's five-minute limit.
- await Promise.all(Array.from({length:3},async()=>{
-  while(Date.now()-started<45000 && claimed<12){
-   claimed++;
-   const row=await claimSource(ids);
-   if(!row)return;
+ // Reserve the existing three initial slots together. Empty slots still count
+ // toward the same claim budget. Later turns keep the existing due check.
+ const initialSlots=3;
+ const first=Date.now()-started<45000?await claimSources(ids,initialSlots):[];
+ let claimed=initialSlots;
+ await Promise.all(first.map(async initial=>{
+  let row=initial;
+  while(row){
    const source=sources.find(s=>s.id===row.id)!,minutes=collectionMinutes(source);
    try{
     const result=await fetchSourceSnapshot(source,undefined,row.body_hash,{etag:row.etag,lastModified:row.last_modified});
@@ -301,6 +309,9 @@ export async function collect() {
     await pool().query("WITH completed AS (UPDATE sources SET status='unavailable',checked_at=now(),error=$3,failures=failures+1,next_poll_at=now()+$4*interval '1 minute',collection_lease=NULL,collection_lease_until=NULL WHERE id=$1 AND collection_lease=$2 RETURNING id,checked_at,status) INSERT INTO source_observations(source_id,observed_at,status) SELECT id,checked_at,status FROM completed ON CONFLICT DO NOTHING",[row.id,row.collection_lease,message.slice(0,200),delay]);
     failed++;
    }
+   if(Date.now()-started>=45000||claimed>=12)return;
+   claimed++;
+   row=await claimSource(ids);
   }
  }));
  const work=changedIds.length?await recentPublicWork(changedIds):[];
