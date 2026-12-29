@@ -1,3 +1,4 @@
+import type {FencedSemanticReview} from './briefing-listing-editorial-route';
 import {publishedReaderItems} from './completed-briefings';
 import {briefingSemanticReviewQueue,reviewBriefingSemantics} from './briefing-semantic-review';
 import {translationReviewQueue,reviewTranslation} from './translation-review';
@@ -125,9 +126,13 @@ async function body(r: Request) {
     throw new HttpError(400, "Invalid request.");
   }
 }
+export type FencedStoryResult=(input:unknown,authorize:()=>Promise<void>,signal:AbortSignal)=>Promise<unknown>;
+export type FencedStoryPin=(input:unknown,authorize:()=>Promise<void>,signal:AbortSignal)=>Promise<{ok:boolean}>;
 export function api(r: Request) {return apiWithReviewReceipt(r);}
 // Optional route-local receipt. No caller-supplied ID or response payload controls indexing.
-export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:string)=>void) {
+export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:string)=>void,
+  projectPublicEdition?:(request:Request)=>Promise<Response>, fencedSemanticReview?:FencedSemanticReview,
+  fencedStoryPin?:FencedStoryPin,fencedStoryResult?:FencedStoryResult) {
   try {
     const url = new URL(r.url),
       path = url.pathname.replace(/^\/api\//, ""),
@@ -166,6 +171,7 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
       });
     }
     if (path === "edition" && method === "GET") {
+      if(projectPublicEdition)return projectPublicEdition(r);
       const viewer = await currentAccount(r, false);
       const edition = await latestEdition(url.searchParams.get("id") || undefined);
       if (edition) edition.data.items = await publishedReaderItems(await withTranslations(edition.data.items));
@@ -216,8 +222,18 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
       authorizeBearer(r,'EDITOR_SECRET');
       if(path==='editor/story/retry')return json(await retryStory(await body(r)));
       if(path==='editor/story/claim')return json(await claimStory(await body(r)));
-      if(path==='editor/story/result')return json(await saveStory(await body(r)));
-      if(path==='editor/story/pinned')return json(await saveStoryCid(await body(r)));
+      if(path==='editor/story/result'){
+        const input=await body(r);
+        return json(fencedStoryResult
+          ?await fencedStoryResult(input,async()=>authorizeBearer(r,'EDITOR_SECRET'),r.signal)
+          :await saveStory(input));
+      }
+      if(path==='editor/story/pinned'){
+        const input=await body(r);
+        return json(fencedStoryPin
+          ?await fencedStoryPin(input,async()=>authorizeBearer(r,'EDITOR_SECRET'),r.signal)
+          :await saveStoryCid(input));
+      }
     }
     if (path === "editor/claim" && method === "POST") {
       authorizeBearer(r, "EDITOR_SECRET");
@@ -427,7 +443,18 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
       requireScores(a!.role);
       if(method === "GET") return json(await briefingSemanticReviewQueue());
       if(method === "POST"){
-        const {ok,itemId}=await reviewBriefingSemantics(a!.id,await body(r));
+        const decision=await body(r);
+        if(fencedSemanticReview){
+          const actorId=a!.id;
+          const {ok}=await fencedSemanticReview({actorId,operationId:r.headers.get('idempotency-key'),decision,signal:r.signal,
+            async authorize(){
+              const confirmed=await currentAccount(r);
+              if(!confirmed||confirmed.id!==actorId)throw new HttpError(403,'Editorial authority changed.');
+              requireScores(confirmed.role);
+            }});
+          return json({ok});
+        }
+        const {ok,itemId}=await reviewBriefingSemantics(a!.id,decision);
         committedReview?.(itemId); // tx has committed the fingerprint-checked decision and audit row.
         return json({ok});
       }

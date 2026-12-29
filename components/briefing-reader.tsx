@@ -2,6 +2,7 @@
 import {canApprove} from '@/lib/permissions';
 import {shouldPrefetchBriefings} from '@/lib/briefing-prefetch';
 import {briefingPath} from '@/lib/briefing-links';
+import {fetchBriefingListingStep,type BriefingListingNavigation} from '@/lib/briefing-listing-next';
 import {useCallback,useEffect,useRef,useState} from 'react';
 import {call} from './client';
 import {ArticleFeedback} from './article-feedback';
@@ -9,7 +10,7 @@ import {BriefingLinks} from './briefing-links';
 import {StoryContent} from './story-content';
 import {loadReading,writeReading,watchReading,type ReadingState} from '@/lib/reading-sync';
 type Batch={entries:any[];next:string|null;snapshot:string;selectedId?:string};
-export function BriefingReader({initial,archiveBefore=initial.selectedId?initial.next??undefined:undefined}:{initial:Batch;archiveBefore?:string}){
+export function BriefingReader({initial,releaseListing,archiveBefore=initial.selectedId?initial.next??undefined:undefined}:{initial:Batch;archiveBefore?:string;releaseListing?:BriefingListingNavigation}){
  const [reviewAllowed,setReviewAllowed]=useState(false);
  const [flagNote,setFlagNote]=useState('');const flagDialog=useRef<HTMLDialogElement>(null);
  const [flagged,setFlagged]=useState(false),[flagReady,setFlagReady]=useState(false),[flagBusy,setFlagBusy]=useState(false);
@@ -17,6 +18,10 @@ export function BriefingReader({initial,archiveBefore=initial.selectedId?initial
  const [reading,setReading]=useState<ReadingState>({}),[signed,setSigned]=useState(false),[ready,setReady]=useState(false),[busy,setBusy]=useState<string|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[loadError,setLoadError]=useState('');
  const writeOrigin=useRef({}).current;
  const fetching=useRef<Promise<boolean>|null>(null),heading=useRef<HTMLHeadingElement>(null);
+ const [listingNext,setListingNext]=useState(releaseListing?.next??null);
+ const [listingRestart,setListingRestart]=useState(false);
+ const current=items[0],listingId=releaseListing?.listing;
+ const continuation=listingId?listingNext:next;
 
  useEffect(()=>{
   let active=true,version=0,pending=false;
@@ -36,15 +41,25 @@ export function BriefingReader({initial,archiveBefore=initial.selectedId?initial
  },[writeOrigin]);
  const loadMore=useCallback(()=>{
   if(fetching.current)return fetching.current;
-  if(!next)return Promise.resolve(false);
+  if(!continuation||listingRestart)return Promise.resolve(false);
   setLoading(true);setLoadError('');
   const request=(async()=>{
    try{
-    const params=new URLSearchParams({before:next,snapshot:initial.snapshot});
+    if(listingId){
+     const result=await fetchBriefingListingStep(continuation,listingId,initial.snapshot,current?.id);
+     if(result.kind==='restart'){
+      setListingRestart(true);
+      setLoadError('This briefing is no longer available. Open the latest briefings to continue.');
+      return false;
+     }
+     setItems([result.item]);setListingNext(result.next);
+     return true;
+    }
+    const params=new URLSearchParams({before:continuation,snapshot:initial.snapshot});
     const response=await fetch('/api/briefings?'+params,{cache:'no-store'});
     if(!response.ok)throw Error();
     const batch:Batch=await response.json();
-    if(batch.next===next||batch.snapshot!==initial.snapshot||!Array.isArray(batch.entries)||
+    if(batch.next===continuation||batch.snapshot!==initial.snapshot||!Array.isArray(batch.entries)||
        (batch.next!==null&&typeof batch.next!=='string'))throw Error();
     // An older archive and the feed can refer to different versions of the same story.
     // Keep the opened CID on screen until there is a distinct, eligible story to advance to.
@@ -58,9 +73,8 @@ export function BriefingReader({initial,archiveBefore=initial.selectedId?initial
   })();
   fetching.current=request;
   return request;
- },[next,initial.snapshot,archiveBefore,initial.selectedId]);
- const current=items[0];
- const hasOlder=items.length>1||!!next;
+ },[continuation,listingId,listingRestart,current?.id,initial.snapshot,archiveBefore,initial.selectedId]);
+ const hasOlder=listingId?!!listingNext&&!listingRestart:items.length>1||!!next;
  const flagTarget=useRef<string|undefined>(undefined);flagTarget.current=current?.cid||current?.id;
  useEffect(()=>{
   let active=true;setFlagged(false);setFlagReady(false);setFlagNote('');flagDialog.current?.close();
@@ -74,17 +88,18 @@ export function BriefingReader({initial,archiveBefore=initial.selectedId?initial
   catch(e){setError((e as Error).message);}finally{setFlagBusy(false);}
  }
  useEffect(()=>{
-  if(current)window.history.replaceState(window.history.state,'',briefingPath(current));
- },[current?.id,current?.cid]);
+  if(!listingId&&current)window.history.replaceState(window.history.state,'',briefingPath(current));
+ },[listingId,current?.id,current?.cid]);
  // Fetch older batches only as the reader approaches the end; never poll for new posts.
  useEffect(()=>{
-  if(!archiveBefore&&shouldPrefetchBriefings({loading,next,error:loadError,visible:items.length}))void loadMore();
- },[loading,loadError,next,items.length,loadMore,archiveBefore]);
+  if(!listingId&&!archiveBefore&&shouldPrefetchBriefings({loading,next,error:loadError,visible:items.length}))void loadMore();
+ },[listingId,loading,loadError,next,items.length,loadMore,archiveBefore]);
  async function advance(id:string,mark:boolean){
-  if(busy)return;setBusy(id);setError('');
+  if(busy||fetching.current)return;setBusy(id);setError('');
   try{
    if(mark){await writeReading(signed,id,'is_read',true,writeOrigin);setReading(r=>({...r,[id]:{...(r[id]||{saved:false}),is_read:true}}));}
-   if(items.length>1||(next&&await loadMore()))setItems(old=>old[0]?.id===id?old.slice(1):old);
+   if(listingId){if(listingNext&&!listingRestart)await loadMore();}
+   else if(items.length>1||(next&&await loadMore()))setItems(old=>old[0]?.id===id?old.slice(1):old);
    requestAnimationFrame(()=>{heading.current?.focus({preventScroll:true});heading.current?.scrollIntoView({block:'start'});});
   }catch{setError('Could not save read status. This briefing has not been dismissed.');}
   finally{setBusy(null);}
@@ -133,12 +148,13 @@ export function BriefingReader({initial,archiveBefore=initial.selectedId?initial
      {navigation}
     </div>
    </div>}
-   {current&&!hasOlder&&<p>You’ve reached the oldest available briefing.</p>}
+   {current&&!hasOlder&&!listingRestart&&<p>You’ve reached the oldest available briefing.</p>}
    {!current&&!next&&!loading&&<p>No published briefings are available.</p>}
-   {(!current||archiveBefore)&&loading&&<p role="status">Loading older briefings…</p>}
+   {(!current||archiveBefore||listingId)&&loading&&<p role="status">Loading older briefings…</p>}
    {next&&!loading&&!loadError&&!current&&<button onClick={()=>void loadMore()}>Load older briefings</button>}
    {loadError&&<p role="alert">{loadError}</p>}
-   {loadError&&next&&<button disabled={loading} onClick={()=>archiveBefore&&current?void advance(current.id,false):void loadMore()}>Retry loading older briefings</button>}
+   {listingRestart&&<p><a href="/briefings">Open the latest briefings</a></p>}
+   {loadError&&continuation&&!listingRestart&&<button disabled={loading||!!busy} onClick={()=>(archiveBefore||listingId)&&current?void advance(current.id,false):void loadMore()}>Retry loading older briefings</button>}
   </>
   <BriefingLinks entries={items} next={next} snapshot={initial.snapshot} currentId={current?.id}/>
  </section>;

@@ -4,7 +4,10 @@ import {briefingCursor,briefingItemId,parseBriefingCursor} from './briefing-curs
 import {publicReaderSnapshot,type ReaderDb} from './public-reader-snapshot';
 import {englishSourceIds,firstDraftSql,noBriefingReviewRequiredSql} from './briefing-semantic-review';
 import {eligibleForWatch} from './watch-desk';
-import {publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
+import {briefingTranslationInput,publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
+import type {BriefingListingCut} from './briefing-listing-compiler';
+import {exactBriefingClock,publicBriefingClock} from './briefing-listing-clock';
+import {readTranslationOrigins,sourceIsEnglish} from './translation';
 // A post appears once. Prefer the current document, including an editorial hold.
 // If only immutable history survives, use the latest archived version of that post.
 // For the live wire, publication begins when the last required editorial gate opens.
@@ -117,7 +120,7 @@ export async function briefingBatch(before:string|null=null,selected:string|null
  const read=(db:ReaderDb)=>readBatch(db,before,selected,snapshot,channel,sourceId);
  return publicReaderSnapshot(read);
 }
-async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string){
+async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string,scanBudget?:{remaining:number},listingOrigins=false){
  const watch=channel==='watch';
  const historySql=historyQuery(watch);
  const pageSize=watch?48:8;
@@ -143,7 +146,11 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  const scanSize=64;
  const initialSize=watch?52:16;
  const append=async(rows:Record<string,any>[])=>{
-  const published=await publishedBriefingEntries(rows,db);
+  if(scanBudget){
+   scanBudget.remaining-=rows.length;
+   if(scanBudget.remaining<0)throw Error('Briefing listing bootstrap scan exceeds capacity');
+  }
+  const published=listingOrigins?await listingEntries(rows,db):await publishedBriefingEntries(rows,db);
   entries.push(...(watch?published.filter(eligibleForWatch):published));
  };
  let firstWindow=true;
@@ -201,4 +208,70 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  }
  const page=entries.slice(0,pageSize);
  return JSON.parse(JSON.stringify({entries:page,next:entries.length>pageSize?briefingCursor(page[pageSize-1]):null,snapshot}));
+}
+
+
+// A legacy approval alone cannot enroll translated bytes in a new release.
+// Batch the exact item/key pairs and filter before counting the page. A
+// missing provenance table fails the candidate cut, with no legacy fallback.
+async function listingEntries(rows:any[],db:ReaderDb){
+ const entries=await publishedBriefingEntries(rows,db);
+ const translated=entries.filter(item=>!sourceIsEnglish(item));
+ if(!translated.length)return entries;
+ const approved=await readTranslationOrigins(db,translated.map(item=>({id:item.id,key:item.translation_key})));
+ return entries.filter(item=>sourceIsEnglish(item)||approved.has(item.id+":"+item.translation_key));
+}
+
+// Only the dormant compiler uses this entry point. readCut must observe the
+// complete source mutation journal on the same connection as the reader.
+export async function readBriefingListingSnapshot(readCut:(db:ReaderDb)=>Promise<BriefingListingCut>){
+ return publicReaderSnapshot(async db=>readBriefingListingCutEntries(db,await readCut(db)));
+}
+
+export async function readBriefingListingCutEntries(db:ReaderDb,sourceCut:BriefingListingCut){
+  const {briefingListingBounds}=await import('./briefing-listing-compiler');
+  const cut=structuredClone(sourceCut);
+  const {snapshot,selectionThrough,changedIds}=cut;
+  if(!exactBriefingClock(selectionThrough)||publicBriefingClock(selectionThrough)!==snapshot)throw Error('Invalid briefing listing snapshot');
+  if(changedIds!==null){
+   if(changedIds.length>briefingListingBounds.changes||new Set(changedIds).size!==changedIds.length||
+      !changedIds.every(briefingItemId))throw Error('Invalid briefing listing changes');
+   if(!changedIds.length)return {cut,entries:[]};
+   const rows=(await db.query(historyQuery(false,true)+`
+    SELECT *,${stampSql} AS briefing_published_at FROM history
+    WHERE translation_ready AND publication_time<=$1 ORDER BY publication_time DESC,id DESC`,
+    [selectionThrough,changedIds,englishSourceIds])).rows;
+   return {cut,entries:await listingEntries(rows,db)};
+  }
+
+  // Bootstrap against one repeatable-read snapshot. Never install a prefix if
+  // the approved history does not fit the validated bounds.
+  const entries:any[]=[];
+  const budget={remaining:briefingListingBounds.scannedRows};
+  let before:string|null=null;
+  do{
+   const page=await readBatch(db,before,null,selectionThrough,'reader',undefined,budget,true);
+   await db.query('CLOSE reader_window');
+   entries.push(...page.entries);
+   if(entries.length>briefingListingBounds.rows||
+      (entries.length===briefingListingBounds.rows&&page.next))throw Error('Briefing listing bootstrap exceeds capacity');
+   before=page.next;
+  }while(before);
+  return {cut,entries};
+}
+
+
+// Dormant writer guard: use the same display text as the listing reader to
+// derive the exact item-bound translation key, even before translation is ready.
+export async function briefingListingTranslationInput(db:ReaderDb,id:string){
+ if(!briefingItemId(id))return null;
+ const locked=await db.query('SELECT id FROM items WHERE id=$1 AND owner_id IS NULL FOR UPDATE',[id]);
+ if(!locked.rowCount)return null;
+ const clock=await db.query<{snapshot:string}>(`SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC',
+  'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS snapshot`);
+ const rows=(await db.query(historyQuery(false,true)+`
+  SELECT *,${stampSql} AS briefing_published_at FROM history
+  WHERE publication_time<=$1`,[clock.rows[0].snapshot,[id],englishSourceIds])).rows;
+ if(rows.length!==1)return null;
+ return briefingTranslationInput(rows[0],db);
 }

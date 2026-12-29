@@ -1,10 +1,9 @@
 import {completedBriefings} from '@/lib/completed-briefings';
 import {englishDigestItems} from '@/lib/digest-language';
-import {createHash} from 'node:crypto';
 import {pool} from '@/lib/db';
 import {recentPublicRanked} from '@/lib/ranking';
 import {withTranslations} from '@/lib/translation';
-import {rssDocument} from '@/lib/rss';
+import {newsRssResponse} from '@/lib/news-rss-response';
 import {siteUrl,siteName,siteDescription} from '@/lib/seo';
 import type {Item} from '@/lib/model';
 export const dynamic='force-dynamic';
@@ -24,9 +23,5 @@ export async function GET(request:Request){
  }else items=await recentPublicRanked();
  // Preserve owner edits in published newspapers; enrich only the main newsroom feed.
  items=englishDigestItems(await withTranslations(await completedBriefings(paper?items:items.slice(0,100))));
- const body=rssDocument({title,description,url,self:self.href,items:items.slice(0,100)});
- const etag='"'+createHash('sha256').update(body).digest('hex')+'"';
- const headers={'Content-Type':'application/rss+xml; charset=utf-8','Cache-Control':paper?'no-store':'public, max-age=300','ETag':etag,'X-Content-Type-Options':'nosniff'};
- if(request.headers.get('if-none-match')===etag)return new Response(null,{status:304,headers});
- return new Response(body,{headers});
+ return newsRssResponse(request,{title,description,url,self:self.href,items},paper?'no-store':'public, max-age=300');
 }

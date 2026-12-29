@@ -24,8 +24,9 @@ export async function reviewRefreshFixture({db,add,id}){
   const role=r.headers.get('x-fixture-role');return role?{id:actor,role}:auth.currentAccount(r);
  }}});
  const jobs=[],calls=[],measures={};let invalidations=0,stats;
+ const apiRoute=load('lib/news-api-route.ts',{'./api':api});
  const route=load('app/api/[...path]/route.ts',{'@/lib/api':api,
-  'next/server':{after:f=>jobs.push(f)},'next/cache':{revalidateTag:()=>invalidations++},
+  '@/lib/news-api-route':apiRoute,'next/server':{after:f=>jobs.push(f)},'next/cache':{revalidateTag:()=>invalidations++},
   '@/lib/semantic-index':{refreshSemanticIndex:(...args)=>{calls.push(args);return refreshSemanticIndex(...args);}}});
  const queryId=async key=>(await db.query('SELECT '+briefingFingerprintSql('i','s.document')+' AS fp FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1',[key])).rows[0].fp;
  const scope='/api/staff/briefing-semantic-reviews';

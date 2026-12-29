@@ -6,7 +6,7 @@ import {sources as catalogue} from '../../lib/catalog';
 import {sourceEvidence} from '../../lib/source-evidence';
 import {saveStory} from '../../lib/story-documents';
 import {feedDisplay,publicFeedBatch} from '../../lib/public-feed';
-import {briefingBatch} from '../../lib/briefing-feed';
+import {briefingBatch,readBriefingListingSnapshot} from '../../lib/briefing-feed';
 import {translationKey,translationStatus} from '../../lib/translation';
 import {completedBriefings} from '../../lib/completed-briefings';
 import {englishDigestItems} from '../../lib/digest-language';
@@ -15,6 +15,12 @@ import {matchingBriefingAppearanceRows,semanticSourceRows} from '../../lib/brief
 import {translationFingerprint} from '../../lib/translation-review';
 import {briefingApprovedSql,briefingFingerprintSql,englishSourceIds,firstDraftPolicy} from '../../lib/briefing-semantic-review';
 import {publisherFamily} from '../../lib/diversity-shadow';
+import {checkBriefingListingJournal} from './briefing-listing-journal';
+import {checkBriefingListingPrecision} from './briefing-listing-precision';
+import {checkBriefingListingEnrollment} from './briefing-listing-enrollment';
+import {checkBriefingListingTranslationClock} from './briefing-listing-translation-clock';
+import {checkBriefingListingStoryClaim} from './briefing-listing-story-claim';
+import {checkBriefingListingEditorialRoute} from './briefing-listing-editorial-route';
 
 if(!process.env.DATABASE_URL)throw Error('Set DATABASE_URL to a disposable local PostgreSQL database');
 const p=new Pool({connectionString:process.env.DATABASE_URL}),d=await p.connect();
@@ -35,6 +41,7 @@ try{
  await d.query(`CREATE TEMP TABLE briefing_versions(item_id text,document jsonb,cid text,created_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE translations(key text,payload jsonb,result jsonb,status text,completed_at timestamptz)`);
  await d.query(`CREATE TEMP TABLE quality_reviews(task text,artifact_id text,category text,note text,reviewed_at timestamptz)`);
+ await d.query('CREATE TEMP TABLE news_briefing_translation_origins(translation_key text PRIMARY KEY,item_id text NOT NULL)');
  await d.query('ALTER TABLE story_documents ADD COLUMN error text,ADD COLUMN claimed_at timestamptz,ADD COLUMN lease uuid,ADD COLUMN attempts int,ADD COLUMN available_at timestamptz');
  await d.query('CREATE TEMP TABLE public_job_claims(lease uuid PRIMARY KEY)');
  await d.query('CREATE TEMP TABLE public_job_events(lease uuid,event text,PRIMARY KEY(lease,event))');
@@ -75,10 +82,21 @@ try{
  await d.query("UPDATE translations SET completed_at='2026-11-27T11:57:00Z' WHERE key=$1",[key]);
  await d.query('UPDATE quality_reviews SET reviewed_at=$2 WHERE artifact_id=$1',[key,release]);
  const row=(await d.query('SELECT * FROM items WHERE id=$1',[id])).rows[0];
+ const compilerSnapshot=new Date(snapshot).toISOString();
+ const readChanged=(changedIds:string[])=>readBriefingListingSnapshot(async db=>{
+  // A synthetic cut on the same connection. Production has no all-writer journal.
+  assert.equal((await db.query('SELECT 1 AS proof')).rows[0].proof,1);
+  return {snapshot:compilerSnapshot,selectionThrough:compilerSnapshot.replace('Z','000Z'),changedIds,sourceRevision:'1'.repeat(64),priorSourceRevision:'0'.repeat(64),
+   sequence:2,invalidateRetained:false,policyDigest:'2'.repeat(64)};
+ });
  async function checkPublication(visible:boolean){
   const expected=visible?[result.title]:[];
   const website=await feedDisplay([row]);
   const reader=(await briefingBatch(null,id,snapshot)).entries.filter(i=>i.id===id);
+  const source=(await readChanged([id])).entries;
+  assert.deepEqual(source.map(i=>[i.id,i.title,i.briefing_published_at,i.cid]),
+   reader.map(i=>[i.id,i.title,i.briefing_published_at,i.cid]));
+  assert(source.every(i=>i.source_context===undefined));
   const wire=(await briefingBatch(null,null,snapshot,'watch','eco')).entries;
   const [receipt]=await translationStatus([key]);
   const candidates=await completedBriefings([row]);
@@ -88,6 +106,11 @@ try{
   assert.equal(rss.includes('tbn:'+id),visible);
   if(visible){assert.equal(reader[0].briefing_published_at,release);assert.equal(wire[0].briefing_published_at,release);}
  }
+ assert.equal((await briefingBatch(null,id,snapshot)).entries.length,1);
+ assert.equal((await readChanged([id])).entries.length,0,'A legacy approval does not establish a dormant release origin');
+ await d.query('INSERT INTO news_briefing_translation_origins VALUES($1,$2)',[key,'0'.repeat(64)]);
+ assert.equal((await readChanged([id])).entries.length,0,'The same translation key cannot authorize another item');
+ await d.query('UPDATE news_briefing_translation_origins SET item_id=$2 WHERE translation_key=$1',[key,id]);
  await checkPublication(true);
  assert.equal((await briefingBatch(null,id,'2026-11-27T11:57:59Z')).entries.length,0);
  async function setTranslation(value:object,approve:boolean){
@@ -174,6 +197,32 @@ try{
  assert.ok(!(await publicFeedBatch(snapshot,heldPage.next)).items.some(i=>i.id===readyId));
  await d.query("UPDATE items SET fetched_at=$2::timestamptz-interval '1 day',owner_id='00000000-0000-0000-0000-000000000001' WHERE id=$1",[readyId,snapshot]);
  assert.equal((await briefingBatch(null,readyId,snapshot)).entries.length,0);
+ assert.equal((await readChanged([readyId])).entries.length,0);
+ const bootstrap=await readBriefingListingSnapshot(async()=>({
+  snapshot:compilerSnapshot,selectionThrough:compilerSnapshot.replace('Z','000Z'),changedIds:null,sourceRevision:'1'.repeat(64),priorSourceRevision:null,
+  sequence:1,invalidateRetained:false,policyDigest:'2'.repeat(64),
+ }));
+ const readerHistory=[];
+ let position:string|null=null;
+ do{
+  const page=await briefingBatch(position,null,compilerSnapshot);
+  position=page.next;
+  readerHistory.push(...page.entries.map(i=>[i.id,i.briefing_published_at,i.cid]));
+ }while(position);
+ assert.deepEqual(bootstrap.entries.map(i=>[i.id,i.briefing_published_at,i.cid]),readerHistory);
+ assert.equal(bootstrap.entries.length,37);
+ const archivedId=(9).toString(16).padStart(64,'0'),archiveCid='b'+'c'.repeat(58);
+ await d.query("INSERT INTO briefing_versions(item_id,document,cid,created_at) SELECT item_id,document,$2,generated_at FROM story_documents WHERE item_id=$1",[archivedId,archiveCid]);
+ const stillCurrent=await readChanged([archivedId]);
+ assert.equal(stillCurrent.entries[0].cid,null,'Current unpinned document shadows archive');
+ await d.query("UPDATE story_documents SET document=jsonb_set(document,'{evidence,revision}',to_jsonb('stale'::text)) WHERE item_id=$1",[archivedId]);
+ assert.equal((await readChanged([archivedId])).entries.length,0,'Held current revision cannot revive archive');
+ await d.query("DELETE FROM story_documents WHERE item_id=$1",[archivedId]);
+ const savedArchive=(await readChanged([archivedId])).entries[0];
+ assert.equal(savedArchive.cid,archiveCid);
+ assert.equal(savedArchive.url,'https://example.org/'+archivedId);
+ assert.equal(savedArchive.briefing_published_at,(await briefingBatch(null,archivedId,compilerSnapshot)).entries[0].briefing_published_at);
+
  await d.query("UPDATE items SET owner_id=NULL WHERE id=$1",[readyId]);
  // Category selection precedes the page limit.
  await d.query("UPDATE items SET kind='podcast' WHERE id BETWEEN $1 AND $2",[(10).toString(16).padStart(64,'0'),(24).toString(16).padStart(64,'0')]);
@@ -210,4 +259,10 @@ try{
  assert.match(watchRss(stopStories),/<category>Breaking<\/category>/);
  assert.equal(watchStories(publishedStop,Date.parse(event.endTime))[0].breaking,null);
  console.log('PASS: completed publication, bounded pagination, dense held backlog, snapshot and privacy, category and publisher balance.');
+ await checkBriefingListingJournal(p);
+ await checkBriefingListingPrecision(p);
+ await checkBriefingListingEnrollment(p);
+ await checkBriefingListingTranslationClock(p);
+ await checkBriefingListingStoryClaim(p);
+ await checkBriefingListingEditorialRoute(p);
 }finally{await d.query('ROLLBACK');d.release();await p.end();delete (globalThis as any).newsPool;}

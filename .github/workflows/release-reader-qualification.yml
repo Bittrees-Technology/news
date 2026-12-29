@@ -1,0 +1,78 @@
+name: Dormant release reader HTTP qualification
+on:
+  pull_request:
+    paths:
+      - 'scripts/qualification/**'
+      - 'proxy.ts'
+      - 'app/briefings/**'
+      - 'app/layout.tsx'
+      - 'app/globals.css'
+      - 'app/sitemap.ts'
+      - 'app/api/**'
+      - 'components/**'
+      - 'lib/briefing-*.ts'
+      - 'lib/news-briefing-listing.mjs'
+      - 'lib/news-publication-*.mjs'
+      - 'lib/news-semantic-*.mjs'
+      - 'lib/processing.ts'
+      - 'tests/news-processing-stage-receipt.test.mjs'
+      - 'lib/browser-api.ts'
+      - 'lib/auth.ts'
+      - 'lib/roles.ts'
+      - 'lib/active-role.ts'
+      - 'lib/ecosystem-client.mjs'
+      - 'lib/db.ts'
+      - 'lib/seo.ts'
+      - 'lib/reading-sync.ts'
+      - 'lib/feedback-sync.ts'
+      - 'lib/permissions.ts'
+      - 'lib/language-guard.ts'
+      - 'lib/story-documents.ts'
+      - 'lib/english-reader.ts'
+      - 'lib/source-evidence.ts'
+      - 'lib/translation*.ts'
+      - 'shared/ecosystem-authority.mjs'
+      - 'shared/sso/**'
+      - 'next.config.*'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'tests/briefing-*.ts'
+      - .github/workflows/release-reader-qualification.yml
+permissions:
+  contents: read
+concurrency:
+  group: release-reader-http-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  synthetic-http:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Signed permalink publisher and reader qualification
+        run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/permalink-publisher.test.mts
+      - name: Shared signed News and Feed authority qualification
+        run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/news-publication-authority.test.mjs
+      - name: Semantic overview independent publication fence
+        run: node --test scripts/qualification/news-semantic-fence.test.mjs scripts/qualification/news-semantic-recent.test.mjs tests/news-processing-stage-receipt.test.mjs
+      - name: Exact signed multipart Feed History qualification
+        run: node --test scripts/qualification/news-history-multipart.test.mjs
+      - name: Private one-permalink SQLite fence and custody qualification
+        run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/news-synthetic-do.test.mjs
+      - name: Exact one-CID local Acer operator proof
+        run: node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/briefing-local-pin-proof.test.mts
+      - name: Current listing and exact Next step qualification
+        run: |
+          node --test scripts/qualification/news-briefing-listing.test.mjs
+          node --import ./scripts/qualification/permalink-publisher-overlay.mjs --import tsx/esm --test scripts/qualification/briefing-listing-next.test.mts
+      - name: Browser evidence negative controls
+        run: node --test scripts/qualification/browser-evidence.test.mjs
+      - name: Actual Next HTTP and synthetic approved Briefings sitemap (no production bindings)
+        run: node scripts/qualification/release-reader-http.mjs

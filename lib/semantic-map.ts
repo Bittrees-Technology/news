@@ -1,4 +1,5 @@
 import {tx} from './db';
+import type {ReaderDb} from './public-reader-snapshot';
 import {semanticFormat} from './semantic-index';
 import {parseBriefingCursor} from './briefing-cursor';
 import {semanticGroup,termKey} from './semantic-terms';
@@ -18,30 +19,44 @@ function publicationFilter(window:SemanticWindow){
 // Only aggregate counts and a candidate key are cached. Resolve the candidate
 // against the current publication revisions before returning any names or links.
 export async function semanticCoverage(source:string|null, window:SemanticWindow='all'){
- const visible=documents+publicationFilter(window);
  return tx(async db=>{
   await db.query("SET LOCAL statement_timeout='10s'");
-  const {rows:[row]}=await db.query(`WITH docs AS MATERIALIZED (SELECT d.terms ${visible}),
+  return readSemanticCoverage(db,source,window);
+ });
+}
+export async function readSemanticCoverage(db:ReaderDb,source:string|null,window:SemanticWindow){
+ const visible=documents+publicationFilter(window);
+ const {rows:[row]}=await db.query(`WITH docs AS MATERIALIZED (SELECT d.terms ${visible}),
     words AS MATERIALIZED (SELECT t.key,count(*) AS reports,
       bool_or(t.value->>'kind' IN ('subject','name','place')) AS featured
       FROM docs CROSS JOIN LATERAL jsonb_each(terms) t GROUP BY t.key)
     SELECT (SELECT count(*)::int FROM docs) AS briefings,(SELECT count(*)::int FROM words) AS words,
       (SELECT key FROM words ORDER BY featured DESC NULLS LAST,reports DESC,key LIMIT 1) AS focus,
       transaction_timestamp() AS counted_at`,[semanticFormat,source]);
-  return row as {briefings:number;words:number;focus:string|null;counted_at:string};
- });
+ return row as {briefings:number;words:number;focus:string|null;counted_at:string};
+}
+type SemanticIndexState={updated_at:string|Date;data?:{format?:number;caughtUp?:boolean};revision?:string};
+export async function readSemanticIndexState(db:ReaderDb,withRevision=false){
+ const select=withRevision?"SELECT updated_at,data,xmin::text AS revision FROM worker_state WHERE id='semantic-index'":
+  "SELECT updated_at,data FROM worker_state WHERE id='semantic-index'";
+ return (await db.query<SemanticIndexState>(select)).rows[0];
 }
 export async function semanticMap(source:string|null, search:string, term:string, related:string, after='', before='', recent=false, overview=false, window:SemanticWindow='all'){
- const filter=publicationFilter(window), visible=documents+filter;
- const baselineDays=window==='72h'?2:7;
  return tx(async db=>{
   await db.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout='5s'");
+  const state=await readSemanticIndexState(db);
+  return readSemanticMap(db,state,Date.now(),source,search,term,related,after,before,recent,overview,window);
+ });
+}
+export async function readSemanticMap(db:ReaderDb,state:SemanticIndexState|undefined,clockMs:number,source:string|null,search:string,
+ term:string,related:string,after:string,before:string,recent:boolean,overview:boolean,window:SemanticWindow){
+  const filter=publicationFilter(window), visible=documents+filter;
+  const baselineDays=window==='72h'?2:7;
   const base=[semanticFormat,source], key=termKey(term), other=termKey(related);
-  const state=(await db.query("SELECT updated_at,data FROM worker_state WHERE id='semantic-index'")).rows[0];
   const query=termKey(search);
   const words=query.match(/[\p{L}\p{N}]+/gu)||[];
   const prefix=words.slice(0,10).map(word=>word+':*').join(' & ');
-  const ready=state?.data?.format===semanticFormat && state.data.caughtUp===true && Date.now()-new Date(state.updated_at).valueOf()<10*60_000;
+  const ready=state?.data?.format===semanticFormat && state.data.caughtUp===true && clockMs-new Date(state.updated_at).valueOf()<10*60_000;
   if(query && (!prefix || query.length<2))return {ready,updatedAt:state?.updated_at??null,terms:[],connections:[],pairConnections:[],aliases:[],evidence:[]};
   // The alphabetic vocabulary spans every current public document. Trends and
   // supporting reports are calculated only after a reader selects one term.
@@ -130,5 +145,20 @@ export async function semanticMap(source:string|null, search:string, term:string
   const unpack=(value:any)=>Array.isArray(value)?{phrase:value[0],field:value[1],kind:'word'}:value;
   const evidence=rows.slice(0,12).map(({cursor:_cursor,term,related,...row})=>({...row,term:unpack(term),related:unpack(related)}));
   return {...result,connections,pairConnections,aliases,evidence,nextEvidence:rows.length>12?rows[11].cursor:null};
- });
+}
+
+
+// The dormant publisher uses the same visibility predicate as the scorer.
+// Return only the next entry/exit candidates and exact bounded focus times.
+export async function readSemanticOverviewMembership(db:ReaderDb){
+ return (await db.query<{oldest_us:string|null;enter_us:string|null}>(`SELECT
+  (SELECT (extract(epoch FROM d.published_at)*1000000)::bigint::text ${documents}${publicationFilter('72h')}
+       ORDER BY d.published_at LIMIT 1) AS oldest_us,
+  (SELECT (extract(epoch FROM d.published_at)*1000000)::bigint::text ${documents}${current}
+       AND d.published_at>now() ORDER BY d.published_at LIMIT 1) AS enter_us`,[semanticFormat,null])).rows[0];
+}
+export async function readSemanticOverviewFocus(db:ReaderDb,window:SemanticWindow,focus:string){
+ return (await db.query<{at_us:string}>(`SELECT (extract(epoch FROM d.published_at)*1000000)::bigint::text AS at_us
+   ${documents}${publicationFilter(window)} AND d.terms ? $3
+   ORDER BY d.published_at,d.item_id LIMIT 4097`,[semanticFormat,null,focus])).rows;
 }

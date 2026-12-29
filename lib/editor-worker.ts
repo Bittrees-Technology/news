@@ -1,11 +1,12 @@
+import type {PoolClient} from 'pg';
 import { withTranslations } from "./translation";
 import { isSourcePassage } from "./grounding";
 import { z } from "zod";
 import { pool, tx } from "./db";
 import type { Item } from "./model";
 import { HttpError } from "./model";
-export async function claimEditor() {
-  return tx(async (d) => {
+export async function claimEditor(transaction:typeof tx=tx) {
+  return transaction(async (d) => {
     const r = await d.query(
       "SELECT * FROM editor_jobs WHERE status='pending' OR status='working' AND claimed_at<now()-interval '25 minutes' ORDER BY publish_at DESC FOR UPDATE SKIP LOCKED LIMIT 1",
     );
@@ -32,8 +33,9 @@ export const editorResultSchema = z.object({
     .max(40),
   model: z.string().max(100),
 });
-export async function saveEditorResult(b: z.infer<typeof editorResultSchema>) {
-  return tx(async (d) => {
+export async function saveEditorResult(b: z.infer<typeof editorResultSchema>,transaction:typeof tx=tx,
+  enroll?:(db:PoolClient,selected:Item[],podcasts:Item[])=>Promise<void>) {
+  return transaction(async (d) => {
     const j = (
       await d.query(
         "SELECT * FROM editor_jobs WHERE id=$1 AND status='working' FOR UPDATE",
@@ -56,14 +58,13 @@ export async function saveEditorResult(b: z.infer<typeof editorResultSchema>) {
         summary_kind: "extractive",
       });
     }
-    await withTranslations([...selected, ...j.payload.podcasts]);
-    for (const i of selected)
-      await d.query(
-        "UPDATE items SET summary=$2,summary_kind=$3 WHERE id=$1 AND owner_id IS NULL",
-        [i.id, i.summary, i.summary_kind],
-      );
-    await d.query(
-      "INSERT INTO editions(id,publish_at,brief,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING",
+    if(enroll)await enroll(d,selected,j.payload.podcasts);
+    else {
+      await withTranslations([...selected, ...j.payload.podcasts]);
+      for (const i of selected)await writePublicEditorSummary(d,i.id,i.summary,i.summary_kind);
+    }
+    const edition=await d.query(
+      "INSERT INTO editions(id,publish_at,brief,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id",
       [
         j.id,
         j.publish_at,
@@ -77,6 +78,7 @@ export async function saveEditorResult(b: z.infer<typeof editorResultSchema>) {
         }),
       ],
     );
+    if(enroll&&edition.rowCount!==1)throw Error('Editor edition already exists');
     await d.query(
       "UPDATE editor_jobs SET status='done',result=$2 WHERE id=$1",
       [j.id, JSON.stringify({ model: b.model, stories: selected.length })],
@@ -87,4 +89,10 @@ export async function saveEditorResult(b: z.infer<typeof editorResultSchema>) {
     );
     return { ok: true };
   });
+}
+
+
+export async function writePublicEditorSummary(db:Pick<PoolClient,'query'>,id:string,summary:string|undefined,kind:string){
+ const result=await db.query("UPDATE items SET summary=$2,summary_kind=$3 WHERE id=$1 AND owner_id IS NULL",[id,summary,kind]);
+ return result.rowCount;
 }

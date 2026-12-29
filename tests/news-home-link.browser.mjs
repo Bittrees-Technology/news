@@ -50,6 +50,12 @@ try {
     await put(file.replace(/\.tsx?$/, '.js'), compile(await readFile(join(repo, file), 'utf8'), file));
   }
   const reader = await readFile(join(repo, 'components/briefing-reader.tsx'), 'utf8');
+  // The dormant release reader imports the continuation client. Use its
+  // real source when the fixture includes that reader.
+  if (reader.includes('@/lib/briefing-listing-next')) {
+    const dependency = 'lib/briefing-listing-next.ts';
+    await put('lib/briefing-listing-next.js', compile(await readFile(join(repo, dependency), 'utf8'), dependency));
+  }
   const defer = 'deferHiddenStorage:true,';
   const self = ',\n   sourceWrite:{origin:writeOrigin,onCommitted:()=>{if(pending)void load();}}';
   assert.equal(reader.split(defer).length, 2);

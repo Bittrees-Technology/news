@@ -15,9 +15,9 @@ export const readerDisplayJoin=`CROSS JOIN LATERAL jsonb_populate_record(i,
 export async function publishedBriefingEntries(items:any[],db?:Pick<import('pg').Pool,'query'>){
  return (await inspectBriefingEntries(items,db)).entries;
 }
-export async function inspectBriefingEntries(items:any[],db?:Pick<import('pg').Pool,'query'>){
+async function prepareBriefingEntries(items:any[],db?:Pick<import('pg').Pool,'query'>){
  const checked=await reviewedBriefingItems(items,db);
- const prepared=checked.filter(raw=>raw.briefing_semantic_approved && raw.document &&
+ return checked.filter(raw=>raw.briefing_semantic_approved && raw.document &&
   !briefingSearchNote(raw.cid) && !failedEvidence(raw) &&
   raw.document.evidence?.revision===sourceEvidence(raw).revision &&
   completeReaderBriefing(raw.document,raw.cid) &&
@@ -29,6 +29,18 @@ export async function inspectBriefingEntries(items:any[],db?:Pick<import('pg').P
     requires_full_translation:requiresFullTranslation(raw.document,raw.source_id),
    }));
   });
+}
+
+// Dormant provenance uses the same archived/current title and source passage as
+// the reader, before the translation approval lookup.
+export async function briefingTranslationInput(row:any,db:Pick<import('pg').Pool,'query'>){
+ const [item]=await prepareBriefingEntries([row],db);
+ if(!item||sourceIsEnglish(item))return null;
+ return {key:translationKey(item),payload:{title:item.title as string,summary:(item.summary||item.excerpt) as string}};
+}
+
+export async function inspectBriefingEntries(items:any[],db?:Pick<import('pg').Pool,'query'>){
+ const prepared=await prepareBriefingEntries(items,db);
  const keys=new Map(prepared.filter(i=>!sourceIsEnglish(i)).map(i=>[i.id as string,translationKey(i)]));
  const translations=new Map((await translationStatus([...keys.values()],db)).map(row=>[row.key,row]));
  const entries=prepared.map(i=>{

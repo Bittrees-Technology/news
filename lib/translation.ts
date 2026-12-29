@@ -72,21 +72,30 @@ export async function translationStatus(keys: string[],db?:Pick<import('pg').Poo
       ? {language:'en',model:row.result.model}
       : row.result});
 }
+const cleanTranslationItems=(items:Item[])=>items.map(i=>({
+ ...cleanFailureText(correctProstDisplay(i)),translation:undefined,translation_reviewed:false,
+}));
 export async function withTranslations(items: Item[]): Promise<Item[]> {
-  items = items.map(i => ({...cleanFailureText(correctProstDisplay(i)), translation:undefined, translation_reviewed:false}));
+  const clean=cleanTranslationItems(items);
   try {
-    return await attachTranslations(items);
+    return await attachTranslations(clean,undefined,true);
   } catch {
     console.warn("Translation cache unavailable; serving original source text");
-    return items;
+    return clean;
   }
 }
-async function attachTranslations(items: Item[]): Promise<Item[]> {
+
+// Used on the same read-only connection as the candidate publication source.
+// An unknown projection or origin must not trigger instruction or queue work.
+export async function readPublicTranslations(items:Item[],db:Pick<import('pg').Pool,'query'>){
+ return attachTranslations(cleanTranslationItems(items.filter(item=>!item.owner_id&&!item.source_id.startsWith('private:'))),db,false);
+}
+export async function selectPublicTranslationInputs(items:Item[],db?:Pick<import('pg').Pool,'query'>){
   // The public editorial worker only receives public-source text, never private curation or account data.
   const candidates = items.filter((i) => !i.owner_id && i.id !== prostStoryId && !sourceIsEnglish(i));
-  if (!candidates.length) return items.map(knownEnglish);
+  if (!candidates.length) return {candidates,publicItems:[],byId:new Map<string,Item>()};
   const originals = (
-    await pool().query(
+    await (db??pool()).query(
       `SELECT ${rankingColumns} FROM items WHERE id=ANY($1::text[]) AND owner_id IS NULL`,
       [candidates.map((i) => i.id)],
     )
@@ -103,28 +112,24 @@ async function attachTranslations(items: Item[]): Promise<Item[]> {
         isSourcePassage(text, original.excerpt || original.title))
     );
   });
+  return {candidates,publicItems,byId};
+}
+async function attachTranslations(items: Item[],db:Pick<import('pg').Pool,'query'>|undefined,enqueue:boolean): Promise<Item[]> {
+  const {candidates,publicItems,byId}=await selectPublicTranslationInputs(items,db);
+  if(!candidates.length)return items.map(knownEnglish);
   if (!publicItems.length) return items;
   const keys = publicItems.map(translationKey);
-  const rows = await translationStatus(keys);
+  const rows = await translationStatus(keys,db);
   const found = new Map(rows.map((r) => [r.key, r]));
-  if (publicItems.length)
-    await pool().query(
-      `INSERT INTO translations(key,payload,priority,item_published_at) SELECT key,payload,priority,item_published_at FROM jsonb_to_recordset($1::jsonb) AS x(key text,payload jsonb,priority numeric,item_published_at timestamptz) ON CONFLICT(key) DO UPDATE SET priority=EXCLUDED.priority,item_published_at=EXCLUDED.item_published_at WHERE (translations.priority,translations.item_published_at) IS DISTINCT FROM (EXCLUDED.priority,EXCLUDED.item_published_at)`,
-      [
-        JSON.stringify(
-          publicItems.map((i) => ({
-            key: translationKey(i),
-            priority: editorialBase(byId.get(i.id)!),
-            item_published_at: byId.get(i.id)!.published_at,
-            payload: { title: i.title, summary: i.summary || i.excerpt },
-          })),
-        ),
-      ],
-    );
+  if(enqueue)await enqueuePublicTranslations(pool(),publicItems.map(i=>({
+    key:translationKey(i),priority:editorialBase(byId.get(i.id)!),item_published_at:byId.get(i.id)!.published_at,
+    payload:{title:i.title,summary:i.summary||i.excerpt},
+  })));
+  const origins=db?await readTranslationOrigins(db,publicItems.map(item=>({id:item.id,key:translationKey(item)}))):null;
   return items.map((i) => {
     if (!publicItems.includes(i)) return knownEnglish(i);
     const key = translationKey(i),
-      row = found.get(key);
+      row = origins&&!origins.has(i.id+":"+key)?undefined:found.get(key);
     const supported = !row?.result || translationNumbersSupported({title:i.title,summary:i.summary||i.excerpt},row.result);
     return {
       ...i,
@@ -135,26 +140,69 @@ async function attachTranslations(items: Item[]): Promise<Item[]> {
     };
   });
 }
+export async function readTranslationOrigins(db:Pick<import('pg').Pool,'query'>,items:readonly {id:string;key:string}[]){
+ if(!items.length)return new Set<string>();
+ const origins=await db.query<{item_id:string;translation_key:string}>(`SELECT o.item_id,o.translation_key FROM news_briefing_translation_origins o
+  JOIN unnest($1::text[],$2::text[]) AS wanted(item_id,translation_key)
+  ON o.item_id=wanted.item_id AND o.translation_key=wanted.translation_key`,
+  [items.map(item=>item.id),items.map(item=>item.key)]);
+ return new Set(origins.rows.map(row=>row.item_id+":"+row.translation_key));
+}
+
 function knownEnglish(i: Item): Item {
   if (!sourceIsEnglish(i)) return i;
   return {...i, translation_key:translationKey(i), translation_status:'done',
     translation:{language:'en',model:'source language'}};
 }
-export async function claimTranslation() {return tx(async d=>{
-  // A separate outbound worker can retry a failed item without blocking an edition.
-  await d.query(
-    "UPDATE translations SET status='failed' WHERE status='working' AND attempts>=3 AND claimed_at<now()-interval '40 minutes'",
-  );
-  const r = await d.query(`WITH turn AS (INSERT INTO worker_state(id,data) VALUES('scheduler-translation','{"claims":1}') ON CONFLICT(id) DO UPDATE SET data=jsonb_build_object('claims',coalesce((worker_state.data->>'claims')::bigint,0)+1),updated_at=now() RETURNING (data->>'claims')::bigint AS n), candidate AS (
-    SELECT key,${queueScoreSql("translation")} AS dispatch_priority FROM translations WHERE (status='pending' OR status='working' AND claimed_at<now()-interval '40 minutes') AND attempts<3 AND available_at<=now() ORDER BY CASE WHEN (SELECT n%10=0 FROM turn) THEN created_at END ASC NULLS LAST,(coalesce(item_published_at,created_at)>=now()-interval '24 hours') DESC,dispatch_priority DESC,created_at DESC,key FOR UPDATE SKIP LOCKED LIMIT 1
+export function enqueuePublicTranslations(db:Pick<import('pg').Pool,'query'>,jobs:readonly {
+ key:string;payload:{title:string;summary:string};priority:number;item_published_at:string|Date;
+}[],newOnly=false){
+ return db.query<{key:string}>(`INSERT INTO translations(key,payload,priority,item_published_at) SELECT key,payload,priority,item_published_at
+  FROM jsonb_to_recordset($1::jsonb) AS x(key text,payload jsonb,priority numeric,item_published_at timestamptz)
+  ON CONFLICT(key) ${newOnly?'DO NOTHING RETURNING key':`DO UPDATE SET priority=EXCLUDED.priority,item_published_at=EXCLUDED.item_published_at
+  WHERE (translations.priority,translations.item_published_at) IS DISTINCT FROM (EXCLUDED.priority,EXCLUDED.item_published_at)`}`,
+  [JSON.stringify(jobs)]);
+}
+
+const terminalExpiry="status='working' AND attempts>=3 AND claimed_at<now()-interval '40 minutes'";
+const translationClaimable="(status='pending' OR status='working' AND claimed_at<now()-interval '40 minutes') AND attempts<3 AND available_at<=now()";
+const translationTurn=`INSERT INTO worker_state(id,data) VALUES('scheduler-translation','{"claims":1}') ON CONFLICT(id) DO UPDATE SET data=jsonb_build_object('claims',coalesce((worker_state.data->>'claims')::bigint,0)+1),updated_at=now() RETURNING (data->>'claims')::bigint AS n`;
+export const translationClaimJournalLimit=128;
+export async function claimTranslation(transaction:typeof tx=tx,scope?:{expiredKeys:readonly string[];claimedKey:string|null}) {
+ return transaction(async d=>{
+  // The dormant path checks the full expiry set before updating it. The
+  // production path keeps its original queue/idle-turn behavior.
+  if(scope&&scope.expiredKeys.length===0&&scope.claimedKey===null){
+   // Administrative idle turns cannot write translations, even if a candidate
+   // has arrived since planning. The normal worker continues on its usual CTE.
+   const idle=(await d.query<{expired:boolean;claimable:boolean}>(`SELECT
+    EXISTS(SELECT 1 FROM translations WHERE ${terminalExpiry} LIMIT 1) AS expired,
+    EXISTS(SELECT 1 FROM translations WHERE ${translationClaimable} LIMIT 1) AS claimable`)).rows[0];
+   if(idle.expired)throw Error('Translation expiry affected keys changed before commit');
+   if(idle.claimable)throw Error('Translation claim changed before commit');
+   await d.query(translationTurn);
+   return null;
+  }
+  if(scope){
+   const expired=(await d.query<{key:string}>(`SELECT key FROM translations WHERE ${terminalExpiry}
+    ORDER BY key LIMIT $1 FOR UPDATE`,[translationClaimJournalLimit+1])).rows.map(row=>row.key);
+   if(expired.length>translationClaimJournalLimit||JSON.stringify(expired)!==JSON.stringify(scope.expiredKeys))
+    throw Error('Translation expiry affected keys changed before commit');
+   if(expired.length)await d.query("UPDATE translations SET status='failed' WHERE key=ANY($1::text[])",[expired]);
+  }else await d.query(`UPDATE translations SET status='failed' WHERE ${terminalExpiry}`);
+  const r = await d.query(`WITH turn AS (${translationTurn}), candidate AS (
+    SELECT key,${queueScoreSql("translation")} AS dispatch_priority FROM translations WHERE ${translationClaimable} ORDER BY CASE WHEN (SELECT n%10=0 FROM turn) THEN created_at END ASC NULLS LAST,(coalesce(item_published_at,created_at)>=now()-interval '24 hours') DESC,dispatch_priority DESC,created_at DESC,key FOR UPDATE SKIP LOCKED LIMIT 1
   ) UPDATE translations t SET status='working',claimed_at=now(),lease=gen_random_uuid(),attempts=attempts+1 FROM candidate c WHERE t.key=c.key RETURNING t.key,t.lease,t.payload,c.dispatch_priority AS priority,t.created_at`);
-  const row=r.rows[0];if(!row)return null;
+  const row=r.rows[0];
+  if(scope&&(row?.key??null)!==scope.claimedKey)throw Error('Translation claim changed before commit');
+  if(!row)return null;
   const job=await recordClaim(d,publicJob('translation',row.key,row.payload,row.lease,row.priority));
   return {...row,queue_wait_ms:Math.max(0,Date.now()-new Date(row.created_at).getTime()),job};
  });}
 export async function saveTranslation(
   b: z.infer<typeof translationResultSchema>,
-) {return tx(async d=>{
+  transaction:typeof tx=tx,
+) {return transaction(async d=>{
   const active = (
     await d.query(
       "SELECT payload FROM translations WHERE key=$1 AND lease=$2 AND status='working' AND claimed_at>now()-interval '40 minutes'",
