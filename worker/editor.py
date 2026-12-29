@@ -92,6 +92,18 @@ def save_checkpoint(file, stories):
             temporary.unlink(missing_ok=True)
 
 
+def log_committed_outcome(receipt):
+    outcome = receipt.get("outcome")
+    if not isinstance(outcome, dict) or type(outcome.get("version")) is not int or outcome["version"] != 1:
+        return
+    stories = outcome.get("curatedStories")
+    created = outcome.get("editionCreated")
+    published = outcome.get("publishedHere")
+    if type(stories) is int and 3 <= stories <= 40 and type(created) is bool and type(published) is bool:
+        logging.info("Editor committed outcome: curated=%d edition_created=%s published_here=%s",
+                     stories, str(created).lower(), str(published).lower())
+
+
 def run_cycle(config, state, idle_polling, open_response=urlopen):
     """Run at most one claim and one submission. Return the next pause in seconds."""
     phase = "claim_response"
@@ -130,8 +142,9 @@ def run_cycle(config, state, idle_polling, open_response=urlopen):
                  + ", ".join(dict.fromkeys(item["topic"] for item in chosen))
                  + ". Summaries retain source wording; follow each link for the full report.")
         phase = "result_response"
-        api(config, "result", {"id": job["id"], "stories": stories, "brief": brief,
-                               "model": "Bittrees grounded excerpt selector v2"}, open_response)
+        receipt = api(config, "result", {"id": job["id"], "stories": stories, "brief": brief,
+                                         "model": "Bittrees grounded excerpt selector v2"}, open_response)
+        log_committed_outcome(receipt)
         logging.info("Edition completed %s", job["id"])
         return 0
     except Exception as error:

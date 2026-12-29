@@ -62,7 +62,7 @@ export async function saveEditorResult(b: z.infer<typeof editorResultSchema>) {
         "UPDATE items SET summary=$2,summary_kind=$3 WHERE id=$1 AND owner_id IS NULL",
         [i.id, i.summary, i.summary_kind],
       );
-    await d.query(
+    const created = await d.query(
       "INSERT INTO editions(id,publish_at,brief,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING",
       [
         j.id,
@@ -81,10 +81,12 @@ export async function saveEditorResult(b: z.infer<typeof editorResultSchema>) {
       "UPDATE editor_jobs SET status='done',result=$2 WHERE id=$1",
       [j.id, JSON.stringify({ model: b.model, stories: selected.length })],
     );
-    await d.query(
+    const published = await d.query(
       "UPDATE editions SET published_at=now() WHERE id=$1 AND published_at IS NULL AND publish_at<=now()",
       [j.id],
     );
-    return { ok: true };
+    return {ok:true,outcome:{
+      version:1,curatedStories:selected.length,editionCreated:created.rowCount===1,publishedHere:published.rowCount===1,
+    }};
   });
 }
