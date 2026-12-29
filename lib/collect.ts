@@ -303,8 +303,12 @@ export async function collect() {
    }
   }
  }));
- if(changedIds.length)await withTranslations(await recentPublicWork(changedIds));
+ const work=changedIds.length?await recentPublicWork(changedIds):[];
+ if(changedIds.length)await withTranslations(work);
  const stats={ok,failed,unchanged,seconds:Math.round((Date.now()-started)/1000)};
- await pool().query("INSERT INTO worker_state(id,data) VALUES('collection',$1) ON CONFLICT(id) DO UPDATE SET updated_at=now(),data=EXCLUDED.data",[JSON.stringify(stats)]);
+ // Recorded alongside existing source-check totals. Seen IDs can include repeats
+ // across runs and IDs that an upsert intentionally left unchanged.
+ const stages={version:1,distinctSeenItemIds:new Set(changedIds).size,publicRankingCandidates:work.length};
+ await pool().query("INSERT INTO worker_state(id,data) VALUES('collection',$1) ON CONFLICT(id) DO UPDATE SET updated_at=now(),data=EXCLUDED.data",[JSON.stringify({...stats,stages})]);
  return stats;
 }
