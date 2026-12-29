@@ -202,7 +202,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  const settlement=await writer.settleTranslation(command(),{key:resultKey,lease,language:'en',title:payload.title,
   summary:payload.summary,model:'fixture'},authorize,signal);
  await denied();
- await assert.rejects(writer.publish(settlement,async()=>({...await readPolicy(),policyValidThrough:Date.now()-1}),
+ await assert.rejects(writer.publish(settlement,async()=>({...await readPolicy(),policyValidThrough:1}),
   {plans:plan(),stores,fences,seal,clock:Date.now},signal),/publication source is unavailable/);
  await denied();
  await publish(settlement);
