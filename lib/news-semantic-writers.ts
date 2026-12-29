@@ -11,8 +11,8 @@ import {reviewTranslation,translationDecisionSchema} from './translation-review'
 import {qualityReviewSchema,saveQualityReview} from './quality-review';
 import {claimTranslation,saveTranslation,translationClaimJournalLimit,translationResultSchema} from './translation';
 import type {Item} from './model';
-import {storyPinSchema} from './story-documents';
-import {prepareListingCollection,prepareListingPin} from './briefing-listing-writers';
+import {storyPinSchema,storyResultSchema} from './story-documents';
+import {prepareListingCollection,prepareListingDraft,prepareListingPin} from './briefing-listing-writers';
 import {dueListingTranslations,settleListingTranslationWake} from './briefing-listing-translation-producer';
 
 const limit=4096;
@@ -28,7 +28,7 @@ const key=(value:string)=>typeof value==='string'&&value.length===64&&/^[a-f0-9]
 const uuid=(value:string)=>typeof value==='string'&&value.length===36&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 const validTurn=(value:string)=>typeof value==='string'&&/^(?:0|[1-9]\d{0,14})$/.test(value)&&BigInt(value)<999999999999999n&&BigInt(value).toString()===value;
 type State={incarnation:string;epoch:number;source_revision:string};
-type Result={ok:boolean;itemId?:string}|{processed:number|null}|{affectedIds:string[]}|{claim:{key:string;lease:string}|null;expired:number}|{settled:number};
+type Result={ok:boolean;itemId?:string;documentDigest?:string}|{processed:number|null}|{affectedIds:string[]}|{claim:{key:string;lease:string}|null;expired:number}|{settled:number};
 type Receipt={intent:Intent;incarnation:string;epoch:number;sourceRevision:string;result:Result};
 type PendingPolicy=Omit<Awaited<ReturnType<ReadSemanticApprovalCut>>,'status'|'sourceRevision'>;
 type GateStore={
@@ -126,6 +126,12 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
  }
  // Existing writer implementations participate in exactly the journal transaction.
  function transactionOn(db:PoolClient):Transaction{return fn=>fn(db);}
+ async function currentDraft(db:PoolClient,id:string){
+  return (await db.query<{document:unknown}>(`SELECT s.document FROM story_documents s
+   JOIN items i ON i.id=s.item_id WHERE i.id=$1 AND i.owner_id IS NULL
+   AND i.source_id NOT LIKE 'private:%' AND s.document IS NOT NULL AND s.cid IS NULL
+   AND NOT EXISTS (SELECT 1 FROM quality_reviews WHERE task='briefing_semantics' AND artifact_id=i.id)`,[id])).rows[0]?.document;
+ }
  async function currentTurn(db:PoolClient,lock=false){
   return (await db.query(`SELECT coalesce(data->>'claims','0') AS turn FROM worker_state
    WHERE id='scheduler-translation'${lock?' FOR UPDATE':''}`)).rows[0]?.turn??'0';
@@ -198,6 +204,39 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
     await settleListingTranslationWake(db,due);
     return {settled:due.length};
    },signal);
+  },
+  async recordStoryResult(command:Command,input:unknown,sourceEvidenceRevision:string,authorize:Authorization,signal:AbortSignal){
+   const story=storyResultSchema.parse(input);
+   if(!key(sourceEvidenceRevision))throw unavailable();
+   const draft=prepareListingDraft(command.operationId,{...story,sourceRevision:sourceEvidenceRevision},true);
+   const receipt=await execute(command,'story-result',draft.mutation,authorize,async db=>{
+    await draft.apply(db);
+    if(await refreshSemanticIndexInTransaction(db,[story.id])!==1)throw unavailable();
+    const document=await currentDraft(db,story.id);
+    if(!document)throw unavailable();
+    return {ok:true,itemId:story.id,documentDigest:fingerprint(document)};
+   },signal);
+   await authorize();
+   const prior=await gate.readControl(signal);
+   const current=prior.value;
+   if(current.incarnation!==receipt.incarnation||current.epoch!==receipt.epoch||
+      !(current.phase==='closed'&&equal(current.intent,receipt.intent)||
+        current.phase==='open'&&current.lastOperationId===receipt.intent.operationId&&current.validThrough>Date.now()))
+    throw unavailable();
+   const document=await transaction(async db=>{
+    await db.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    await db.query("SET LOCAL statement_timeout='5s'");
+    const row=await marker(db),saved=await stored(db,receipt.intent.operationId);
+    if(!sameEpoch(row,receipt)||!saved||!equal(saved.receipt,receipt))throw unavailable();
+    const output=await currentDraft(db,story.id);
+    if(!output||!('documentDigest' in receipt.result)||receipt.result.itemId!==story.id||
+       receipt.result.documentDigest!==fingerprint(output))throw unavailable();
+    return output;
+   });
+   await authorize();
+   const after=await gate.readControl(signal);
+   if(after.revision!==prior.revision||(current.phase==='open'&&current.validThrough<=Date.now()))throw unavailable();
+   return {receipt,document};
   },
   recordStoryPin(command:Command,input:unknown,authorize:Authorization,signal:AbortSignal){
    const pin=storyPinSchema.parse(input);

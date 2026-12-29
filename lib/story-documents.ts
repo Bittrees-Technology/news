@@ -68,8 +68,9 @@ export async function retryStory(input:unknown,transaction:typeof tx=tx){return 
  const r=await d.query("UPDATE story_documents SET claimed_at=NULL,lease=NULL,attempts=greatest(0,attempts-CASE WHEN $3 THEN 1 ELSE 0 END),available_at=now()+CASE WHEN $3 THEN interval '30 seconds' ELSE interval '5 minutes'*least(attempts,12) END,error=$4 WHERE item_id=$1 AND lease=$2 AND cid IS NULL AND claimed_at>now()-interval '30 minutes' RETURNING item_id,attempts,document",[b.id,b.lease,b.busy,b.error]);
  if(!r.rowCount)throw new HttpError(409,'Briefing lease is no longer active');await recordOutcome(d,b.lease,b.busy?'deferred':!r.rows[0].document&&r.rows[0].attempts>=3?'review':'retry');return {ok:true};
  });}
+export const storyResultSchema=z.object({id:z.string().regex(/^[a-f0-9]{64}$/),lease:z.uuid(),briefing:briefingSchema,release:z.boolean().default(false),model:z.string().max(100)});
 export async function saveStory(input:unknown,transaction:typeof tx=tx){return transaction(async d=>{
- const b=z.object({id:z.string().regex(/^[a-f0-9]{64}$/),lease:z.uuid(),briefing:briefingSchema,release:z.boolean().default(false),model:z.string().max(100)}).parse(input);
+ const b=storyResultSchema.parse(input);
  const i=(await d.query('SELECT * FROM items WHERE id=$1 AND owner_id IS NULL',[b.id])).rows[0];
  if(!i)throw new HttpError(404,'Public story not found');
  if(briefingLooksPortuguese(b.briefing))throw new HttpError(422,'Briefing must be in English; output held for review.');

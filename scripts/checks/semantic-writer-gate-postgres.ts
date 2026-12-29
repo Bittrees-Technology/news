@@ -9,11 +9,12 @@ import {createReservedNewsCustodian} from '../../lib/news-publication-custody.mj
 import {semanticWriterScopes} from '../../lib/news-semantic-writer-gate.mjs';
 import {createSemanticWriters,semanticWriterFixtureSchema} from '../../lib/news-semantic-writers';
 import {newsApiRoute} from '../../lib/news-api-route';
+import {sourceEvidence} from '../../lib/source-evidence';
 import {recordClaim} from '../../lib/job-ledger';
 import {publicJob} from '../../lib/job-contract';
 import type {Item} from '../../lib/model';
 
-export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreignId:string,enqueueId:string){
+export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreignId:string,enqueueId:string,draftId:string){
  const signal=new AbortController().signal;
  const actor=randomUUID(),incarnation=randomUUID(),origin='a'.repeat(64),policyDigest='b'.repeat(64);
  const doneKey='d'.repeat(64),failedKey='e'.repeat(64),resultKey='f'.repeat(64),lease=randomUUID();
@@ -46,7 +47,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  const signalHead={incarnation,generation:41,epoch:5,policyDigest,status:'withheld',releaseId:null,manifest:null,validThrough:null};
  const locks:Record<string,any>={},fences:Record<string,any>={};
  let control={revision:1,value:{phase:'open',incarnation,epoch:5,sourceRevision:origin,validThrough:Date.now()+60000}};
- let failWrite=false,lostCommit=false,blockMirror=false,publicWrites=0,stagedReads=0,failSecondInstall=false,failCollection=false,failPin=false,unreachable=false;
+ let failWrite=false,lostCommit=false,blockMirror=false,publicWrites=0,stagedReads=0,failSecondInstall=false,failCollection=false,failPin=false,failStory=false,unreachable=false;
  for(const url of semanticWriterScopes){
   const lane={row:{revision:1,value:{phase:'current',sourceRevision:origin,heads:{[url]:signalHead}}},
    source:null as any};
@@ -86,6 +87,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
      const answer=await client.query(sql,params);
      if(failCollection&&sql.trimStart().startsWith('INSERT INTO items'))throw Error('fixture collection rollback');
      if(failPin&&sql.trimStart().startsWith('INSERT INTO briefing_versions'))throw Error('fixture pin rollback');
+     if(failStory&&sql.trimStart().startsWith('INSERT INTO news_briefing_translation_due'))throw Error('fixture story result rollback');
      if(failWrite&&wrote&&sql.startsWith('INSERT INTO news_staff_audit'))throw Error('fixture PostgreSQL rollback');
      return answer;
     };
@@ -294,12 +296,29 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  process.env.EDITOR_SECRET='fixture-story-pin-editor-secret';
  let pinCommand=command(),scheduled=0,invalidated=0;
  let pinReceipt:Awaited<ReturnType<typeof writer.recordStoryPin>>|undefined;
+ const draftSource=await item(draftId),draftLease=randomUUID(),draftEvidence=sourceEvidence(draftSource).revision;
+ await db.query('UPDATE story_documents SET claimed_at=now(),lease=$2 WHERE item_id=$1',[draftId,draftLease]);
+ const draftInput={id:draftId,lease:draftLease,model:'fixture',
+  briefing:{overview:'Synthetic field research reports newly collected evidence for an independent study.',
+   points:['The source describes the study observations.'],context:'The study is based on publicly shared source evidence.',
+   limitations:'The source does not establish a broader effect.'}};
+ let draftCommand:ReturnType<typeof command>;
+ let draftReceipt:Awaited<ReturnType<typeof writer.recordStoryResult>>['receipt']|undefined;
  const route=newsApiRoute({after(){scheduled++;},invalidateWatch(){invalidated++;},
   async refreshIndex(){throw Error('legacy semantic callback must stay unmounted for enrolled pins');},
   async fencedStoryPin(input,authorizePin,requestSignal){
    pinReceipt=await writer.recordStoryPin(pinCommand,input,authorizePin,requestSignal);
    return {ok:true};
+  },
+  async fencedStoryResult(input,authorizeResult,requestSignal){
+   const result=await writer.recordStoryResult(draftCommand,input,draftEvidence,authorizeResult,requestSignal);
+   draftReceipt=result.receipt;
+   return result.document;
   }});
+ const requestDraft=(input=draftInput,authorized=true)=>route(new Request('https://news.bittrees.org/api/editor/story/result',{
+  method:'POST',headers:{'Content-Type':'application/json',...(authorized&&{Authorization:'Bearer fixture-story-pin-editor-secret'})},
+  body:JSON.stringify(input),
+ }));
  const requestPin=(input=pinInput,authorized=true)=>route(new Request('https://news.bittrees.org/api/editor/story/pinned',{
   method:'POST',headers:{'Content-Type':'application/json',...(authorized&&{Authorization:'Bearer fixture-story-pin-editor-secret'})},
   body:JSON.stringify(input),
@@ -367,6 +386,77 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
   assert.equal(control.revision,beforeCleanup);
   assert.deepEqual(await Promise.all(semanticWriterScopes.map(url=>writer.gate.readFence({url,signal},fences[url].readFence))),beforeHeads);
   assert.equal(scheduled,0);
+
+  draftCommand=command();
+  const draftRow=async()=>(await db.query(`SELECT s.document,s.xmin::text AS revision,s.cid,d.published_at,d.terms
+   FROM story_documents s LEFT JOIN news_semantic_documents d ON d.item_id=s.item_id WHERE s.item_id=$1`,[draftId])).rows[0];
+  const generatedEvents=async()=>(await db.query("SELECT count(*)::int AS n FROM public_job_events WHERE lease=$1 AND event='generated'",
+   [draftLease])).rows[0].n;
+  const beforeDraft=await draftRow(),beforeDraftAuth=control.revision;
+  assert.equal((await requestDraft(draftInput,false)).status,401);
+  assert.equal((await requestDraft({...draftInput,lease:''})).status,400);
+  assert.equal(control.revision,beforeDraftAuth);
+  unreachable=true;
+  assert.equal((await requestDraft()).status,503);
+  unreachable=false;
+  assert.deepEqual(await draftRow(),beforeDraft);
+  // A worker lease without a trusted claim cannot write even with valid bearer authentication.
+  assert.equal((await requestDraft()).status,503);
+  await denied();
+  assert.deepEqual(await draftRow(),beforeDraft);
+  assert.equal(await generatedEvents(),0);
+  await recordClaim(db,publicJob('briefing',draftId,[draftSource.title,draftSource.source_context||draftSource.excerpt],draftLease,0));
+
+  failStory=true;
+  assert.equal((await requestDraft()).status,503);
+  failStory=false;
+  await denied();
+  assert.deepEqual(await draftRow(),beforeDraft);
+  assert.equal(await generatedEvents(),0);
+  lostCommit=true;
+  assert.equal((await requestDraft()).status,503);
+  await denied();
+  const savedDraft=await draftRow(),draftWrites=publicWrites;
+  assert.ok(savedDraft.document);
+  assert.notEqual(savedDraft.revision,beforeDraft.revision);
+  assert.equal(savedDraft.cid,null);
+  assert.equal(await generatedEvents(),1);
+  assert.deepEqual(await (await requestDraft()).json(),savedDraft.document);
+  assert.ok(draftReceipt);
+  assert.equal(publicWrites,draftWrites);
+  assert.equal(await generatedEvents(),1);
+  assert.ok('documentDigest' in draftReceipt.result);
+  assert.ok(!JSON.stringify(draftReceipt).includes(draftInput.briefing.overview));
+  assert.equal((await requestDraft({...draftInput,model:'conflicting replay'})).status,503);
+  assert.deepEqual(await draftRow(),savedDraft);
+  assert.equal(publicWrites,draftWrites);
+  // The missing approved English translation must not enter either Word Map cohort.
+  assert.equal(savedDraft.published_at,null);
+  assert.deepEqual(savedDraft.terms,{});
+  const draftPlans=plan();
+  blockMirror=true;
+  await assert.rejects(publish(draftReceipt,draftPlans),/secondary custody unavailable/);
+  await denied();
+  blockMirror=false;
+  await publish(draftReceipt,draftPlans);
+  assert.deepEqual(await (await requestDraft()).json(),savedDraft.document);
+  assert.equal(publicWrites,draftWrites);
+
+  const draftStamp=(await db.query(`SELECT ${briefingFingerprintSql('i','s.document')} AS fingerprint
+   FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1`,[draftId])).rows[0].fingerprint;
+  const withdrawn=await writer.reviewBriefing(command(),actor,{id:draftId,fingerprint:draftStamp,decision:'reject',
+   note:'Fixture editor withdrew this exact draft.'},authorize,signal);
+  await denied();
+  const late=await requestDraft();
+  assert.equal(late.status,503);
+  assert.ok(!(await late.text()).includes(draftInput.briefing.overview));
+  assert.deepEqual(await draftRow(),savedDraft);
+  assert.equal(await generatedEvents(),1);
+  await publish(withdrawn);
+  assert.equal((await requestDraft()).status,503);
+  assert.deepEqual(await draftRow(),savedDraft);
+  assert.equal(scheduled,0);
+  console.log('Verified authenticated story result, claim and rollback denial, exact private replay, lost acknowledgment, custody failure, and withdrawn result denial.');
 
   // A stale lease may close admission but cannot change the user-visible selection.
   pinCommand=command();

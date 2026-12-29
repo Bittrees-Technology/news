@@ -238,15 +238,25 @@ export function prepareListingStoryRetry(operationId:string,input:{
 
 export function prepareListingDraft(operationId:string,input:{
  id:string;sourceRevision:string;lease:string;briefing:unknown;model:string;release?:boolean;
-}){
+},pendingGenerationOnly=false){
  const draft=structuredClone(input);
  return writer(operationId,'public-briefing-draft',itemIds([draft.id]),draft,async db=>{
   const item=await lockPublicEvidence(db,draft.id,draft.sourceRevision);
   const claim=publicJob('briefing',draft.id,[item.title,item.source_context||item.excerpt],draft.lease);
-  const proof=await db.query(`SELECT 1 FROM public_job_claims
-   WHERE lease=$1 AND task='briefing' AND phase='generation' AND artifact_id=$2 AND content_revision=$3`,
-   [draft.lease,draft.id,claim.contentRevision]);
+  const proof=await db.query(`SELECT 1 FROM public_job_claims c
+   WHERE lease=$1 AND task='briefing' AND phase='generation' AND artifact_id=$2 AND content_revision=$3
+   AND (NOT $4 OR (c.deadline>clock_timestamp() AND NOT EXISTS (
+    SELECT 1 FROM public_job_events e WHERE e.lease=c.lease AND e.event<>'deadline_unreported'
+   )))`,[draft.lease,draft.id,claim.contentRevision,pendingGenerationOnly]);
   if(proof.rowCount!==1)throw Error('Briefing lease has no matching public source claim');
+  if(pendingGenerationOnly){
+   const ready=await db.query(`SELECT 1 FROM story_documents s
+    WHERE s.item_id=$1 AND s.lease=$2 AND s.claimed_at>clock_timestamp()-interval '30 minutes'
+    AND s.document IS NULL AND s.cid IS NULL AND NOT EXISTS (
+     SELECT 1 FROM quality_reviews q WHERE q.task='briefing_semantics' AND q.artifact_id=s.item_id
+    ) FOR UPDATE OF s`,[draft.id,draft.lease]);
+   if(ready.rowCount!==1)throw Error('Briefing generation no longer owns an unreviewed draft');
+  }
   await saveStory(draft,fn=>fn(db));
   await wakeListingTranslations(db,operationId,[draft.id]);
  });
