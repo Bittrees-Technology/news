@@ -9,7 +9,10 @@ import {refreshSemanticIndexInTransaction} from './semantic-index';
 import {briefingSemanticDecisionSchema,reviewBriefingSemantics} from './briefing-semantic-review';
 import {reviewTranslation,translationDecisionSchema} from './translation-review';
 import {qualityReviewSchema,saveQualityReview} from './quality-review';
-import {saveTranslation,translationResultSchema} from './translation';
+import {claimTranslation,saveTranslation,translationClaimJournalLimit,translationResultSchema} from './translation';
+import type {Item} from './model';
+import {prepareListingCollection} from './briefing-listing-writers';
+import {dueListingTranslations,settleListingTranslationWake} from './briefing-listing-translation-producer';
 
 const limit=4096;
 const equal=(a:unknown,b:unknown)=>canonical(a)===canonical(b);
@@ -19,8 +22,12 @@ type Transaction=<T>(fn:(db:PoolClient)=>Promise<T>)=>Promise<T>;
 type Command={operationId:string;expectedEpoch:number;expectedSourceRevision:string};
 type Intent=Command&{intentDigest:string};
 type Authorization=()=>Promise<void>;
+type Due={item_id:string;wake_operation:string};
+const key=(value:string)=>typeof value==='string'&&value.length===64&&/^[a-f0-9]{64}$/.test(value);
+const uuid=(value:string)=>typeof value==='string'&&value.length===36&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+const validTurn=(value:string)=>typeof value==='string'&&/^(?:0|[1-9]\d{0,14})$/.test(value)&&BigInt(value)<999999999999999n&&BigInt(value).toString()===value;
 type State={incarnation:string;epoch:number;source_revision:string};
-type Result={ok:boolean;itemId?:string}|{processed:number|null};
+type Result={ok:boolean;itemId?:string}|{processed:number|null}|{affectedIds:string[]}|{claim:{key:string;lease:string}|null;expired:number}|{settled:number};
 type Receipt={intent:Intent;incarnation:string;epoch:number;sourceRevision:string;result:Result};
 type PendingPolicy=Omit<Awaited<ReturnType<ReadSemanticApprovalCut>>,'status'|'sourceRevision'>;
 type GateStore={
@@ -44,6 +51,9 @@ export const semanticWriterFixtureSchema=`
  CREATE TABLE news_semantic_writer_source (
   singleton boolean PRIMARY KEY CHECK(singleton),incarnation uuid NOT NULL,epoch integer NOT NULL,
   source_revision text NOT NULL CHECK(source_revision ~ '^[0-9a-f]{64}$'),position integer NOT NULL
+ );
+ CREATE TABLE news_semantic_writer_idle_turns (
+  operation_id uuid PRIMARY KEY,prior_turn bigint NOT NULL,resulting_turn bigint NOT NULL
  );
  CREATE TABLE news_semantic_writer_receipts (
   operation_id uuid PRIMARY KEY,epoch integer NOT NULL UNIQUE,receipt jsonb NOT NULL,publisher_plan jsonb,installation jsonb
@@ -90,6 +100,7 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    await db.query("SET LOCAL lock_timeout='2s'; SET LOCAL statement_timeout='5s'");
    const row=await marker(db,true);
    const previous=await stored(db,intent.operationId);
+   if((await db.query('SELECT 1 FROM news_semantic_writer_idle_turns WHERE operation_id=$1',[intent.operationId])).rowCount)throw unavailable();
    if(previous){
     if(!equal(previous.receipt.intent,intent)||!sameEpoch(row,previous.receipt)||
        previous.receipt.incarnation!==closed.incarnation||previous.receipt.epoch!==closed.epoch)throw unavailable();
@@ -114,8 +125,79 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
  }
  // Existing writer implementations participate in exactly the journal transaction.
  function transactionOn(db:PoolClient):Transaction{return fn=>fn(db);}
+ async function currentTurn(db:PoolClient,lock=false){
+  return (await db.query(`SELECT coalesce(data->>'claims','0') AS turn FROM worker_state
+   WHERE id='scheduler-translation'${lock?' FOR UPDATE':''}`)).rows[0]?.turn??'0';
+ }
  return {
   gate,
+  collectPublic(command:Command,items:readonly Item[],expectedIds:readonly string[],authorize:Authorization,signal:AbortSignal){
+   if(!items.length||items.length>128||new Set(items.map(item=>item.id)).size!==items.length)throw unavailable();
+   const prepared=prepareListingCollection(command.operationId,items,expectedIds,true);
+   return execute(command,'public-collection',prepared.mutation,authorize,async db=>{
+    await prepared.apply(db);
+    return {affectedIds:prepared.mutation.affectedIds};
+   },signal);
+  },
+  claimPublicTranslation(command:Command,input:{priorTurn:string;expiredKeys:readonly string[];claimedKey:string|null},
+   authorize:Authorization,signal:AbortSignal){
+   const scope={expiredKeys:[...input.expiredKeys].sort(),claimedKey:input.claimedKey};
+   const keys=scope.claimedKey?[...scope.expiredKeys,scope.claimedKey]:scope.expiredKeys;
+   if(!validTurn(input.priorTurn)||!keys.length||keys.length>translationClaimJournalLimit||
+      new Set(keys).size!==keys.length||keys.some(id=>!key(id)))throw unavailable();
+   const turn=input.priorTurn;
+   return execute(command,'translation-claim-and-expiry',{scope,turn},authorize,async db=>{
+    if(await currentTurn(db,true)!==turn)throw unavailable();
+    for(const id of [...keys].sort())await verifyPublicTranslation(db,id);
+    const claim=await claimTranslation(transactionOn(db),scope);
+    if(await currentTurn(db)!==(BigInt(turn)+1n).toString())throw unavailable();
+    return {claim:claim?{key:claim.key as string,lease:claim.lease as string}:null,expired:scope.expiredKeys.length};
+   },signal);
+  },
+  async idleTranslationTurn(operationId:string,priorTurn:string,authorize:Authorization,signal:AbortSignal){
+   if(!uuid(operationId)||!validTurn(priorTurn))throw unavailable();
+   await authorize();
+   const current=await gate.readControl(signal);
+   return transaction(async db=>{
+    await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    await db.query("SET LOCAL lock_timeout='2s'; SET LOCAL statement_timeout='5s'");
+    const row=await marker(db,true);
+    if(current.value.phase!=='open'||row.incarnation!==current.value.incarnation||row.epoch!==current.value.epoch||
+       row.source_revision!==current.value.sourceRevision||await stored(db,operationId))throw unavailable();
+    const expected=(BigInt(priorTurn)+1n).toString();
+    const previous=(await db.query<{prior:string;result:string}>(`SELECT prior_turn::text AS prior,resulting_turn::text AS result
+     FROM news_semantic_writer_idle_turns WHERE operation_id=$1`,[operationId])).rows[0];
+    if(previous){
+     if(previous.prior!==priorTurn||previous.result!==expected)throw unavailable();
+     return {turn:expected,replayed:true};
+    }
+    const count=(await db.query<{n:number}>(`SELECT count(*)::int AS n FROM
+      (SELECT 1 FROM news_semantic_writer_idle_turns LIMIT $1) capped`,[limit])).rows[0].n;
+    if(count>=limit||await currentTurn(db,true)!==priorTurn)throw unavailable();
+    await authorize();
+    await claimTranslation(transactionOn(db),{expiredKeys:[],claimedKey:null});
+    if(await currentTurn(db)!==expected||(await gate.readControl(signal)).revision!==current.revision)throw unavailable();
+    await db.query('INSERT INTO news_semantic_writer_idle_turns VALUES($1,$2,$3)',[operationId,priorTurn,expected]);
+    return {turn:expected,replayed:false};
+   });
+  },
+  async previewTranslationEnqueue(authorize:Authorization,signal:AbortSignal){
+   await authorize();
+   signal.throwIfAborted();
+   return transaction(async db=>{
+    await db.query("SET LOCAL statement_timeout='5s'");
+    return dueListingTranslations(db);
+   });
+  },
+  enqueueTranslations(command:Command,expected:readonly Due[],authorize:Authorization,signal:AbortSignal){
+   if(!expected.length||expected.length>16||new Set(expected.map(row=>row.item_id)).size!==expected.length||
+      expected.some(row=>!key(row.item_id)||!uuid(row.wake_operation)))throw unavailable();
+   const due=expected.map(({item_id,wake_operation})=>({item_id,wake_operation}));
+   return execute(command,'translation-enqueue',due,authorize,async db=>{
+    await settleListingTranslationWake(db,due);
+    return {settled:due.length};
+   },signal);
+  },
   reviewBriefing(command:Command,actor:string,input:unknown,authorize:Authorization,signal:AbortSignal){
    const decision=briefingSemanticDecisionSchema.parse(input);
    return execute(command,'briefing-approval',{actor,decision},authorize,

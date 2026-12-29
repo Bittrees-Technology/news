@@ -10,14 +10,29 @@ import {semanticWriterScopes} from '../../lib/news-semantic-writer-gate.mjs';
 import {createSemanticWriters,semanticWriterFixtureSchema} from '../../lib/news-semantic-writers';
 import {recordClaim} from '../../lib/job-ledger';
 import {publicJob} from '../../lib/job-contract';
+import type {Item} from '../../lib/model';
 
-export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreignId:string){
+export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreignId:string,enqueueId:string){
  const signal=new AbortController().signal;
  const actor=randomUUID(),incarnation=randomUUID(),origin='a'.repeat(64),policyDigest='b'.repeat(64);
  const doneKey='d'.repeat(64),failedKey='e'.repeat(64),resultKey='f'.repeat(64),lease=randomUUID();
  const payload={title:'Public source report',summary:'The source reported an observation.'};
  const result={language:'en',title:payload.title,summary:payload.summary};
+ await db.query(`INSERT INTO quality_reviews(task,artifact_id,category,note)
+  SELECT 'briefing_semantics',i.id,'briefing_approved',${briefingFingerprintSql('i','s.document')}||':Verified fixture source'
+  FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1`,[enqueueId]);
  await db.query(semanticWriterFixtureSchema);
+ await db.query(`CREATE TABLE news_briefing_translation_origins (
+  translation_key text PRIMARY KEY REFERENCES translations(key),item_id text NOT NULL REFERENCES items(id));
+  CREATE TABLE news_briefing_translation_due (
+   item_id text PRIMARY KEY REFERENCES items(id),wake_operation uuid NOT NULL,
+   queued_at timestamptz NOT NULL DEFAULT now(),state text NOT NULL DEFAULT 'due'
+  );`);
+ const expiredKey='c'.repeat(64);
+ await db.query("INSERT INTO translations(key,payload,status,claimed_at,lease,attempts) VALUES($1,$2,'working',now()-interval '41 minutes',$3,3)",
+  [expiredKey,payload,randomUUID()]);
+ await db.query(`INSERT INTO worker_state(id,data) VALUES('scheduler-translation','{"claims":9}')
+  ON CONFLICT(id) DO UPDATE SET data=excluded.data`);
  await db.query('INSERT INTO news_semantic_writer_source VALUES(true,$1,5,$2,0)',[incarnation,origin]);
  await db.query("UPDATE worker_state SET updated_at=now()-interval '31 seconds' WHERE id='semantic-index'");
  await db.query(`INSERT INTO translations(key,payload,status,result,claimed_at,lease,attempts) VALUES
@@ -25,12 +40,12 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  [doneKey,failedKey,resultKey,payload,result,lease]);
  await recordClaim(db,publicJob('translation',resultKey,payload,lease,0));
  await db.query('CREATE TABLE fixture_writer_translation_origins (key text PRIMARY KEY,item_id text NOT NULL)');
- await db.query('INSERT INTO fixture_writer_translation_origins SELECT unnest($1::text[]),$2',[[doneKey,failedKey,resultKey],foreignId]);
+ await db.query('INSERT INTO fixture_writer_translation_origins SELECT unnest($1::text[]),$2',[[doneKey,failedKey,resultKey,expiredKey],foreignId]);
 
  const signalHead={incarnation,generation:41,epoch:5,policyDigest,status:'withheld',releaseId:null,manifest:null,validThrough:null};
  const locks:Record<string,any>={},fences:Record<string,any>={};
  let control={revision:1,value:{phase:'open',incarnation,epoch:5,sourceRevision:origin,validThrough:Date.now()+60000}};
- let failWrite=false,lostCommit=false,blockMirror=false,publicWrites=0,stagedReads=0,failSecondInstall=false;
+ let failWrite=false,lostCommit=false,blockMirror=false,publicWrites=0,stagedReads=0,failSecondInstall=false,failCollection=false,unreachable=false;
  for(const url of semanticWriterScopes){
   const lane={row:{revision:1,value:{phase:'current',sourceRevision:origin,heads:{[url]:signalHead}}},
    source:null as any};
@@ -62,11 +77,13 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
    const guarded=new Proxy(client,{get(target,key,receiver){
     if(key!=='query')return Reflect.get(target,key,receiver);
     return async (sql:string,params?:any[])=>{
-     if(/^(?:INSERT INTO (?:quality_reviews|news_staff_audit|news_semantic_documents|worker_state)|UPDATE translations|DELETE FROM news_semantic_documents)/.test(sql)){
+     if(/^(?:INSERT INTO (?:items|story_documents|translations|news_briefing_translation_|quality_reviews|news_staff_audit|news_semantic_documents)|UPDATE (?:story_documents|translations)|DELETE FROM news_semantic_documents)/.test(sql.trimStart())||
+        /\bUPDATE translations t SET\b/.test(sql)||(/INSERT INTO worker_state\(id,data,updated_at\)/.test(sql)&&sql.includes("'semantic-index'"))){
       assert.equal(control.value.phase,'closed','Gate must close before the actual public writer statement');
       wrote=true;publicWrites++;
      }
      const answer=await client.query(sql,params);
+     if(failCollection&&sql.trimStart().startsWith('INSERT INTO items'))throw Error('fixture collection rollback');
      if(failWrite&&wrote&&sql.startsWith('INSERT INTO news_staff_audit'))throw Error('fixture PostgreSQL rollback');
      return answer;
     };
@@ -79,7 +96,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
   finally{client.release();}
  }
  const writer=createSemanticWriters({transaction,store:{
-  async read(){return structuredClone(control);},
+  async read(){if(unreachable)throw Error('fixture barrier unavailable');return structuredClone(control);},
   async compareAndSwap({revision,next}){
    if(revision!==control.revision)return false;
    control={revision:revision+1,value:next};return true;
@@ -91,7 +108,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
   return {url,head,epoch:control.value.epoch,barrierIncarnation:incarnation,
    mutationOperationId:(control.value as any).intent.operationId,...lane.source};
  },async verifyPublicTranslation(conn:PoolClient,key:string){
-  const bound=await conn.query('SELECT 1 FROM fixture_writer_translation_origins o JOIN items i ON i.id=o.item_id WHERE o.key=$1 AND i.owner_id IS NULL',[key]);
+  const bound=await conn.query('SELECT 1 FROM items i WHERE i.owner_id IS NULL AND (EXISTS (SELECT 1 FROM fixture_writer_translation_origins o WHERE o.key=$1 AND o.item_id=i.id) OR EXISTS (SELECT 1 FROM news_briefing_translation_origins o WHERE o.translation_key=$1 AND o.item_id=i.id))',[key]);
   if(bound.rowCount!==1)throw Error('fixture is missing public translation authority');
  }});
  const mirrors=['fixture-acer','fixture-offsite'];
@@ -185,10 +202,85 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  const settlement=await writer.settleTranslation(command(),{key:resultKey,lease,language:'en',title:payload.title,
   summary:payload.summary,model:'fixture'},authorize,signal);
  await denied();
- await assert.rejects(writer.publish(settlement,async()=>({...await readPolicy(),policyValidThrough:Date.now()-1}),
+ await assert.rejects(writer.publish(settlement,async()=>({...await readPolicy(),policyValidThrough:1}),
   {plans:plan(),stores,fences,seal,clock:Date.now},signal),/publication source is unavailable/);
  await denied();
  await publish(settlement);
+
+ const item=async(id:string)=>(await db.query<Item>('SELECT * FROM items WHERE id=$1',[id])).rows[0];
+ const revision=async(id:string)=>(await db.query('SELECT xmin::text version FROM items WHERE id=$1',[id])).rows[0]?.version;
+ const provider:Item={...await item(briefingId),id:'8'.repeat(64),url:'https://example.invalid/synthetic-provider',
+  date_basis:'provider_revision',released_at:'2026-12-28T20:00:00Z'};
+
+ const collection=command(),beforeCollection=await revision(briefingId);
+ const batch=[await item(briefingId),await item(enqueueId),provider], ids=batch.map(entry=>entry.id).sort();
+ unreachable=true;
+ await assert.rejects(writer.collectPublic(collection,batch,ids,authorize,signal),/barrier unavailable/);
+ unreachable=false;
+ assert.equal(await revision(briefingId),beforeCollection);
+ failCollection=true;
+ await assert.rejects(writer.collectPublic(collection,batch,ids,authorize,signal),/collection rollback/);
+ failCollection=false;
+ await denied();
+ assert.equal(await revision(briefingId),beforeCollection);
+ assert.equal(await revision(provider.id),undefined);
+ lostCommit=true;
+ await assert.rejects(writer.collectPublic(collection,batch,ids,authorize,signal),/commit response lost/);
+ const collected=await writer.collectPublic(collection,batch,ids,authorize,signal);
+ assert.deepEqual(collected.result,{affectedIds:ids});
+ await denied();
+ const collectionPlans=plan();
+ blockMirror=true;
+ await assert.rejects(publish(collected,collectionPlans),/secondary custody unavailable/);
+ await denied();
+ blockMirror=false;
+ await publish(collected,collectionPlans);
+
+ const sameContent=await item(briefingId),priorRevision=await revision(briefingId);
+ const sameWrite=await writer.collectPublic(command(),[sameContent],[briefingId],authorize,signal);
+ assert.notEqual(await revision(briefingId),priorRevision);
+ const currentContent=await item(briefingId);
+ assert.deepEqual([currentContent.title,currentContent.source_context,currentContent.excerpt],
+  [sameContent.title,sameContent.source_context,sameContent.excerpt]);
+ await denied();await publish(sameWrite);
+ const providerRevision=await revision(provider.id);
+ const noop=await writer.collectPublic(command(),[provider],[],authorize,signal);
+ assert.deepEqual(noop.result,{affectedIds:[]});
+ assert.equal(await revision(provider.id),providerRevision);
+ await publish(noop);
+
+ const due=await writer.previewTranslationEnqueue(authorize,signal);
+ assert.ok(due.some(row=>row.item_id===enqueueId));
+ const enqueued=await writer.enqueueTranslations(command(),due,authorize,signal);
+ const originRow=(await db.query("SELECT translation_key FROM news_briefing_translation_origins WHERE item_id=$1",[enqueueId])).rows[0];
+ assert.ok(originRow?.translation_key);
+ const translationKey=originRow.translation_key;
+ await denied();await publish(enqueued);
+ const turn=async()=>(await db.query("SELECT data->>'claims' turn FROM worker_state WHERE id='scheduler-translation'")).rows[0].turn;
+ assert.equal(await turn(),'9');
+ const beforeIdle=control.revision;
+ await assert.rejects(writer.idleTranslationTurn(randomUUID(),'9',authorize,signal),/expiry affected keys changed/);
+ assert.equal(await turn(),'9');
+ assert.equal(control.revision,beforeIdle);
+
+ const claimCommand=command(),claimInput={priorTurn:'9',expiredKeys:[expiredKey],claimedKey:translationKey};
+ lostCommit=true;
+ await assert.rejects(writer.claimPublicTranslation(claimCommand,claimInput,authorize,signal),/commit response lost/);
+ const claimed=await writer.claimPublicTranslation(claimCommand,claimInput,authorize,signal);
+ assert.deepEqual(claimed.result,{claim:{key:translationKey,
+  lease:(await db.query('SELECT lease FROM translations WHERE key=$1',[translationKey])).rows[0].lease},expired:1});
+ assert.equal(await turn(),'10');
+ assert.equal((await db.query('SELECT status FROM translations WHERE key=$1',[expiredKey])).rows[0].status,'failed');
+ assert.equal((await db.query('SELECT count(*)::int AS n FROM public_job_claims WHERE artifact_id=$1',[translationKey])).rows[0].n,1);
+ await denied();await publish(claimed);
+
+ const priorIdle=control.revision,idleOperation=randomUUID();
+ const idle=await writer.idleTranslationTurn(idleOperation,'10',authorize,signal);
+ assert.deepEqual(idle,{turn:'11',replayed:false});
+ assert.deepEqual(await writer.idleTranslationTurn(idleOperation,'10',authorize,signal),{turn:'11',replayed:true});
+ assert.equal(await turn(),'11');
+ assert.equal(control.revision,priorIdle);
+ console.log('Verified bounded public collection and enqueue, exact expiry and claim, provider/custody holds, and no-write idle replay.');
  assert.ok(publicWrites>=10);
  console.log('Verified actual semantic writer closure, rollback and lost-commit replay, both scopes, partial install, and expiry.');
 }

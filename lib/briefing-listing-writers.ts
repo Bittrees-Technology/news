@@ -118,10 +118,10 @@ export async function prepareListingClaim(db:PoolClient,operationId:string,input
  });
 }
 
-export function prepareListingCollection(operationId:string,items:readonly Item[],expectedIds:readonly string[]){
+export function prepareListingCollection(operationId:string,items:readonly Item[],expectedIds:readonly string[],allowNoop=false){
  const batch=structuredClone([...items]).sort((a,b)=>a.id.localeCompare(b.id));
  const stagedIds=new Set(itemIds(batch.map(item=>item.id)));
- const affectedIds=itemIds(expectedIds);
+ const affectedIds=allowNoop&&!expectedIds.length?[]:itemIds(expectedIds);
  if(batch.some(item=>item.owner_id||item.source_id.startsWith('private:'))||
     affectedIds.some(id=>!stagedIds.has(id)))throw Error('Collection is outside the public briefing listing');
  return writer(operationId,'collection',affectedIds,batch,async db=>{
@@ -130,7 +130,7 @@ export function prepareListingCollection(operationId:string,items:readonly Item[
   // this entire transaction, including successful siblings and queue resets.
   if(result.privateWrite||canonical(result.publicIds.sort())!==canonical(affectedIds))
    throw Error('Collection affected IDs changed before commit');
-  await wakeListingTranslations(db,operationId,affectedIds);
+  if(affectedIds.length)await wakeListingTranslations(db,operationId,affectedIds);
  });
 }
 

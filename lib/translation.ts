@@ -165,11 +165,24 @@ export function enqueuePublicTranslations(db:Pick<import('pg').Pool,'query'>,job
 }
 
 const terminalExpiry="status='working' AND attempts>=3 AND claimed_at<now()-interval '40 minutes'";
+const translationClaimable="(status='pending' OR status='working' AND claimed_at<now()-interval '40 minutes') AND attempts<3 AND available_at<=now()";
+const translationTurn=`INSERT INTO worker_state(id,data) VALUES('scheduler-translation','{"claims":1}') ON CONFLICT(id) DO UPDATE SET data=jsonb_build_object('claims',coalesce((worker_state.data->>'claims')::bigint,0)+1),updated_at=now() RETURNING (data->>'claims')::bigint AS n`;
 export const translationClaimJournalLimit=128;
 export async function claimTranslation(transaction:typeof tx=tx,scope?:{expiredKeys:readonly string[];claimedKey:string|null}) {
  return transaction(async d=>{
   // The dormant path checks the full expiry set before updating it. The
   // production path keeps its original queue/idle-turn behavior.
+  if(scope&&scope.expiredKeys.length===0&&scope.claimedKey===null){
+   // Administrative idle turns cannot write translations, even if a candidate
+   // has arrived since planning. The normal worker continues on its usual CTE.
+   const idle=(await d.query<{expired:boolean;claimable:boolean}>(`SELECT
+    EXISTS(SELECT 1 FROM translations WHERE ${terminalExpiry} LIMIT 1) AS expired,
+    EXISTS(SELECT 1 FROM translations WHERE ${translationClaimable} LIMIT 1) AS claimable`)).rows[0];
+   if(idle.expired)throw Error('Translation expiry affected keys changed before commit');
+   if(idle.claimable)throw Error('Translation claim changed before commit');
+   await d.query(translationTurn);
+   return null;
+  }
   if(scope){
    const expired=(await d.query<{key:string}>(`SELECT key FROM translations WHERE ${terminalExpiry}
     ORDER BY key LIMIT $1 FOR UPDATE`,[translationClaimJournalLimit+1])).rows.map(row=>row.key);
@@ -177,8 +190,8 @@ export async function claimTranslation(transaction:typeof tx=tx,scope?:{expiredK
     throw Error('Translation expiry affected keys changed before commit');
    if(expired.length)await d.query("UPDATE translations SET status='failed' WHERE key=ANY($1::text[])",[expired]);
   }else await d.query(`UPDATE translations SET status='failed' WHERE ${terminalExpiry}`);
-  const r = await d.query(`WITH turn AS (INSERT INTO worker_state(id,data) VALUES('scheduler-translation','{"claims":1}') ON CONFLICT(id) DO UPDATE SET data=jsonb_build_object('claims',coalesce((worker_state.data->>'claims')::bigint,0)+1),updated_at=now() RETURNING (data->>'claims')::bigint AS n), candidate AS (
-    SELECT key,${queueScoreSql("translation")} AS dispatch_priority FROM translations WHERE (status='pending' OR status='working' AND claimed_at<now()-interval '40 minutes') AND attempts<3 AND available_at<=now() ORDER BY CASE WHEN (SELECT n%10=0 FROM turn) THEN created_at END ASC NULLS LAST,(coalesce(item_published_at,created_at)>=now()-interval '24 hours') DESC,dispatch_priority DESC,created_at DESC,key FOR UPDATE SKIP LOCKED LIMIT 1
+  const r = await d.query(`WITH turn AS (${translationTurn}), candidate AS (
+    SELECT key,${queueScoreSql("translation")} AS dispatch_priority FROM translations WHERE ${translationClaimable} ORDER BY CASE WHEN (SELECT n%10=0 FROM turn) THEN created_at END ASC NULLS LAST,(coalesce(item_published_at,created_at)>=now()-interval '24 hours') DESC,dispatch_priority DESC,created_at DESC,key FOR UPDATE SKIP LOCKED LIMIT 1
   ) UPDATE translations t SET status='working',claimed_at=now(),lease=gen_random_uuid(),attempts=attempts+1 FROM candidate c WHERE t.key=c.key RETURNING t.key,t.lease,t.payload,c.dispatch_priority AS priority,t.created_at`);
   const row=r.rows[0];
   if(scope&&(row?.key??null)!==scope.claimedKey)throw Error('Translation claim changed before commit');
