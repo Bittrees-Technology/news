@@ -18,13 +18,15 @@ const sample:Item[]=Array.from({length:72},(_,n)=>({
  excerpt:'The original reporting described a decision and attributed the details to the local public office. '.repeat(11)+'\nSecond line with \\slashes and "quotes".',
  published_at:'2026-12-29T12:00:00Z',summary_kind:'excerpt',
 }));
-let queryText='',parameters:unknown[]|undefined;
+type CapturedQuery={sql:string;params?:unknown[]};
+let captured:CapturedQuery|undefined;
+let payloads=new Map<string,unknown>();
 let meter={queries:0,outbound:0,inbound:0};
 const tap={async query(sql:string,params?:unknown[]){
   const written=socket.bytesWritten,read=socket.bytesRead;
   const result=await client.query(sql,params);
-  queryText=sql;
-  parameters=params;
+  captured={sql,params};
+  payloads=new Map(result.rows.map(row=>[row.key,row.payload]));
   meter.queries++;
   meter.outbound+=socket.bytesRead-read;
   meter.inbound+=socket.bytesWritten-written;
@@ -33,18 +35,81 @@ const tap={async query(sql:string,params?:unknown[]){
 
 async function measure(candidate:boolean,items:Item[]){
  meter={queries:0,outbound:0,inbound:0};
+ captured=undefined;
+ payloads=new Map();
  const values=candidate?await readerTranslationStatus(items,tap):await translationStatus(items.map(translationKey),tap);
- return {values:new Map(values.map(row=>[row.key,row])),...meter};
+ return {values:new Map(values.map(row=>[row.key,row])),captured,payloads,...meter};
 }
 
-async function planningSample(){
- const rows=[];
- for(let n=0;n<5;n++){
-  const result=await client.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) '+queryText,parameters);
-  const plan=result.rows[0]['QUERY PLAN'][0];
-  rows.push(plan['Execution Time'] as number);
+async function comparePlans(before:CapturedQuery|undefined,after:CapturedQuery|undefined){
+ assert.ok(before&&after);
+ const samples=[[],[]] as number[][];
+ for(let n=0;n<11;n++){
+  for(const slot of n%2?[1,0]:[0,1]){
+   const query=slot===0?before:after;
+   const result=await client.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) '+query.sql,query.params);
+   const plan=result.rows[0]['QUERY PLAN'][0];
+   samples[slot].push(plan['Execution Time'] as number);
+  }
  }
- return rows.sort((a,b)=>a-b)[2];
+ const [baseline,candidate]=samples.map(times=>times.sort((a,b)=>a-b)[5]);
+ return {before:baseline,after:candidate,samplesPerVariant:11};
+}
+
+async function checkLegacyPayloads(){
+ const en={language:'en',model:'fixture'};
+ const source={title:'Verified English report',summary:'The report was published this morning.'};
+ const portuguese={title:'Notícias de Portugal',summary:'O governo anunciou que os trabalhadores não vão receber mais após a decisão.'};
+ const approved='translation_approved',rejected='translation_rejected';
+ type Example={result:unknown;payload?:unknown;sqlNullResult?:boolean;status?:string;category?:string;note?:string;keep:boolean;expected?:string};
+ const examples:Example[]=[
+  {result:null,sqlNullResult:true,keep:false,expected:'done'},
+  {result:null,keep:false,expected:'done'},
+  {result:null,category:approved,keep:true,expected:'done'},
+  {result:false,keep:false,expected:'done'},
+  {result:0,keep:false,expected:'done'},
+  {result:'',keep:false,expected:'done'},
+  {result:'en',category:approved,keep:true,expected:'done'},
+  {result:9,category:approved,keep:true,expected:'done'},
+  {result:['en'],category:approved,keep:true,expected:'done'},
+  {result:{language:['en']},category:approved,keep:true,expected:'done'},
+  {result:{language:{value:'en'}},category:approved,keep:true,expected:'done'},
+  {result:{language:null},category:approved,keep:true,expected:'done'},
+  {result:{language:'EN'},category:approved,keep:true,expected:'done'},
+  {result:en,keep:true,expected:'done'},
+  {result:en,category:rejected,keep:false,expected:'review'},
+  {result:en,payload:portuguese,keep:true,expected:'review'},
+  {result:en,payload:null,keep:true,expected:'review'},
+  {result:en,payload:{title:123,summary:'text'},keep:true,expected:'review'},
+  {result:{language:'pt'},category:approved,note:'',keep:false,expected:'review'},
+  {result:{language:'pt'},category:approved,note:'  \t',keep:true,expected:'review'},
+  {result:{language:'pt'},category:approved,note:'{"broken":',keep:true,expected:'review'},
+  {result:{language:'pt'},category:'TRANSLATION_APPROVED',keep:false,expected:'review'},
+  {result:{language:'pt'},category:'translation_approved ',keep:false,expected:'review'},
+  {result:en,category:rejected,status:'Done',keep:false,expected:'Done'},
+ ];
+ const items=[];
+ const expectedPayloads=new Map<string,unknown>();
+ for(const [n,example] of examples.entries()){
+  const item={...sample[0],id:(200+n).toString(16).padStart(64,'0'),title:source.title,excerpt:source.summary};
+  items.push(item);
+  const key=translationKey(item),payload=example.payload===undefined?source:example.payload;
+  const note=example.note??JSON.stringify({fingerprint:translationFingerprint(key,payload,example.result)});
+  await client.query('INSERT INTO translations VALUES($1,$2,$3::jsonb,$4::jsonb)',[
+   key,example.status??'done',JSON.stringify(payload),example.sqlNullResult?null:JSON.stringify(example.result),
+  ]);
+  if(example.category)await client.query("INSERT INTO quality_reviews VALUES('translation',$1,$2,$3)",[key,example.category,note]);
+  expectedPayloads.set(key,example.keep?payload:null);
+ }
+ const duplicated=[...items,items[0],{...items[0],id:'f'.repeat(64)}];
+ const normal=await measure(false,duplicated),projected=await measure(true,duplicated);
+ assert.deepEqual(projected.values,normal.values);
+ assert.deepEqual(projected.payloads,expectedPayloads);
+ assert.equal(projected.values.size,examples.length);
+ for(const [n,example] of examples.entries()){
+  assert.equal(projected.values.get(translationKey(items[n]))?.status,example.expected);
+ }
+ return examples.length;
 }
 
 try{
@@ -67,11 +132,16 @@ try{
   if(category)await client.query("INSERT INTO quality_reviews VALUES('translation',$1,$2,$3)",[key,category,note]);
   stored.set(key,payload);
  }
- await client.query('ANALYZE translations; ANALYZE quality_reviews');
+ await client.query(`INSERT INTO translations
+   SELECT 'unrelated-'||n,'pending','{"title":"Another report","summary":"Work outside the read cohort"}',NULL
+   FROM generate_series(1,12000) n;
+  INSERT INTO quality_reviews
+   SELECT 'translation','unrelated-'||n,'translation_rejected','synthetic background row'
+   FROM generate_series(1,12000,3) n;
+  ANALYZE translations; ANALYZE quality_reviews`);
  const original=await measure(false,sample);
- const beforeMs=await planningSample();
  const proposed=await measure(true,sample);
- const afterMs=await planningSample();
+ const mixedTiming=await comparePlans(original.captured,proposed.captured);
  assert.deepEqual(proposed.values,original.values);
  assert.equal(proposed.values.get(translationKey(sample[69]))?.status,'done');
  assert.equal(proposed.values.get(translationKey(sample[70]))?.status,'done');
@@ -95,8 +165,23 @@ try{
  await client.query('UPDATE translations SET payload=$2 WHERE key=$1',[approvable,stored.get(approvable)]);
  assert.equal((await measure(true,[sample[0]])).values.get(approvable)?.status,'done');
  assert.equal((await measure(true,[])).queries,0);
+ const edgeCases=await checkLegacyPayloads();
+ for(const item of sample.slice(0,64)){
+  const key=translationKey(item);
+  await client.query("UPDATE translations SET status='done',result=$2 WHERE key=$1",[key,translated]);
+  const note=JSON.stringify({fingerprint:translationFingerprint(key,stored.get(key),translated)});
+  await client.query(`INSERT INTO quality_reviews VALUES('translation',$1,'translation_approved',$2)
+   ON CONFLICT(task,artifact_id) DO UPDATE SET category=excluded.category,note=excluded.note`,[key,note]);
+ }
+ const heavyBefore=await measure(false,sample),heavyAfter=await measure(true,sample);
+ assert.deepEqual(heavyAfter.values,heavyBefore.values);
+ const approvedCount=[...heavyAfter.values.values()].filter(row=>row.status==='done'&&row.result).length;
+ assert.equal(approvedCount,67);
+ const heavyTiming=await comparePlans(heavyBefore.captured,heavyAfter.captured);
  const bytes=({queries,outbound,inbound}:{queries:number;outbound:number;inbound:number})=>({queries,outbound,inbound});
- console.log(JSON.stringify({fixture:'public feed translation statements',mixed:{before:bytes(original),after:bytes(proposed)},
-  approved:{before:bytes(narrowBefore),after:bytes(narrowAfter)},warmMedianExecutionMs:{before:beforeMs,after:afterMs},
-  exactParity:true,revocationAndLegacy:true}));
+ console.log(JSON.stringify({fixture:'public feed translation statements',backgroundRows:12000,
+  mixed:{before:bytes(original),after:bytes(proposed),warmMedianExecutionMs:mixedTiming},
+  approvedOnly:{before:bytes(narrowBefore),after:bytes(narrowAfter)},
+  approvedHeavy:{approvedCount,before:bytes(heavyBefore),after:bytes(heavyAfter),warmMedianExecutionMs:heavyTiming},
+  edgeCases,exactParity:true,revocationAndLegacy:true}));
 }finally{client.release(true);await db.end();}
