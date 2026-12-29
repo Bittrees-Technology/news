@@ -18,6 +18,9 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  const doneKey='d'.repeat(64),failedKey='e'.repeat(64),resultKey='f'.repeat(64),lease=randomUUID();
  const payload={title:'Public source report',summary:'The source reported an observation.'};
  const result={language:'en',title:payload.title,summary:payload.summary};
+ await db.query(`INSERT INTO quality_reviews(task,artifact_id,category,note)
+  SELECT 'briefing_semantics',i.id,'briefing_approved',${briefingFingerprintSql('i','s.document')}||':Verified fixture source'
+  FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1`,[enqueueId]);
  await db.query(semanticWriterFixtureSchema);
  await db.query(`CREATE TABLE news_briefing_translation_origins (
   translation_key text PRIMARY KEY REFERENCES translations(key),item_id text NOT NULL REFERENCES items(id));
