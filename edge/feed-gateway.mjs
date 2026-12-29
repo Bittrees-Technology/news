@@ -1,11 +1,13 @@
 import { createFeedSourcePublicationScope, createPublicationObserver, publicationRoute } from '../lib/news-publication-authority.mjs';
 import { createFeedHistoryResponse } from '../lib/news-publication-history.mjs';
-import { selectSemanticArchiveRequest, semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
-import { createFeedRssHandler, createFeedSemanticArchiveHandler, createFeedWireHandler, denyFeedRequest, feedNoStoreHeaders, feedUrls, hasNonPublicFeedHeaders, readApprovedFeedBytes, unavailableFeedRequest } from './feed-wire.mjs';
+import { selectSemanticArchiveRequest, semanticArchiveUrl, semanticRecentUrl } from '../lib/news-semantic-archive-scope.mjs';
+import { readRecentSemanticEnrollment, selectFeedSemanticRoute } from '../lib/feed-semantic-origin.mjs';
+import { createFeedRssHandler, createFeedSemanticArchiveHandler, createFeedSemanticRecentHandler, createFeedWireHandler, denyFeedRequest, feedNoStoreHeaders, feedUrls, hasNonPublicFeedHeaders, readApprovedFeedBytes, unavailableFeedRequest } from './feed-wire.mjs';
 
 export const feedPayloadCacheName = 'bittrees-feed-payload-v1';
 const artifactHandlers = {
   wire: createFeedWireHandler, rss: createFeedRssHandler, 'semantic-archive-overview': createFeedSemanticArchiveHandler,
+  'semantic-recent-overview': createFeedSemanticRecentHandler,
 };
 
 function bindHistoryResponse(authority, mirrors) {
@@ -39,7 +41,7 @@ function bindFeedReader({ authority = {}, mirrors, cacheStorage, recordFirstServ
     async match(key) { return (await cacheStorage.open(feedPayloadCacheName)).match(key); },
     async put(key, value) { await (await cacheStorage.open(feedPayloadCacheName)).put(key, value); },
   };
-  return function reader(url, variant) {
+  return function reader(url, variant, confirmEnrollment) {
     const binding = { url, publicKeySpki, mirrors: mirrorIds, clock, readCurrent, readFence, readManifest, feedSourceScope };
     if (variant === 'history') return bindHistoryResponse(binding, stores);
     let observer;
@@ -47,7 +49,7 @@ function bindFeedReader({ authority = {}, mirrors, cacheStorage, recordFirstServ
       observer ??= createPublicationObserver(binding);
       return (await observer)(request);
     };
-    return artifactHandlers[variant]({ observe, mirrors: stores, cache, recordFirstServe, shouldRetryFirstServe, clock, pendingReceipts }, url);
+    return artifactHandlers[variant]({ observe, mirrors: stores, cache, recordFirstServe, shouldRetryFirstServe, clock, pendingReceipts, confirmEnrollment }, url);
   };
 }
 
@@ -63,13 +65,18 @@ export function createFeedGateway(dependencies) {
   return bindFeedGateway(dependencies);
 }
 
-function bindFeedGateway(dependencies, feedSourceScope, semanticArchiveEnabled = false) {
+function bindFeedGateway(dependencies, feedSourceScope, semanticArchiveEnabled = false, readRecentOverview) {
   const reader = bindFeedReader(dependencies, feedSourceScope);
   const routes = new Map([
     [feedUrls.wire, reader(feedUrls.wire, 'wire')],
     [feedUrls.rss, reader(feedUrls.rss, 'rss')],
   ]);
   if (semanticArchiveEnabled) routes.set(semanticArchiveUrl, bindSemanticArchiveResponse(dependencies));
+  if (readRecentOverview !== undefined) {
+    const readSemantic = bindFeedReader({ ...dependencies, recordFirstServe: undefined });
+    routes.set(semanticRecentUrl, readSemantic(semanticRecentUrl, 'semantic-recent-overview',
+      signal => readRecentSemanticEnrollment(readRecentOverview, signal)));
+  }
   return async function dispatch(request, context) {
     let handler = routes.get(request.url);
     if (!handler) {
@@ -164,15 +171,21 @@ export function createFeedIngressGateway(options) {
 }
 
 // Dormant entry for a route owner who has installed both sides of the source scope.
-export function createFeedSourceIngressGateway({ sourcePublications, originHostnames, semanticArchiveEnabled = false, ...dependencies }) {
+export function createFeedSourceIngressGateway({
+  sourcePublications, originHostnames, semanticArchiveEnabled = false, readRecentOverview, ...dependencies
+}) {
+  if (!semanticArchiveEnabled && readRecentOverview !== undefined) {
+    throw new TypeError('Recent enrollment requires protected semantic ingress');
+  }
   const scope = createFeedSourcePublicationScope(sourcePublications);
   const historyEnabled = (sourcePublications.registeredHistoryUrls?.length ?? 0) > 0;
-  return bindFeedIngress({ dispatch: bindFeedGateway(dependencies, scope, semanticArchiveEnabled), originHostnames },
-    scope, { historyEnabled, semanticArchiveEnabled });
+  return bindFeedIngress({
+    dispatch: bindFeedGateway(dependencies, scope, semanticArchiveEnabled, readRecentOverview), originHostnames,
+  }, scope, { historyEnabled, semanticArchiveEnabled, readRecentOverview });
 }
 
 function bindFeedIngress({ dispatch, originHostnames = [] } = {}, feedSourceScope,
-  { historyEnabled = false, semanticArchiveEnabled = false } = {}) {
+  { historyEnabled = false, semanticArchiveEnabled = false, readRecentOverview } = {}) {
   const origins = new Set(originHostnames.map(host => host.toLowerCase().replace(/\.+$/, '')));
   const publicationPaths = [artifactPath];
   if (historyEnabled) publicationPaths.push(historyPath);
@@ -199,7 +212,10 @@ function bindFeedIngress({ dispatch, originHostnames = [] } = {}, feedSourceScop
       // separately authenticated legacy origin. A selected publication never may.
       if (selected.kind === 'unregistered' && facts.targetsProtectedOrigin === false) return null;
     }
-    const semantic = semanticArchiveEnabled ? selectSemanticArchiveRequest(facts.originalUrl) : null;
+    if (semanticArchiveEnabled && semanticPath.test(original.url.pathname) && !classified) return unavailableFeedRequest();
+    const semantic = semanticArchiveEnabled
+      ? await selectFeedSemanticRoute(facts.originalUrl, readRecentOverview, request.signal) : null;
+    if (semantic?.kind === 'deny') return semantic.status === 503 ? unavailableFeedRequest() : denyFeedRequest();
     if (semantic?.kind === 'legacy') {
       if (!classified) return unavailableFeedRequest();
       return facts.targetsProtectedOrigin === false ? null : denyFeedRequest();

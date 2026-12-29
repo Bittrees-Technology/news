@@ -10,7 +10,7 @@ import { createPublicationObserver, describeFile, publicationRoute } from '../li
 import { createFeedArtifactOriginGate, createFeedHistoryOriginGate, createFeedSemanticOriginGate, feedArtifactOriginParams, feedHistoryOriginParams, feedSemanticOriginParams } from '../lib/feed-semantic-origin.mjs';
 import { denyFeedRequest, feedNoStoreHeaders } from '../edge/feed-wire.mjs';
 import { parseBriefingCursor } from '../lib/briefing-cursor.ts';
-import { semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
+import { semanticArchiveUrl, semanticRecentUrl } from '../lib/news-semantic-archive-scope.mjs';
 
 const external = 'https://feed.bittrees.org/semantic.json';
 const target = 'https://origin.fixture.invalid/watch-wire/semantic.json';
@@ -185,6 +185,56 @@ test('the actual legacy map resumes only verified pair cursor reads and bounds p
   assert.equal(verifiedSignal?.aborted, true);
   assert.deepEqual(delayed.calls, []);
   await delayed.drain();
+});
+
+test('armed semantic origin keeps enrolled and withdrawn recent aliases outside legacy', async () => {
+  const proofs = new WeakMap();
+  let enrollment = 'enrolled';
+  let reads = 0;
+  let offline = false;
+  const readRecentOverview = async signal => {
+    reads++;
+    signal.throwIfAborted();
+    if (offline) throw Error('Enrollment lookup failed');
+    return enrollment;
+  };
+  assert.throws(() => createFeedSemanticOriginGate({readRecentOverview}));
+  const route=setup(createFeedSemanticOriginGate({
+    enabled:true,target,verify:async request=>proofs.get(request)??null,clock:()=>now,readRecentOverview,
+  }), {parseBriefingCursor});
+  const issue = (original, withProof=true) => {
+    const request=new Request(originRequest,{headers:fixtureHeaders});
+    if (withProof) proofs.set(request,{originalUrl:original,targetUrl:request.url,method:request.method,expiresAt:now+50});
+    return route.get(request);
+  };
+  const recentAlias=external+'?window=72h&window=all&%76iew=%6Dap&view=vocabulary';
+  await denied(await issue(semanticRecentUrl,false));
+  assert.equal(reads,0);
+  await denied(await issue(recentAlias));
+  enrollment='withheld';
+  await denied(await issue(semanticRecentUrl));
+  enrollment='unmanaged';
+  const restored=await issue(recentAlias);
+  assert.equal(restored.status,503);
+  assert.equal(restored.headers.get('etag'),null);
+  assert.equal(restored.headers.get('cloudflare-cdn-cache-control'),'no-store');
+  assert.equal(await restored.text(),'');
+  enrollment='enrolled';
+  offline=true;
+  assert.equal((await issue(recentAlias)).status,503);
+  assert.equal(reads,4);
+  assert.deepEqual(route.calls,[]);
+  await denied(await issue(external+'?view=map&window=all&window=72h'));
+  const filtered=await issue(external+'?view=map&window=72h&source=port-test&source=');
+  assert.equal(filtered.status,200);
+  assert.equal((await filtered.json()).window,'72h');
+  const cursor='2026-12-27T11:00:00.123456Z~'+'a'.repeat(64);
+  const evidence=await issue(external+'?term=docks&related=freight&window=72h&before='+encodeURIComponent(cursor));
+  assert.equal(evidence.status,200);
+  assert.deepEqual(route.calls,[['coverage','port-test','72h'],
+    ['map',null,'','docks','freight','',cursor,true,false,'72h']]);
+  assert.equal(reads,4,'The recent enrollment lookup is limited to the exact unfiltered overview class');
+  await route.drain();
 });
 
 test('admitted legacy uses only the proven original query and retains first-value semantics', async () => {

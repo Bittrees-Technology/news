@@ -29,6 +29,7 @@ export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}
       path==='history.json'?await feedHistoryOriginParams(req):null;
     if(publicOrigin&&'status' in publicOrigin)return new Response(null,{status:publicOrigin.status,headers:feedNoStoreHeaders});
     const params=path==='semantic.json'?await feedSemanticOriginParams(req):publicOrigin?.params;
+    if(params instanceof Response)return params;
     if(!params)return denyFeedRequest();
     const sourceId=params.get('source');
     if(sourceId!==null&&!allSources.some(s=>s.id===sourceId))return new Response('Unknown source',{

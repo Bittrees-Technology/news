@@ -1,9 +1,10 @@
-import { semanticArchiveUrl } from '../lib/news-semantic-archive-scope.mjs';
+import { semanticArchiveUrl, semanticRecentUrl } from '../lib/news-semantic-archive-scope.mjs';
 
 export const feedUrls = Object.freeze({ wire: 'https://feed.bittrees.org/wire.json', rss: 'https://feed.bittrees.org/rss.xml' });
 const wire = { url: feedUrls.wire, variant: 'wire', contentType: 'application/json; charset=utf-8' };
 const rss = { url: feedUrls.rss, variant: 'rss', contentType: 'application/rss+xml; charset=utf-8' };
-const semantic = { url: semanticArchiveUrl, variant: 'semantic-archive-overview', contentType: 'application/json; charset=utf-8' };
+const semantic = { url: semanticArchiveUrl, variant: 'semantic-archive-overview', contentType: 'application/json; charset=utf-8', semanticOverview: true };
+const recent = { ...semantic, url: semanticRecentUrl, variant: 'semantic-recent-overview' };
 export const maximumFeedFileBytes = 60_000;
 const deadlineMs = 2_500;
 const mirrorDeadlineMs = 600;
@@ -146,7 +147,7 @@ export function hasFeedManifest(value) {
 
 function currentPublication(value, nonce, now, mirrorIds, representation) {
   if (!isFreshFeedDecision(value, representation.url, nonce, now)) return null;
-  const semanticOverview = representation === semantic;
+  const { semanticOverview } = representation;
   if (isWithheldFeedDecision(value) && value.artifact === null) {
     return semanticOverview && value.validThrough !== null ? null : { status: 'withheld' };
   }
@@ -177,7 +178,7 @@ function currentPublication(value, nonce, now, mirrorIds, representation) {
 // shouldRetryFirstServe is opt-in. The source-owned sink must be durable and
 // replay-safe on operationId before classifying a failed delivery as retryable.
 // Bind cache to a dedicated, named Cache that cannot answer the public URL directly.
-function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, shouldRetryFirstServe, clock = Date.now, pendingReceipts = new Set() }, representation) {
+function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, shouldRetryFirstServe, clock = Date.now, pendingReceipts = new Set(), confirmEnrollment }, representation) {
   const approvedMirrors = new Map(mirrors);
   let flight;
 
@@ -204,7 +205,7 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
 
     const bytes = await readApprovedFeedBytes(approvedMirrors, available, identity, signal);
     if (!bytes) return null;
-    if (representation === semantic) return { bytes, fillKey: key };
+    if (representation.semanticOverview) return { bytes, fillKey: key };
     await cacheBytes(key, bytes, signal);
     return { bytes };
   }
@@ -264,13 +265,18 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
       if (!before) return unavailable();
       const loaded = await bytesFor(before, signal, context);
       const etag = '"' + await digest(encoder.encode(JSON.stringify(before.identity))) + '"';
+      if (confirmEnrollment) {
+        const enrollment = await confirmEnrollment(signal);
+        if (enrollment === 'withheld') return denyFeedRequest();
+        if (enrollment !== 'enrolled') return unavailable();
+      }
       const after = await current(signal);
       if (after?.status === 'withheld') return denyFeedRequest();
       if (!loaded || !after || JSON.stringify(after.identity) !== JSON.stringify(before.identity)) return unavailable();
 
       const headers = { ...noStore, 'Cache-Control': 'private, no-cache, must-revalidate, no-transform',
         'Content-Type': representation.contentType, ETag: etag };
-      if (representation !== semantic) headers['Content-Language'] = 'en';
+      if (!representation.semanticOverview) headers['Content-Language'] = 'en';
       const validators = request.headers.get('If-None-Match') ?? '';
       const matches = validators.length <= 1_024 && validators.split(',').some(value => {
         const tag = value.trim().replace(/^W\//, '');
@@ -278,7 +284,7 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
       });
       const servedAt = clock();
       if (signal.aborted || !Number.isSafeInteger(servedAt) || servedAt >= after.expiresAt ||
-          (representation === semantic && servedAt >= after.identity.validThrough)) return unavailable();
+          (representation.semanticOverview && servedAt >= after.identity.validThrough)) return unavailable();
       // A stale or withdrawn semantic read must never fill the cache. Concurrent
       // callers sharing the same cold result schedule at most one approved fill.
       if (loaded.fillKey && !loaded.cacheFill) {
@@ -306,4 +312,11 @@ export function createFeedRssHandler(dependencies, url = rss.url) {
 
 export function createFeedSemanticArchiveHandler(dependencies) {
   return createFeedArtifactHandler(dependencies, semantic);
+}
+
+export function createFeedSemanticRecentHandler(dependencies) {
+  if (typeof dependencies.confirmEnrollment !== 'function') {
+    throw new TypeError('Recent semantic reader requires enrollment confirmation');
+  }
+  return createFeedArtifactHandler(dependencies, recent);
 }
