@@ -80,7 +80,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  }
  const writer=createSemanticWriters({transaction,store:{
   async read(){return structuredClone(control);},
-  async compareAndSwap({revision,next}:{revision:number;next:typeof control.value}){
+  async compareAndSwap({revision,next}){
    if(revision!==control.revision)return false;
    control={revision:revision+1,value:next};return true;
   },

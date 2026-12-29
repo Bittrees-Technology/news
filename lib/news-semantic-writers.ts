@@ -23,6 +23,21 @@ type State={incarnation:string;epoch:number;source_revision:string};
 type Result={ok:boolean;itemId?:string}|{processed:number|null};
 type Receipt={intent:Intent;incarnation:string;epoch:number;sourceRevision:string;result:Result};
 type PendingPolicy=Omit<Awaited<ReturnType<ReadSemanticApprovalCut>>,'status'|'sourceRevision'>;
+type GateStore={
+ read(signal:AbortSignal):Promise<{revision:number|string;value:unknown}|null>;
+ compareAndSwap(input:{revision:number|string;next:any;signal:AbortSignal}):Promise<boolean>;
+};
+type ScopedPlan={operationId:string;incarnation:string;generation:number;epoch:number;releaseId:string;
+ expectedGeneration:number;expectedSourceRevision:string;expectedPreviousReleaseId:string|null};
+type Publisher={
+ plans:Record<string,ScopedPlan>;
+ seal(domain:string,value:unknown):Uint8Array|Promise<Uint8Array>;
+ stores:{id:string;stage(files:{cid:string;body:Uint8Array}[],attempt:unknown):Promise<{
+   read(cid:string,maximumBytes:number):Promise<Uint8Array>;
+ }> }[];
+ fences:Record<string,{begin(plan:unknown,signal:AbortSignal):Promise<string>;reconcile(operationId:string,signal:AbortSignal):Promise<string>}>;
+ clock?:()=>number;
+};
 
 // Disposable only. There is deliberately no startup migration or production binding.
 export const semanticWriterFixtureSchema=`
@@ -35,8 +50,8 @@ export const semanticWriterFixtureSchema=`
  );`;
 
 export function createSemanticWriters({transaction,store,readScopedInstall,verifyPublicTranslation}:{
- transaction:Transaction;store:Parameters<typeof createSemanticWriterGate>[0]['store'];
- readScopedInstall:Parameters<typeof createSemanticWriterGate>[0]['readScopedInstall'];
+ transaction:Transaction;store:GateStore;
+ readScopedInstall:(url:string,signal:AbortSignal)=>Promise<unknown>;
  verifyPublicTranslation:(db:PoolClient,key:string)=>Promise<void>;
 }){
  async function marker(db:Pick<PoolClient,'query'>,lock=false){
@@ -135,7 +150,7 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    return execute(command,'semantic-index',scope??null,authorize,async db=>({processed:await refreshSemanticIndexInTransaction(db,scope)}),signal);
   },
   async publish(receipt:Receipt,readPolicy:(db:Pick<PoolClient,'query'>)=>Promise<PendingPolicy>,
-   publisher:Omit<Parameters<typeof publishSemanticOverviewPair>[1],'assertCurrent'>,signal:AbortSignal){
+   publisher:Publisher,signal:AbortSignal){
    const {intent}=receipt;
    const control=(await gate.readControl(signal)).value;
    if(control.phase==='open'&&control.lastOperationId===intent.operationId){
