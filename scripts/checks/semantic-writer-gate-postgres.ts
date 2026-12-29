@@ -315,7 +315,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
    draftReceipt=result.receipt;
    return result.document;
   }});
- const requestDraft=(input=draftInput,authorized=true)=>route(new Request('https://news.bittrees.org/api/editor/story/result',{
+ const requestDraft=(input:unknown=draftInput,authorized=true)=>route(new Request('https://news.bittrees.org/api/editor/story/result',{
   method:'POST',headers:{'Content-Type':'application/json',...(authorized&&{Authorization:'Bearer fixture-story-pin-editor-secret'})},
   body:JSON.stringify(input),
  }));
