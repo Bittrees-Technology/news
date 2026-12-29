@@ -6,6 +6,7 @@ import {createServer} from 'node:net';
 import {setTimeout as delay} from 'node:timers/promises';
 import {Pool} from 'pg';
 import {schema} from '../../lib/db';
+import type {Item} from '../../lib/model';
 import {briefingFingerprintSql,firstDraftPolicy,reviewBriefingSemantics} from '../../lib/briefing-semantic-review';
 import {translationFingerprint} from '../../lib/translation-review';
 import {translationKey} from '../../lib/translation';
@@ -140,7 +141,7 @@ try{
  await reader(pt,false);
  const payload={title:pt.title,summary:pt.excerpt},translated={language:'pt',title:pt.label,
   summary:'The government announced a new measure.',model:'fixture'};
- const key=translationKey(pt);
+ const key=translationKey((await pool.query<Item>('SELECT * FROM items WHERE id=$1',[pt.id])).rows[0]);
  await pool.query("INSERT INTO translations(key,payload,result,status,completed_at) VALUES($1,$2,$3,'done',now())",
   [key,payload,translated]);
  await reader(pt,false);
