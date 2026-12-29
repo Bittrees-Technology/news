@@ -30,6 +30,15 @@ jobs:
         run: npx tsx scripts/checks/completed-publication.ts
         env:
           DATABASE_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
+      - name: Homepage edition outbound bytes and payload parity
+        timeout-minutes: 2
+        run: |
+          if ! git cat-file -e '3d331ba6d1026990444ddeabb390821b4dffa2ce:lib/public-home.ts'; then
+            git fetch --no-tags --depth=1 origin '3d331ba6d1026990444ddeabb390821b4dffa2ce'
+          fi
+          npx tsx scripts/checks/home-edition-projection.mjs
+        env:
+          NEWS_HOME_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
       - name: Signed daily brief receipts and account delivery history
         run: npx tsx scripts/checks/delivery-webhook.ts
         env:
