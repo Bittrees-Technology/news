@@ -67,10 +67,19 @@ export async function refreshSemanticIndex(ids?:string[]){
        excluded.translation_revision,excluded.format,excluded.published_at,excluded.source_id,excluded.publisher,
        excluded.family,excluded.origin,excluded.copy_key,excluded.title,excluded.url,excluded.terms)`,[JSON.stringify(records),semanticFormat]);
   }
-  if(!ids)await db.query(`INSERT INTO worker_state(id,data,updated_at) VALUES('semantic-index',$1,now())
-     ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,data=excluded.data`,
-    [JSON.stringify({format:semanticFormat,caughtUp:pending.length<batchSize,processed:pending.length,
-      stages:{version:1,watchEligible,projectedWithTerms}})]);
+  if(!ids){
+   const stages={version:1,watchEligible,projectedWithTerms};
+   const progress={format:semanticFormat,caughtUp:pending.length<batchSize,processed:pending.length,stages};
+   // Keep the last nonempty global batch through later idle checks. A targeted
+   // review leaves both the global readiness clock and this evidence alone.
+   const lastWork=pending.length?{...stages,observedAt:snapshot,processed:pending.length}:undefined;
+   await db.query(`INSERT INTO worker_state(id,data,updated_at) VALUES('semantic-index',$1,now())
+      ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,data=
+        CASE WHEN NOT (excluded.data ? 'lastWork') AND worker_state.data->'format'=excluded.data->'format'
+            AND jsonb_typeof(worker_state.data->'lastWork')='object'
+          THEN excluded.data||jsonb_build_object('lastWork',worker_state.data->'lastWork')
+          ELSE excluded.data END`,[JSON.stringify({...progress,lastWork})]);
+  }
   return pending.length;
  });
 }

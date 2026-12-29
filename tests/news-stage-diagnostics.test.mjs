@@ -110,7 +110,8 @@ test('actual global semantic transaction reports eligible/parsed outcomes withou
   assert.match(sql, /INSERT INTO worker_state.+semantic-index/);
   assert.doesNotMatch(raw, /private-test-marker|pairs|ranking/);
   assert.deepEqual(JSON.parse(raw),
-    {format: 2, caughtUp: true, processed: 3, stages: {version: 1, watchEligible: 2, projectedWithTerms: 1}});
+    {format: 2, caughtUp: true, processed: 3, stages: {version: 1, watchEligible: 2, projectedWithTerms: 1},
+     lastWork: {version: 1, observedAt: '2026-12-28T22:00:00Z', processed: 3, watchEligible: 2, projectedWithTerms: 1}});
 });
 
 test('targeted, idle, locked and failed semantic attempts never overstate a global committed pass', async () => {
@@ -129,7 +130,10 @@ test('targeted, idle, locked and failed semantic attempts never overstate a glob
   const empty = semanticFixture({empty: true});
   assert.equal(await empty.refresh(), 0);
   assert.equal(empty.calls.length, 7);
-  assert.deepEqual(JSON.parse(empty.calls.at(-1)[1][0]).stages, {version: 1, watchEligible: 0, projectedWithTerms: 0});
+  const idleSql=empty.calls.at(-1)[0], idleData=JSON.parse(empty.calls.at(-1)[1][0]);
+  assert.deepEqual(idleData.stages, {version: 1, watchEligible: 0, projectedWithTerms: 0});
+  assert.equal(idleData.lastWork, undefined);
+  assert.match(idleSql, /jsonb_build_object\('lastWork',worker_state.data->'lastWork'\)/);
 
   const failure = semanticFixture({writeFails: true});
   await assert.rejects(failure.refresh(), /transaction failed/);
