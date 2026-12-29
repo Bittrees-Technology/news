@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { bindFeedAdmissionQueue } from '../edge/feed-admission-queue.mjs';
+import { openFeedServeRetry } from '../lib/feed-serve-retry.mjs';
 import { createServer, request as httpRequest } from 'node:http';
 import { Socket } from 'node:net';
 import test from 'node:test';
@@ -1501,4 +1505,236 @@ test('the real writer closure keeps both Feed overviews closed until both exact 
   for (const url of urls) await assertClosed(url,freshTags[url]);
   await edge.drain();
   assert.deepEqual(edge.receipts,[]);
+});
+
+function openRetryFixture(t, dependencies) {
+  const directory = mkdtempSync(join(tmpdir(), 'feed-admission-retry-'));
+  const path = join(directory, 'pending.sqlite');
+  let local = openFeedServeRetry({ ...dependencies, path });
+  t.after(() => {
+    local.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return {
+    path,
+    enqueue: receipt => local.enqueue(receipt),
+    readQueued: id => local.readQueued(id),
+    flushOne: () => local.flushOne(),
+    readRetryStatus: () => local.readRetryStatus(),
+    restart() {
+      local.close();
+      local = openFeedServeRetry({ ...dependencies, path });
+    },
+  };
+}
+
+test('approved RSS admission survives lost queue acknowledgement and replays after withdrawal without delivery evidence', async t => {
+  const sourcePublications = { publicSourceIds: ['nasa'], registeredSourceIds: ['nasa'] };
+  const url = feedUrls.rss + '?source=nasa';
+  const instant = Date.parse('2026-12-27T12:00:00Z');
+  let now = instant;
+  const attempts = [];
+  const attemptsToQueue = [];
+  const enqueues = [];
+  const committed = new Map();
+  let acceptanceVisible = true;
+  let earlierAttempts = 0;
+  let providerFirstAdmission;
+  const queue = openRetryFixture(t, {
+    clock: () => now,
+    feedSourceScope: createFeedSourcePublicationScope(sourcePublications),
+    async submit(receipt) {
+      attempts.push(receipt);
+      if (receipt.servedAt === instant) {
+        earlierAttempts++;
+        if (earlierAttempts === 1) return new Response(null, { status: 202 });
+        if (earlierAttempts === 2) return new Response(null, { status: 503 });
+      }
+      // This fixture represents the News intake, which must verify historical
+      // eligibility itself. The sender records no provider delivery here.
+      committed.set(receipt.operationId, { status: 'committed-admission', receipt });
+      providerFirstAdmission = Math.min(providerFirstAdmission ?? Infinity, receipt.servedAt);
+      if (receipt.servedAt === instant) {
+        acceptanceVisible = false;
+        throw Error('News acknowledgement lost after commit');
+      }
+      return new Response(null, { status: 200 });
+    },
+    async readCommitted(operationId) {
+      if (!acceptanceVisible) throw Error('News durable readback unavailable');
+      return committed.get(operationId) ?? null;
+    },
+  });
+  const edge = await setup(t, undefined, bindFeedAdmissionQueue({
+    async send(event) {
+      attemptsToQueue.push(event);
+      if (attemptsToQueue.length === 1) return new Response(null, { status: 503 });
+      enqueues.push({ event, queued: await queue.enqueue(event) });
+      if (attemptsToQueue.length === 2) throw Error('Queue acknowledgement lost after append');
+      // A raw queue acceptance is not a News receipt and does not prove delivery.
+      return new Response(null, { status: 202 });
+    },
+    readQueued: queue.readQueued,
+  }), sourcePublications);
+  edge.install(url, await edge.stage(url));
+  const read = headers => edge.sourceIngress(new Request(url, { headers }), {
+    originalUrl: url, targetsProtectedOrigin: false,
+  });
+  const first = await read();
+  assert.equal(first.status, 200);
+  assert.equal(first.bodyUsed, false);
+  await first.body.cancel();
+  await edge.drain();
+  assert.deepEqual(enqueues.map(entry => entry.queued), ['queued-admission']);
+  assert.equal(attemptsToQueue.length, 2);
+  assert.strictEqual(attemptsToQueue[0], attemptsToQueue[1]);
+  assert.strictEqual(attemptsToQueue[1], enqueues[0].event);
+  assert.equal(attempts.length, 0);
+  assert.equal(committed.size, 0);
+
+  now++;
+  edge.state.now = now;
+  const later = await read();
+  assert.equal(later.status, 200);
+  assert.deepEqual(Buffer.from(await later.arrayBuffer()), bodies.rss);
+  await edge.drain();
+  const early = enqueues[0].event;
+  const late = enqueues[1].event;
+  assert.notEqual(early.operationId, late.operationId);
+  assert.equal(early.manifestDigest, late.manifestDigest);
+  assert.equal(early.digest, late.digest);
+
+  edge.install(url, edge.withdrawal(url));
+  const withdrawn = await read({ 'If-None-Match': first.headers.get('etag') });
+  assert.equal(withdrawn.status, 404);
+  assert.equal(withdrawn.headers.get('etag'), null);
+  await edge.drain();
+  assert.equal(enqueues.length, 2);
+
+  queue.restart();
+  assert.equal(await queue.flushOne(), 'unconfirmed');
+  assert.equal(committed.size, 0);
+  assert.equal(await queue.flushOne(), 'acknowledged-admission');
+  assert.equal(providerFirstAdmission, late.servedAt);
+  assert.equal(await queue.flushOne(), 'idle');
+
+  now += 15_000;
+  queue.restart();
+  assert.equal(await queue.flushOne(), 'unconfirmed');
+  assert.equal(committed.size, 1);
+  now += 15_000;
+  assert.equal(await queue.flushOne(), 'unconfirmed');
+  assert.equal(committed.size, 2);
+  assert.equal(providerFirstAdmission, early.servedAt);
+
+  now += 15_000;
+  acceptanceVisible = true;
+  queue.restart();
+  assert.equal(await queue.flushOne(), 'acknowledged-admission');
+  assert.equal(await queue.enqueue(early), 'acknowledged-admission');
+  assert.equal(await queue.enqueue(late), 'acknowledged-admission');
+  assert.equal(await queue.flushOne(), 'idle');
+  assert.deepEqual(attempts, [early, late, early, early]);
+  assert.ok([...committed.values()].every(value => !Object.hasOwn(value, 'deliveredAt')));
+});
+
+test('retry capacity, age, ambiguous replies and exact acknowledgement binding are bounded', async t => {
+  const nowAt = Date.parse('2026-12-27T12:00:00Z');
+  let now = nowAt;
+  let submissions = 0;
+  const observations = [];
+  let readback = null;
+  let useWrongCommit = true;
+  const queue = openRetryFixture(t, {
+    clock: () => now,
+    async submit() {
+      submissions++;
+      return Response.json({ accepted: true }, { status: 200 });
+    },
+    async readCommitted() {
+      if (readback === null) return null;
+      return { status: 'committed-admission', receipt: useWrongCommit ? { ...readback, epoch: readback.epoch + 1 } : readback };
+    },
+  });
+  const edge = await setup(t, undefined, {
+    async recordFirstServe(event) { observations.push(event); },
+  }, { publicSourceIds: [], registeredSourceIds: [] });
+  const url = feedUrls.wire;
+  assert.equal((await edge.sourceIngress(new Request(url), { originalUrl: url, targetsProtectedOrigin: false })).status, 200);
+  await edge.drain();
+  const template = observations[0];
+  const { operationId, ...envelope } = template;
+  assert.equal(operationId, await digest(Buffer.from(JSON.stringify(envelope))));
+  const entry = async (servedAt) => {
+    const event = { ...envelope, servedAt };
+    return { ...event, operationId: await digest(Buffer.from(JSON.stringify(event))) };
+  };
+  await assert.rejects(queue.enqueue({ ...template, servedAt: now + 1 }), /identity mismatch/);
+  await assert.rejects(queue.enqueue({ ...template, authorization: 'fixture-private' }), /Invalid Feed admission receipt/);
+
+  for (let position = 0; position < 256; position++) {
+    assert.equal(await queue.enqueue(await entry(nowAt - position)), 'queued-admission');
+  }
+  assert.equal(await queue.enqueue(await entry(nowAt - 256)), 'saturated');
+  assert.equal(await queue.enqueue(template), 'queued-admission');
+  assert.deepEqual(queue.readRetryStatus(), { pending: 256, exhausted: 0, acknowledged: 0, expiredUnconfirmed: 0 });
+  assert.ok(statSync(queue.path).size <= 512 * 4096);
+
+  readback = template;
+  assert.equal(await queue.flushOne(), 'unconfirmed', 'Mismatched binding cannot acknowledge the receipt');
+  assert.equal(submissions, 0);
+  readback = null;
+  // Retire the other fixtures because the work limit is per operation.
+  now += 60 * 60 * 1000;
+  assert.equal(await queue.flushOne(), 'idle');
+  assert.equal(await queue.enqueue(template), 'expired');
+  assert.deepEqual(queue.readRetryStatus(), { pending: 0, exhausted: 0, acknowledged: 0, expiredUnconfirmed: 256 });
+
+  const pending = await entry(now);
+  assert.equal(await queue.enqueue(pending), 'queued-admission');
+  for (let attempt = 0; attempt < 4; attempt++) {
+    assert.equal(await queue.flushOne(), 'unconfirmed');
+    now += 15_000;
+  }
+  readback = pending;
+  useWrongCommit = false;
+  queue.restart();
+  assert.equal(await queue.flushOne(), 'acknowledged-admission');
+  assert.equal(await queue.enqueue(pending), 'acknowledged-admission');
+  assert.equal(submissions, 4, 'The final probe reads durable state without submitting again');
+
+  readback = null;
+  const exhausted = await entry(now);
+  assert.equal(await queue.enqueue(exhausted), 'queued-admission');
+  for (let attempt = 0; attempt < 5; attempt++) {
+    assert.equal(await queue.flushOne(), 'unconfirmed');
+    now += 15_000;
+  }
+  assert.equal(await queue.enqueue(exhausted), 'exhausted-admission');
+  assert.equal(await queue.flushOne(), 'idle');
+  assert.equal(submissions, 8);
+  assert.deepEqual(queue.readRetryStatus(), { pending: 0, exhausted: 1, acknowledged: 1, expiredUnconfirmed: 256 });
+  now += 60 * 60 * 1000;
+  assert.deepEqual(queue.readRetryStatus(), { pending: 0, exhausted: 0, acknowledged: 0, expiredUnconfirmed: 257 });
+  queue.restart();
+  assert.deepEqual(queue.readRetryStatus(), { pending: 0, exhausted: 0, acknowledged: 0, expiredUnconfirmed: 257 });
+  assert.equal(await queue.enqueue(exhausted), 'expired');
+});
+
+test('a fulfilled 202 without a durable queue record cannot acknowledge the Feed callback', async t => {
+  const events = [];
+  const edge = await setup(t, undefined, bindFeedAdmissionQueue({
+    async send(receipt) {
+      events.push(receipt);
+      return Response.json({ accepted: true }, { status: 202 });
+    },
+    async readQueued() { return null; },
+  }), { publicSourceIds: [], registeredSourceIds: [] });
+  const url = feedUrls.rss;
+  const response = await edge.sourceIngress(new Request(url), { originalUrl: url, targetsProtectedOrigin: false });
+  assert.equal(response.status, 200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bodies.rss);
+  await edge.drain();
+  assert.equal(events.length, 2);
+  assert.strictEqual(events[0], events[1]);
 });
