@@ -42,3 +42,30 @@ carries collection counts. These counts do not measure published responses
 or ranked-pair readback. The Acer health receipt does not read worker state,
 so a future approved local receipt handoff is still required for hourly Acer
 monitoring. No new polling or provider binding is installed.
+
+## Source and custody qualification
+
+The dormant publisher now reads the existing coverage and ranking queries
+for both scopes through one repeatable-read, read-only transaction. It
+requires a current source-owned approval marker on that same connection
+and the exact ready index row. Membership bounds use the same current
+approval/translation filters as ranking. Only the first incoming and
+oldest active timestamps and bounded focus timestamps leave the query.
+The publisher retains exact serialized rank bytes and binds each manifest
+to the source/index cut and that scope's validity deadline.
+
+Both mirrors must reserve and verify both artifacts and both manifests
+before either gate advances. Each gate keeps its own monotonic operation
+and source receipt. A failure during gate advance can leave a closed
+pending gate. Reconcile only the identical publication operation.
+Production needs source-owned atomic invalidation for semantic-index
+revisions, approvals and translations, a current install receipt and
+already-approved independent stores. The fixture approval adapter and
+store ports are deliberately separate from application startup and cron.
+
+The Acer health process cannot see the diagnostic fields just by relaying
+its existing receipt. Its existing database result omits the producer
+stage rows. The drafted processing sample carries them in its existing
+application read, and a private handoff into the hourly health receipt
+still needs verified source identity and freshness. No additional poll
+or change to the health service is part of this publisher.

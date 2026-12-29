@@ -1,3 +1,4 @@
+import {semanticOverviewPublisherFixture} from './semantic-overview-publisher-fixture';
 import {reviewRefreshFixture} from './semantic-review-refresh.mjs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -162,6 +163,7 @@ try{
  await db.query("UPDATE items SET title='New exact source revision' WHERE id=$1",[id(11)]);
  assert.equal(pair(await linked(),'cross alpha','cross beta'),undefined);
  await reviewRefreshFixture({db,add,id});
+ await semanticOverviewPublisherFixture(db,id(13));
  console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
 }finally{
  await db.end();
