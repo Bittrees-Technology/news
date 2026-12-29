@@ -41,7 +41,9 @@
       "perf/defer-hidden-briefings-reading": false,
       "perf/briefings-own-reading-write": false,
       "ops/news-stage-diagnostics": false,
-      "feat/feed-edge-wire-rss": false
+      "feat/feed-edge-wire-rss": false,
+      "ops/news-feed-admission-intake": false,
+      "test/feed-news-admission-integration": false
     }
   }
 }
