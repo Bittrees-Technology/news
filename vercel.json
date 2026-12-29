@@ -40,8 +40,8 @@
       "test/briefings-keyboard-focus-boundary": false,
       "perf/defer-hidden-briefings-reading": false,
       "perf/briefings-own-reading-write": false,
-      "feat/feed-edge-wire-rss": false,
-      "ops/news-stage-diagnostics": false
+      "ops/news-stage-diagnostics": false,
+      "feat/feed-edge-wire-rss": false
     }
   }
 }
