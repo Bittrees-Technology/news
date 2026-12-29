@@ -4,6 +4,7 @@ on:
     paths:
       - 'components/client.tsx'
       - 'app/page.tsx'
+      - 'lib/public-home.ts'
       - 'components/briefing-reader.tsx'
       - 'lib/reading-sync.ts'
       - 'tests/news-home-link.browser.mjs'
@@ -13,6 +14,7 @@ on:
     paths:
       - 'components/client.tsx'
       - 'app/page.tsx'
+      - 'lib/public-home.ts'
       - 'components/briefing-reader.tsx'
       - 'lib/reading-sync.ts'
       - 'tests/news-home-link.browser.mjs'

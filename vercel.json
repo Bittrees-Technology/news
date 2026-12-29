@@ -40,7 +40,8 @@
       "perf/defer-hidden-briefings-reading": false,
       "perf/briefings-own-reading-write": false,
       "ops/news-stage-diagnostics": false,
-      "perf/collector-first-admission": false
+      "perf/collector-first-admission": false,
+      "perf/home-edition-shell": false
     }
   }
 }
