@@ -6,6 +6,7 @@ import { Socket } from 'node:net';
 import test from 'node:test';
 import { createFeedGateway, createFeedIngressGateway, createFeedSourceIngressGateway, createFeedSemanticArchiveGateway, feedPayloadCacheName, legacySemanticArchiveParams } from '../edge/feed-gateway.mjs';
 import { feedUrls } from '../edge/feed-wire.mjs';
+import {createSemanticWriterGate,semanticScopedIdentity} from '../lib/news-semantic-writer-gate.mjs';
 import { createPublicationFence } from '../lib/news-publication-fence.mjs';
 import { compileRecentSemanticOverview } from '../lib/news-semantic-recent-compiler.mjs';
 import { packFeedHistory } from '../lib/news-publication-history.mjs';
@@ -1372,4 +1373,132 @@ test('loopback outer intake never sends protected Wire or RSS to the legacy hand
     'https://feed.bittrees.org/sitemap.xml']);
   await edge.drain();
   assert.deepEqual(edge.receipts.map(receipt => receipt.variant).sort(), ['rss', 'wire']);
+});
+
+test('the real writer closure keeps both Feed overviews closed until both exact installs', async t => {
+  const edge = await setup(t,undefined,undefined,{publicSourceIds:['nasa'],registeredSourceIds:[]},true,
+    async ()=> 'enrolled');
+  const urls=[semanticArchiveUrl,semanticRecentUrl];
+  const clock=edge.state.now;
+  const recentBytes=Buffer.from(JSON.stringify({...JSON.parse(semanticBody.toString()),window:'72h'}));
+  const bodiesByUrl={[semanticArchiveUrl]:semanticBody,[semanticRecentUrl]:recentBytes};
+  const sourceRevision='1'.repeat(64), changedSource='2'.repeat(64), publicationRevision='3'.repeat(64);
+  const oldHeads={};
+  const scopes={};
+  for (const url of urls) {
+    oldHeads[url]=await edge.stage(url,{selectedBody:bodiesByUrl[url],validThrough:clock+6_000});
+    edge.install(url,oldHeads[url],{independent:false});
+    scopes[url]=semanticFenceFixture(edge,oldHeads[url],url,sourceRevision);
+  }
+  const incarnation=randomUUID();
+  let control={revision:1,value:{phase:'open',incarnation,epoch:1,sourceRevision,validThrough:clock+6_000,
+    heads:urls.map(url=>semanticScopedIdentity(url,oldHeads[url]))}};
+  let commit=null;
+  const installed=new Map();
+  const writer=createSemanticWriterGate({
+    clock:()=>edge.state.now,
+    store:{
+      async read(signal){signal.throwIfAborted();return structuredClone(control);},
+      async compareAndSwap({revision,next,signal}){
+        signal.throwIfAborted();
+        if (revision!==control.revision) return false;
+        control={revision:revision+1,value:structuredClone(next)};
+        return true;
+      },
+    },
+    async readCurrentCommit(){return structuredClone(commit);},
+    async readScopedInstall(url){return structuredClone(installed.get(url));},
+  });
+  for (const url of urls) edge.bindSemanticFence(url,{
+    readFence: request=>writer.readFence(request,scopes[url].controller.readFence),
+  });
+
+  const signal=()=>new AbortController().signal;
+  const request=(url,tag)=>edge.sourceIngress(new Request(url,{headers:tag?{'If-None-Match':tag}:{}}),
+    {originalUrl:url,targetsProtectedOrigin:false});
+  const assertClosed=async (url,tag)=>{
+    edge.trace.length=0;
+    const response=await request(url,tag);
+    assert.equal(response.status,503);
+    assert.equal(response.headers.get('etag'),null);
+    assert.equal(response.headers.get('cloudflare-cdn-cache-control'),'no-store');
+    assert.equal(await response.text(),'');
+    assert.ok(edge.trace.every(event=>event==='current'||event==='fence'),edge.trace.join(', '));
+  };
+  const oldTags={};
+  for (const url of urls) {
+    const response=await request(url);
+    assert.equal(response.status,200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),bodiesByUrl[url]);
+    oldTags[url]=response.headers.get('etag');
+  }
+  await edge.drain();
+  for (const url of urls) assert.equal((await request(url,oldTags[url])).status,304);
+
+  const intent={operationId:randomUUID(),intentDigest:'a'.repeat(64),expectedEpoch:1,expectedSourceRevision:sourceRevision};
+  const warmBytes=new Map(edge.cached);
+  edge.cached.clear();
+  edge.trace.length=0;
+  let closed;
+  edge.state.onMirror=async ()=>{
+    assert.equal(closed,undefined);
+    closed=await writer.close(intent,signal());
+  };
+  const racing=await request(semanticRecentUrl,oldTags[semanticRecentUrl]);
+  edge.state.onMirror=null;
+  assert.equal(racing.status,503);
+  assert.equal(racing.headers.get('etag'),null);
+  assert.equal(await racing.text(),'');
+  await edge.drain();
+  assert.ok(edge.trace.some(event=>event.startsWith('mirror:')));
+  assert.ok(!edge.trace.includes('cache:put'));
+  assert.equal(edge.cached.size,0);
+  for (const [key,response] of warmBytes) edge.cached.set(key,response);
+  assert.equal(closed.epoch,2);
+  assert.equal((await writer.requireClosed(intent,signal())).phase,'closed');
+  for (const url of urls) await assertClosed(url,oldTags[url]);
+  await assert.rejects(writer.install(intent.operationId,signal()),'A rolled back or unknown source transaction cannot reopen');
+  for (const url of urls) await assertClosed(url,oldTags[url]);
+
+  const nextHeads={}, plans={};
+  for (const url of urls) {
+    nextHeads[url]=await edge.stage(url,{selectedBody:bodiesByUrl[url],epoch:2,
+      validThrough:clock+(url===semanticRecentUrl?3_000:5_000)});
+    plans[url]=scopes[url].plan(nextHeads[url],publicationRevision);
+  }
+  // This is the committed mutation readback stub. The hosted News fixture
+  // separately performs the actual constrained PostgreSQL writer transactions.
+  assert.equal((await writer.requireClosed(intent,signal())).epoch,2);
+  commit={result:'committed',incarnation,epoch:2,operationId:intent.operationId,intentDigest:intent.intentDigest,
+    previousSourceRevision:sourceRevision,sourceRevision:changedSource,publicationRevision,validThrough:clock+5_000,
+    scopeInstalls:Object.fromEntries(urls.map(url=>[url,{operationId:plans[url].operationId,
+      head:semanticScopedIdentity(url,nextHeads[url])}]))};
+  async function installScope(url) {
+    const {controller}=scopes[url], plan=plans[url];
+    assert.equal(await controller.begin(plan,signal()),'pending');
+    assert.equal(await controller.reconcile(plan.operationId,signal()),'current');
+    installed.set(url,{sourceRevision:publicationRevision,epoch:2,barrierIncarnation:incarnation,
+      mutationOperationId:intent.operationId,url,operationId:plan.operationId,head:nextHeads[url]});
+  }
+  await installScope(semanticArchiveUrl);
+  await assert.rejects(writer.install(intent.operationId,signal()),'An exact archive install alone cannot reopen');
+  for (const url of urls) await assertClosed(url,oldTags[url]);
+  await installScope(semanticRecentUrl);
+  assert.equal((await writer.install(intent.operationId,signal())).validThrough,clock+3_000);
+  const freshTags={};
+  for (const url of urls) {
+    const response=await request(url,oldTags[url]);
+    assert.equal(response.status,200,'Identical bytes require the new signed generation');
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),bodiesByUrl[url]);
+    freshTags[url]=response.headers.get('etag');
+    assert.notEqual(freshTags[url],oldTags[url]);
+  }
+
+  edge.install(semanticRecentUrl,oldHeads[semanticRecentUrl],{independent:false});
+  await assertClosed(semanticRecentUrl,oldTags[semanticRecentUrl]);
+  edge.install(semanticRecentUrl,nextHeads[semanticRecentUrl],{independent:false});
+  edge.state.now=clock+3_000;
+  for (const url of urls) await assertClosed(url,freshTags[url]);
+  await edge.drain();
+  assert.deepEqual(edge.receipts,[]);
 });
