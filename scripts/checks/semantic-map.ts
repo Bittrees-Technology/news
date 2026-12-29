@@ -166,7 +166,9 @@ try{
  if(process.argv.includes('--publisher-fixture')){
   await semanticOverviewPublisherFixture(db,id(13));
   await add(840,'observador','Nova central solar em Lisboa','Uma empresa anunciou um projeto novo.',0);
-  await semanticWriterGateFixture(db,id(10),id(6),id(840));
+  await add(841,'observador','Nova evidência de investigação','Dados divulgados descrevem o estudo.',0);
+  await db.query('UPDATE story_documents SET document=NULL,generated_at=NULL WHERE item_id=$1',[id(841)]);
+  await semanticWriterGateFixture(db,id(10),id(6),id(840),id(841));
  }
  else await reviewRefreshFixture({db,add,id});
  console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
