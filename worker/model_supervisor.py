@@ -79,7 +79,11 @@ class Supervisor:
             if m.get('managed') and transient(e):self.unload()
             if m.get('managed'):self.last_used=time.monotonic()
             finished=time.monotonic()
-            self.event({'ok':None if isinstance(e,ModelBusy) else False,'task':task,'model_id':name,'mode':mode,'outcome':'deferred' if isinstance(e,ModelBusy) else 'failed','error':type(e).__name__,'elapsed_seconds':round(finished-start,3),'load_seconds':round(loaded-start,3) if loaded is not None else None,'inference_seconds':round(finished-loaded,3) if loaded is not None else None,'output_complete':None});raise
+            outcome={'ok':None if isinstance(e,ModelBusy) else False,'task':task,'model_id':name,'mode':mode,'outcome':'deferred' if isinstance(e,ModelBusy) else 'failed','error':type(e).__name__,'elapsed_seconds':round(finished-start,3),'load_seconds':round(loaded-start,3) if loaded is not None else None,'inference_seconds':round(finished-loaded,3) if loaded is not None else None,'output_complete':None}
+            if loaded is not None and isinstance(e,urllib.error.HTTPError) and type(e.code) is int and 400<=e.code<=599:
+                outcome['upstream_http_status']=e.code
+            self.event(outcome)
+            raise
         finally:
             self.review_active=False
             self.mutex.release()

@@ -41,6 +41,8 @@ class EditorStageTest(unittest.TestCase):
             answer = next(queue)
             if isinstance(answer, Exception):
                 raise answer
+            if isinstance(answer, Response):
+                return answer
             return Response(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
 
         with self.assertLogs(level=logging.INFO) as logs:
@@ -64,6 +66,34 @@ class EditorStageTest(unittest.TestCase):
                 self.assertEqual([action for action, _ in self.requests], ["claim"])
                 self.assertFalse(self.file.exists())
 
+    def test_bad_api_json_reports_only_fixed_media_class(self):
+        for action, header, media in (
+            ("claim", "TEXT/HTML; label=" + PRIVATE_MARKER, "html"),
+            ("result", "application/problem+json", "json"),
+            ("claim", "text/" + PRIVATE_MARKER, "other"),
+            ("result", "", "missing"),
+        ):
+            with self.subTest(action=action, media=media):
+                self.requests.clear()
+                response = Response(PRIVATE_MARKER.encode())
+                response.headers = {"Content-Type": header}
+                answers = (response,) if action == "claim" else (JOB, response)
+                delay, logs = self.drive(*answers)
+                self.assertEqual(delay, 60)
+                self.assertIn(f"phase={action}_response category=invalid_json status=200", logs)
+                self.assertIn(f"phase={action}_response status=200 media={media}", logs)
+                self.assertNotIn("Edition completed", logs)
+                self.assertEqual([seen for seen, _ in self.requests],
+                                 ["claim"] if action == "claim" else ["claim", "result"])
+
+    def test_valid_ack_is_accepted_even_with_html_header(self):
+        response = Response(b'{"ok":true}')
+        response.headers = {"Content-Type": "text/html"}
+        delay, logs = self.drive(JOB, response)
+        self.assertEqual(delay, 0)
+        self.assertEqual(logs.count("Edition completed"), 1)
+        self.assertNotIn("Editor response diagnostic", logs)
+
     def test_checkpoint_boundary_preserves_corrupt_file_and_never_submits(self):
         for body, category in ((b"{synthetic-withheld-body", "invalid_json"),
                                (b'{"stories":[null]}', "invalid_shape")):
@@ -72,6 +102,7 @@ class EditorStageTest(unittest.TestCase):
             delay, logs = self.drive(JOB)
             self.assertEqual(delay, 60)
             self.assertIn(f"phase=checkpoint_read category={category} status=none", logs)
+            self.assertNotIn("Editor response diagnostic", logs)
             self.assertEqual(self.file.read_bytes(), body)
             self.assertEqual([action for action, _ in self.requests], ["claim"])
 

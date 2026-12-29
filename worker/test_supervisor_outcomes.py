@@ -1,5 +1,6 @@
 import contextlib,json,pathlib,tempfile,unittest
 from unittest.mock import patch,MagicMock
+from urllib.error import HTTPError
 from model_supervisor import Supervisor
 class Outcomes(unittest.TestCase):
  def exercise(self,response=None,error=None):
@@ -21,6 +22,13 @@ class Outcomes(unittest.TestCase):
  def test_transport_failure_retains_elapsed_time(self):
   e=self.exercise(error=ConnectionError('secret endpoint'))
   self.assertFalse(e['ok']);self.assertEqual(e['elapsed_seconds'],7);self.assertEqual(e['inference_seconds'],5)
+  self.assertNotIn('secret',json.dumps(e))
+  self.assertNotIn('upstream_http_status',e)
+ def test_upstream_http_status_without_response_content(self):
+  e=self.exercise(error=HTTPError('http://secret.invalid',429,'secret response',{},None))
+  self.assertFalse(e['ok'])
+  self.assertEqual(e['upstream_http_status'],429)
+  self.assertEqual(e['error'],'HTTPError')
   self.assertNotIn('secret',json.dumps(e))
  def test_stop_and_unknown_are_distinct(self):
   self.assertTrue(self.exercise({'choices':[{'finish_reason':'stop'}]})['output_complete'])
