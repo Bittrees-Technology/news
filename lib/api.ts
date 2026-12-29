@@ -126,10 +126,12 @@ async function body(r: Request) {
     throw new HttpError(400, "Invalid request.");
   }
 }
+export type FencedStoryPin=(input:unknown,authorize:()=>Promise<void>,signal:AbortSignal)=>Promise<{ok:boolean}>;
 export function api(r: Request) {return apiWithReviewReceipt(r);}
 // Optional route-local receipt. No caller-supplied ID or response payload controls indexing.
 export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:string)=>void,
-  projectPublicEdition?:(request:Request)=>Promise<Response>, fencedSemanticReview?:FencedSemanticReview) {
+  projectPublicEdition?:(request:Request)=>Promise<Response>, fencedSemanticReview?:FencedSemanticReview,
+  fencedStoryPin?:FencedStoryPin) {
   try {
     const url = new URL(r.url),
       path = url.pathname.replace(/^\/api\//, ""),
@@ -220,7 +222,12 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
       if(path==='editor/story/retry')return json(await retryStory(await body(r)));
       if(path==='editor/story/claim')return json(await claimStory(await body(r)));
       if(path==='editor/story/result')return json(await saveStory(await body(r)));
-      if(path==='editor/story/pinned')return json(await saveStoryCid(await body(r)));
+      if(path==='editor/story/pinned'){
+        const input=await body(r);
+        return json(fencedStoryPin
+          ?await fencedStoryPin(input,async()=>authorizeBearer(r,'EDITOR_SECRET'),r.signal)
+          :await saveStoryCid(input));
+      }
     }
     if (path === "editor/claim" && method === "POST") {
       authorizeBearer(r, "EDITOR_SECRET");

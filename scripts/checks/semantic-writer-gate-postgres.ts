@@ -8,6 +8,7 @@ import {createPublicationFence} from '../../lib/news-publication-fence.mjs';
 import {createReservedNewsCustodian} from '../../lib/news-publication-custody.mjs';
 import {semanticWriterScopes} from '../../lib/news-semantic-writer-gate.mjs';
 import {createSemanticWriters,semanticWriterFixtureSchema} from '../../lib/news-semantic-writers';
+import {newsApiRoute} from '../../lib/news-api-route';
 import {recordClaim} from '../../lib/job-ledger';
 import {publicJob} from '../../lib/job-contract';
 import type {Item} from '../../lib/model';
@@ -45,7 +46,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  const signalHead={incarnation,generation:41,epoch:5,policyDigest,status:'withheld',releaseId:null,manifest:null,validThrough:null};
  const locks:Record<string,any>={},fences:Record<string,any>={};
  let control={revision:1,value:{phase:'open',incarnation,epoch:5,sourceRevision:origin,validThrough:Date.now()+60000}};
- let failWrite=false,lostCommit=false,blockMirror=false,publicWrites=0,stagedReads=0,failSecondInstall=false,failCollection=false,unreachable=false;
+ let failWrite=false,lostCommit=false,blockMirror=false,publicWrites=0,stagedReads=0,failSecondInstall=false,failCollection=false,failPin=false,unreachable=false;
  for(const url of semanticWriterScopes){
   const lane={row:{revision:1,value:{phase:'current',sourceRevision:origin,heads:{[url]:signalHead}}},
    source:null as any};
@@ -84,6 +85,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
      }
      const answer=await client.query(sql,params);
      if(failCollection&&sql.trimStart().startsWith('INSERT INTO items'))throw Error('fixture collection rollback');
+     if(failPin&&sql.trimStart().startsWith('INSERT INTO briefing_versions'))throw Error('fixture pin rollback');
      if(failWrite&&wrote&&sql.startsWith('INSERT INTO news_staff_audit'))throw Error('fixture PostgreSQL rollback');
      return answer;
     };
@@ -280,6 +282,103 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  assert.deepEqual(await writer.idleTranslationTurn(idleOperation,'10',authorize,signal),{turn:'11',replayed:true});
  assert.equal(await turn(),'11');
  assert.equal(control.revision,priorIdle);
+ const cid='b'+'c'.repeat(48),pinLease=randomUUID(),pinInput={id:briefingId,lease:pinLease,cid};
+ await db.query('UPDATE story_documents SET claimed_at=now(),lease=$2 WHERE item_id=$1',[briefingId,pinLease]);
+ await recordClaim(db,publicJob('briefing',briefingId,['Fixture title','Fixture evidence'],pinLease,0),'archive');
+ const selection=async()=>(await db.query(`SELECT s.revision,d.revision AS projected,b.cid,b.pinned_at,
+  (SELECT count(*)::int FROM briefing_versions WHERE item_id=s.id AND cid=$2) AS versions
+  FROM news_semantic_state s JOIN story_documents b ON b.item_id=s.id
+  LEFT JOIN news_semantic_documents d ON d.item_id=s.id WHERE s.id=$1`,[briefingId,cid])).rows[0];
+ const events=async()=>(await db.query("SELECT count(*)::int AS n FROM public_job_events WHERE lease=$1 AND event='archived'",[pinLease])).rows[0].n;
+ const priorSecret=process.env.EDITOR_SECRET;
+ process.env.EDITOR_SECRET='fixture-story-pin-editor-secret';
+ let pinCommand=command(),scheduled=0,invalidated=0;
+ let pinReceipt:Awaited<ReturnType<typeof writer.recordStoryPin>>|undefined;
+ const route=newsApiRoute({after(){scheduled++;},invalidateWatch(){invalidated++;},
+  async refreshIndex(){throw Error('legacy semantic callback must stay unmounted for enrolled pins');},
+  async fencedStoryPin(input,authorizePin,requestSignal){
+   pinReceipt=await writer.recordStoryPin(pinCommand,input,authorizePin,requestSignal);
+   return {ok:true};
+  }});
+ const requestPin=(input=pinInput,authorized=true)=>route(new Request('https://news.bittrees.org/api/editor/story/pinned',{
+  method:'POST',headers:{'Content-Type':'application/json',...(authorized&&{Authorization:'Bearer fixture-story-pin-editor-secret'})},
+  body:JSON.stringify(input),
+ }));
+ try{
+  const unpinned=await selection(),beforeDenied=control.revision;
+  assert.equal(unpinned.cid,null);
+  assert.equal((await requestPin(pinInput,false)).status,401);
+  assert.equal(control.revision,beforeDenied);
+  unreachable=true;
+  assert.equal((await requestPin()).status,503);
+  unreachable=false;
+  assert.deepEqual(await selection(),unpinned);
+  failPin=true;
+  assert.equal((await requestPin()).status,503);
+  failPin=false;
+  await denied();
+  assert.deepEqual(await selection(),unpinned);
+  assert.equal(await events(),0);
+  lostCommit=true;
+  assert.equal((await requestPin()).status,503);
+  await denied();
+  const pinned=await selection(),beforeReplay=publicWrites;
+  assert.equal(pinned.cid,cid);
+  assert.equal(pinned.versions,1);
+  assert.equal(pinned.projected,pinned.revision);
+  assert.notEqual(pinned.revision,unpinned.revision);
+  assert.equal(await events(),1);
+  assert.deepEqual(await (await requestPin()).json(),{ok:true});
+  assert.equal(publicWrites,beforeReplay);
+  assert.deepEqual(await selection(),pinned);
+  assert.ok(pinReceipt);
+  const pinPlans=plan();
+  await assert.rejects(writer.publish(pinReceipt,async()=>({...await readPolicy(),policyValidThrough:1}),
+   {plans:pinPlans,stores,fences,seal,clock:Date.now},signal),/publication source is unavailable/);
+  await denied();
+  await publish(pinReceipt,pinPlans);
+  assert.deepEqual(await (await requestPin()).json(),{ok:true});
+  assert.equal(publicWrites,beforeReplay);
+  assert.equal(scheduled,0);
+  assert.equal(invalidated,2);
+
+  // The same CID on a new operation still updates the selected live row.
+  pinCommand=command();
+  assert.equal((await requestPin()).status,200);
+  const repinned=await selection();
+  assert.notEqual(repinned.revision,pinned.revision);
+  assert.equal(repinned.projected,repinned.revision);
+  assert.equal(repinned.cid,pinned.cid);
+  assert.equal(repinned.versions,1);
+  assert.equal(await events(),1);
+  await denied();
+  assert.ok(pinReceipt);
+  await publish(pinReceipt);
+
+  // Exercise the scheduled timing cleanup's read/write boundary only, in the disposable schema.
+  const beforeCleanup=control.revision;
+  const beforeHeads=await Promise.all(semanticWriterScopes.map(url=>writer.gate.readFence({url,signal},fences[url].readFence)));
+  await db.query("INSERT INTO processing_stages(task,artifact_id,lease,stage,milliseconds,recorded_at) VALUES('briefing',$1,$2,'archived',1,now()-interval '10 days')",
+   [briefingId,pinLease]);
+  const trimmed=await db.query("DELETE FROM processing_stages WHERE artifact_id=$1 AND lease=$2 AND recorded_at<now()-interval '8 days'",
+   [briefingId,pinLease]);
+  assert.equal(trimmed.rowCount,1);
+  assert.deepEqual(await selection(),repinned);
+  assert.equal(control.revision,beforeCleanup);
+  assert.deepEqual(await Promise.all(semanticWriterScopes.map(url=>writer.gate.readFence({url,signal},fences[url].readFence))),beforeHeads);
+  assert.equal(scheduled,0);
+
+  // A stale lease may close admission but cannot change the user-visible selection.
+  pinCommand=command();
+  assert.equal((await requestPin({...pinInput,lease:randomUUID()})).status,404);
+  assert.deepEqual(await selection(),repinned);
+  assert.equal(await events(),1);
+  await denied();
+ }finally{
+  if(priorSecret===undefined)delete process.env.EDITOR_SECRET;
+  else process.env.EDITOR_SECRET=priorSecret;
+ }
+ console.log('Verified authenticated pin receipt, same-CID revision change, exact replay, timing-only cleanup, and deny before publish.');
  console.log('Verified bounded public collection and enqueue, exact expiry and claim, provider/custody holds, and no-write idle replay.');
  assert.ok(publicWrites>=10);
  console.log('Verified actual semantic writer closure, rollback and lost-commit replay, both scopes, partial install, and expiry.');

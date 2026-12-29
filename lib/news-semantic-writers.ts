@@ -11,7 +11,8 @@ import {reviewTranslation,translationDecisionSchema} from './translation-review'
 import {qualityReviewSchema,saveQualityReview} from './quality-review';
 import {claimTranslation,saveTranslation,translationClaimJournalLimit,translationResultSchema} from './translation';
 import type {Item} from './model';
-import {prepareListingCollection} from './briefing-listing-writers';
+import {storyPinSchema} from './story-documents';
+import {prepareListingCollection,prepareListingPin} from './briefing-listing-writers';
 import {dueListingTranslations,settleListingTranslationWake} from './briefing-listing-translation-producer';
 
 const limit=4096;
@@ -196,6 +197,15 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    return execute(command,'translation-enqueue',due,authorize,async db=>{
     await settleListingTranslationWake(db,due);
     return {settled:due.length};
+   },signal);
+  },
+  recordStoryPin(command:Command,input:unknown,authorize:Authorization,signal:AbortSignal){
+   const pin=storyPinSchema.parse(input);
+   const prepared=prepareListingPin(command.operationId,pin);
+   return execute(command,'archive-pin-receipt',prepared.mutation,authorize,async db=>{
+    await prepared.apply(db);
+    if(await refreshSemanticIndexInTransaction(db,[pin.id])!==1)throw unavailable();
+    return {ok:true};
    },signal);
   },
   reviewBriefing(command:Command,actor:string,input:unknown,authorize:Authorization,signal:AbortSignal){
