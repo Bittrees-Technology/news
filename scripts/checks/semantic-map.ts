@@ -165,7 +165,8 @@ try{
  assert.equal(pair(await linked(),'cross alpha','cross beta'),undefined);
  if(process.argv.includes('--publisher-fixture')){
   await semanticOverviewPublisherFixture(db,id(13));
-  await semanticWriterGateFixture(db,id(10),id(6));
+  await add(840,'observador','Nova central solar em Lisboa','Uma empresa anunciou um projeto novo.',0);
+  await semanticWriterGateFixture(db,id(10),id(6),id(840));
  }
  else await reviewRefreshFixture({db,add,id});
  console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
