@@ -11,6 +11,8 @@ const baseline='3d331ba6d1026990444ddeabb390821b4dffa2ce';
 const input=new URL(process.env.NEWS_HOME_TEST_URL||'invalid:');
 if(input.protocol!=='postgresql:'||input.hostname!=='127.0.0.1'||input.searchParams.size)
  throw Error('Use isolated loopback PostgreSQL');
+// The deployed pool checks the binding before using the injected fixture client.
+process.env.DATABASE_URL=input.href;
 const db=new Pool({connectionString:input.href,max:1});
 const client=await db.connect();
 const socket=client.connection.stream;
