@@ -52,6 +52,22 @@ try{
  await db.query(`INSERT INTO quality_reviews(task,artifact_id,category,note) SELECT 'briefing_semantics',i.id,'briefing_approved',
    ${semanticReview} FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=$1`,[foreign.id]);
  await refresh();
+ const progress=async()=> (await db.query("SELECT data FROM worker_state WHERE id='semantic-index'")).rows[0].data;
+ const firstWork=(await progress()).lastWork;
+ assert.equal(firstWork.version,1);
+ assert.equal(firstWork.processed,6);
+ assert.equal(firstWork.watchEligible,5);
+ assert.equal(firstWork.projectedWithTerms,5);
+ assert.ok(Number.isFinite(Date.parse(firstWork.observedAt)));
+ assert.deepEqual(Object.keys(firstWork).sort(),['observedAt','processed','projectedWithTerms','version','watchEligible']);
+ await refresh();
+ const idle=await progress();
+ assert.equal(idle.processed,0);
+ assert.equal(idle.stages.projectedWithTerms,0);
+ assert.equal(idle.caughtUp,true);
+ assert.deepEqual(idle.lastWork,firstWork);
+ assert.equal(await refreshSemanticIndex([foreign.id]),0);
+ assert.deepEqual(await progress(),idle);
  const map=await semanticMap(null,'','settler attacks','churches');
  assert.equal(map.terms[0].reports,4);assert.equal(map.terms[0].recent,2);assert.equal(map.terms[0].publishers,3);
  assert.equal(map.terms[0].baseline,.14);assert.equal(map.evidence.length,4);assert.ok(map.ready);
@@ -85,6 +101,10 @@ try{
  await db.query("INSERT INTO translations(key,payload,status,result,completed_at) VALUES($1,$2,'done',$3,now())",[key,payload,result]);
  await db.query("INSERT INTO quality_reviews(task,artifact_id,category,note) VALUES('translation',$1,'translation_approved',$2)",[key,JSON.stringify({fingerprint:translationFingerprint(key,payload,result)})]);
  await refresh();
+ const translatedWork=(await progress()).lastWork;
+ assert.deepEqual({...translatedWork,observedAt:undefined},{
+  version:1,observedAt:undefined,processed:1,watchEligible:1,projectedWithTerms:1,
+ });
  assert.equal((await semanticMap('observador','','solar power','')).evidence[0].title,result.title);
  await db.query("UPDATE quality_reviews SET category='translation_rejected' WHERE task='translation' AND artifact_id=$1",[key]);
  assert.equal((await semanticMap('observador','','solar power','')).evidence.length,0);
@@ -92,6 +112,13 @@ try{
  await db.query('UPDATE items SET title=$2 WHERE id=$1',[first.id,'A substantially corrected report']);
  await db.query("INSERT INTO quality_reviews(task,artifact_id,category,note) VALUES('briefing_semantics',$1,'briefing_rejected','Withdrawn')",[id(2)]);
  assert.equal((await semanticMap(null,'','settler attacks','churches')).evidence.length,2);
+ await refresh();
+ const afterWithdrawal=await progress();
+ assert.ok(afterWithdrawal.lastWork.processed>0);
+ assert.equal(afterWithdrawal.lastWork.watchEligible,0);
+ assert.equal(afterWithdrawal.lastWork.projectedWithTerms,0);
+ await refresh();
+ assert.deepEqual((await progress()).lastWork,afterWithdrawal.lastWork);
  // An ordinary word in an old, archive-only briefing can be browsed without loading its wire page.
  for(let n=10;n<24;n++)await add(n,'bbc-world','Spectrometer assembly','The xenolith sample was measured.',60);
  await db.query("UPDATE story_documents SET document=jsonb_set(document,'{briefing,overview}',to_jsonb('The spectrograph captured the magnetopause signature from the earlier telescope observation.'::text)) WHERE item_id=$1",[id(10)]);
@@ -99,6 +126,7 @@ try{
  assert.ok(pending.includes(id(10)));
  assert.equal(await refreshSemanticIndex(pending),pending.length);
  assert.equal(await refreshSemanticIndex(pending),0);
+ assert.deepEqual((await progress()).lastWork,afterWithdrawal.lastWork);
  await refresh();await refresh();
  const all=await semanticCoverage(null);
  assert.ok(all.briefings>=14 && all.words>32);
