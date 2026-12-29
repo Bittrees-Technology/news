@@ -2,10 +2,11 @@ import {createHash} from 'node:crypto';
 import type {PoolClient} from 'pg';
 import {z} from 'zod';
 import {exactBriefingClock} from './briefing-listing-clock';
-import {canonical,publicationRoute} from './news-publication-authority.mjs';
+import {canonical,publicationRoute,type createFeedSourcePublicationScope} from './news-publication-authority.mjs';
 
 const key=z.string().regex(/^[a-f0-9]{64}$/);
 const cid=z.string().regex(/^bafybei[a-z2-7]{52}$/);
+const uuid=z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
 const positive=z.number().int().positive();
 const maximumAgeMs=3_600_000;
 const maximumClockLeadMs=2_000;
@@ -15,8 +16,8 @@ const unavailable=()=>Error('Feed admission commitment is unavailable');
 const conflict=()=>Error('Conflicting Feed admission identity');
 
 const offerSchema=z.object({
- version:z.literal(1),url:z.string().max(512),incarnation:z.uuid(),
- generation:positive,epoch:positive,policyDigest:key,releaseId:z.uuid(),
+ version:z.literal(1),url:z.string().max(512),incarnation:uuid,
+ generation:positive,epoch:positive,policyDigest:key,releaseId:uuid,
  manifestCid:cid,manifestDigest:key,variant:z.enum(['wire','rss']),
  cid,digest:key,bytes:positive.max(60_000),servedAt:positive,operationId:key,
 }).strict();
@@ -24,6 +25,8 @@ const tuplesSchema=z.array(z.object({id:key,draft:z.string().refine(exactBriefin
  approval:z.string().refine(exactBriefingClock)}).strict()).max(maximumTuples);
 
 type FeedAdmission=z.infer<typeof offerSchema>;
+type FeedSourceScope=ReturnType<typeof createFeedSourcePublicationScope>;
+const readRoute=publicationRoute as (url:string,scope?:FeedSourceScope)=>ReturnType<typeof publicationRoute>;
 type Transaction=<T>(fn:(db:PoolClient)=>Promise<T>)=>Promise<T>;
 type History={
  identity:string;source_cut:string;tuple_digest:string;tuples:unknown;
@@ -63,7 +66,7 @@ export const feedAdmissionFixtureSchema=`
 
 export function createFeedAdmissionIntake({transaction,authorize,feedSourceScope,clock=Date.now}:{
  transaction:Transaction;authorize:(signal:AbortSignal)=>Promise<void>;
- feedSourceScope?:Parameters<typeof publicationRoute>[1];clock?:()=>number;
+ feedSourceScope?:FeedSourceScope;clock?:()=>number;
 }){
  async function committed(db:PoolClient,operationId:string){
   return (await db.query<Stored>(
@@ -108,7 +111,7 @@ export function createFeedAdmissionIntake({transaction,authorize,feedSourceScope
     }
     const now=positive.parse(clock());
     if(servedAt>now+maximumClockLeadMs||servedAt<=now-maximumAgeMs||
-       publicationRoute(offer.url,feedSourceScope).variant!==offer.variant)throw unavailable();
+       readRoute(offer.url,feedSourceScope).variant!==offer.variant)throw unavailable();
 
     const row=(await db.query<History>(`SELECT identity,source_cut,tuple_digest,tuples,
       admitted_from_ms,certified_through_ms,valid_through_ms,withdrawn_at_ms
