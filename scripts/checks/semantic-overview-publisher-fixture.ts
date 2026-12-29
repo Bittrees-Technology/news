@@ -18,6 +18,10 @@ export async function semanticOverviewPublisherFixture(db:Pool, upcomingId:strin
  await db.query("CREATE TABLE fixture_semantic_approval (approved boolean NOT NULL,revision text NOT NULL)");
  await db.query("INSERT INTO fixture_semantic_approval VALUES (false,$1)",[candidate]);
  async function readApproval(snapshot:ReaderDb){
+  const isolation=(await snapshot.query('SHOW transaction_isolation')).rows[0].transaction_isolation;
+  const readOnly=(await snapshot.query('SHOW transaction_read_only')).rows[0].transaction_read_only;
+  assert.equal(isolation,'repeatable read');
+  assert.equal(readOnly,'on');
   const {approved,revision}=(await snapshot.query("SELECT approved,revision FROM fixture_semantic_approval")).rows[0];
   return {status:approved?'approved' as const:'withheld' as const,sourceRevision:revision,policyDigest,
    policyValidThrough:Math.floor(incomingUs/1000)+60000,approvalValidThroughUs:null,translationValidThroughUs:null};
