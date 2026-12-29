@@ -59,11 +59,11 @@ export function translatedResult(
 }
 // The existing verifier only reads the source payload for a completed result
 // which can still pass review. The public feed can omit it for the other rows.
-const readerPayload=`CASE WHEN t.status COLLATE "C"='done' AND t.result IS NOT NULL AND
-  CASE WHEN (t.result->>'language') COLLATE "C"='en'
-    THEN q.category COLLATE "C" IS DISTINCT FROM 'translation_rejected'
-    ELSE q.category COLLATE "C"='translation_approved' AND coalesce(q.note,'') COLLATE "C"<>'' END
-  THEN t.payload END`;
+const readerPayload=`CASE WHEN t.status COLLATE "C"='done' AND t.result IS NOT NULL THEN
+  CASE WHEN q.category COLLATE "C"='translation_approved' AND q.note COLLATE "C"<>''
+    THEN t.payload
+    WHEN q.category COLLATE "C" IS DISTINCT FROM 'translation_rejected' AND (t.result->>'language') COLLATE "C"='en'
+    THEN t.payload END END`;
 
 export function translationStatus(keys:string[],db?:Pick<import('pg').Pool,'query'>){
   return queryTranslationStatus(keys,db,'t.payload');
