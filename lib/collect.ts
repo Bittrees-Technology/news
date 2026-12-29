@@ -258,7 +258,10 @@ async function recentPublicWork(ids:string[]){
 async function claimSources(ids:string[],limit:number){
  return (await pool().query(`WITH candidate AS (
     SELECT id FROM sources WHERE id=ANY($1::text[]) AND next_poll_at<=now() AND (collection_lease_until IS NULL OR collection_lease_until<now()) ORDER BY next_poll_at,id FOR UPDATE SKIP LOCKED LIMIT $2
-   ) UPDATE sources s SET collection_lease=gen_random_uuid(),collection_lease_until=now()+interval '10 minutes' FROM candidate c WHERE s.id=c.id RETURNING s.*`,[ids,limit])).rows;
+   ), leased AS (
+    UPDATE sources s SET collection_lease=gen_random_uuid(),collection_lease_until=now()+interval '10 minutes'
+    FROM candidate c WHERE s.id=c.id RETURNING s.*
+   ) SELECT * FROM leased ORDER BY next_poll_at,id`,[ids,limit])).rows;
 }
 export async function claimSource(ids:string[]){
  return (await claimSources(ids,1))[0];

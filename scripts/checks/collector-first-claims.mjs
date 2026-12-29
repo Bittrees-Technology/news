@@ -40,7 +40,7 @@ function collector(source,tapped,fetchSource){
   Object.hasOwn(overrides,key)?overrides[key]:require(key));
  return mod.exports.collect;
 }
-async function fixture(source){
+async function fixture(source,onStatement){
  const name='collector_first_'+randomUUID().replaceAll('-','');
  await admin.query('CREATE SCHEMA '+name);
  const db=new Pool({connectionString:input.href,options:'-c search_path='+name,max:12});
@@ -57,7 +57,10 @@ async function fixture(source){
   const socket=client.connection.stream;
   assert.equal(socket.remoteAddress,'127.0.0.1');
   const sent=socket.bytesWritten,received=socket.bytesRead;
-  try{return await client.query(sql,parameters);}
+  try{
+   const query=()=>client.query(sql,parameters);
+   return await (onStatement?onStatement({client,sql,parameters,query}):query());
+  }
   finally{
    const sentBytes=socket.bytesWritten-sent,receivedBytes=socket.bytesRead-received;
    meter.queries++;meter.clientBytes+=sentBytes;meter.serverBytes+=receivedBytes;
@@ -157,6 +160,71 @@ async function run(source){
   return {cold,idle,retryFailure,retrySuccess,concurrent,observationCount};
  }finally{await f.close();}
 }
+async function checkFailedAdmission(fault){
+ let injected=false;
+ const selected=ids.slice(0,3);
+ const f=await fixture(versions.batched,async({client,sql,parameters,query})=>{
+  if(injected||!sql.startsWith('WITH candidate AS (')||parameters[1]!==3)return query();
+  injected=true;
+  if(fault==='rollback'){
+   await client.query('BEGIN');
+   try{assert.equal((await query()).rowCount,3);}
+   finally{await client.query('ROLLBACK');}
+  }else{
+   assert.equal((await query()).rowCount,3);
+  }
+  throw Error(fault);
+ });
+ try{
+  await f.due(selected);
+  await assert.rejects(f.collect(),{message:fault});
+  assert.equal(injected,true);
+  assert.deepEqual(f.attempts,[]);
+  const leases=(await f.db.query(`SELECT collection_lease FROM sources WHERE id=ANY($1::text[])
+   AND collection_lease_until-now() BETWEEN interval '590 seconds' AND interval '600 seconds'`,[selected])).rows;
+  assert.equal(leases.length,fault==='rollback'?0:3);
+  if(fault==='lost acknowledgement'){
+   assert.equal((await f.collect()).ok,0);
+   assert.deepEqual(f.attempts,[]);
+   await f.db.query(`UPDATE sources SET collection_lease_until=now()-interval '1 second'
+    WHERE id=ANY($1::text[])`,[selected]);
+  }
+  assert.equal((await f.collect()).ok,3);
+  assert.deepEqual([...f.attempts].sort(),[...selected].sort());
+  for(const lease of leases)assert.ok(![...f.leases.values()].includes(lease.collection_lease));
+ }finally{await f.close();}
+}
+
+async function checkAdmissionDeadline(){
+ const realNow=Date.now;
+ let advanceOn='WITH catalog AS (',now=realNow();
+ const ordered=ids.slice(0,4).reverse();
+ const f=await fixture(versions.batched,async({sql,query})=>{
+  const result=await query();
+  if(sql.startsWith(advanceOn))now+=45_000;
+  return result;
+ });
+ try{
+  await f.db.query(`UPDATE sources SET next_poll_at=now()-interval '5 minutes'
+   +array_position($1::text[],id)*interval '1 microsecond' WHERE id=ANY($1::text[])`,[ordered]);
+  Date.now=()=>now;
+  assert.equal((await f.collect()).ok,0);
+  assert.equal(f.measured().claimQueries,0);
+  assert.deepEqual(f.attempts,[]);
+  f.reset();
+  advanceOn='WITH candidate AS (';
+  assert.equal((await f.collect()).ok,3);
+  assert.deepEqual(f.attempts,ordered.slice(0,3));
+  assert.equal(f.measured().claimQueries,1);
+  f.reset();
+  assert.equal((await f.collect()).ok,1);
+  assert.deepEqual(f.attempts,ordered.slice(3));
+ }finally{
+  Date.now=realNow;
+  await f.close();
+ }
+}
+
 try{
  globalThis.fetch=async()=>{prohibitedCalls++;throw Error('Network fetch prohibited');};
  Socket.prototype.connect=function(...args){
@@ -173,9 +241,12 @@ try{
   assert.equal(deployed[lane].queries-batched[lane].queries,2);
   assert.ok(batched[lane].clientBytes<deployed[lane].clientBytes);
  }
+ await checkFailedAdmission('rollback');
+ await checkFailedAdmission('lost acknowledgement');
+ await checkAdmissionDeadline();
  assert.equal(prohibitedCalls,0);
  console.log(JSON.stringify({fixture:'collector-only; PostgreSQL protocol bytes; setup and maintenance excluded',deployed,batched}));
- console.log('Verified exact collector baseline and candidate: no due work, retry, expired/live leases, concurrent locked source recovery, and 12-claim admission budget.');
+ console.log('Verified exact collector baseline and candidate: no due work, retry, expired/live leases, concurrent locked source recovery, 12-claim and 45-second admission budgets, claim order, rollback, and lost acknowledgement recovery.');
 }finally{
  Socket.prototype.connect=nativeConnect;
  globalThis.fetch=nativeFetch;
