@@ -187,21 +187,26 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
     return currentPublication(value, nonce, clock(), approvedMirrors, representation);
   }
 
+  async function cacheBytes(key, bytes, signal) {
+    const immutable = new Response(bytes, { headers: { 'Cache-Control': 'public, max-age=31536000, immutable' } });
+    const cacheSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
+    await within(cacheSignal, () => cache.put(key, immutable)).catch(() => {});
+  }
+
   async function load(publication, key, signal) {
     const { identity, mirrors: available } = publication;
     try {
       const cacheSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
       const hit = await within(cacheSignal, () => cache.match(key));
       const bytes = await verifiedBytes(hit, identity, cacheSignal);
-      if (bytes) return bytes;
+      if (bytes) return { bytes };
     } catch { /* An unavailable or corrupt byte cache is a cache miss. */ }
 
     const bytes = await readApprovedFeedBytes(approvedMirrors, available, identity, signal);
     if (!bytes) return null;
-    const immutable = new Response(bytes, { headers: { 'Cache-Control': 'public, max-age=31536000, immutable' } });
-    const cacheSignal = AbortSignal.any([signal, AbortSignal.timeout(mirrorDeadlineMs)]);
-    await within(cacheSignal, () => cache.put(key, immutable)).catch(() => {});
-    return bytes;
+    if (representation === semantic) return { bytes, fillKey: key };
+    await cacheBytes(key, bytes, signal);
+    return { bytes };
   }
 
   async function bytesFor(publication, signal, context) {
@@ -219,7 +224,7 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
       flight = { key: flightKey, done };
       void done.finally(() => { flight = undefined; }).catch(() => {});
       // Keep that request's I/O alive if its client disconnects. Other callers only
-      // receive the completed Uint8Array, never a request, response or stream.
+      // receive the completed byte result, never a request, response or stream.
       extend(context, done);
     }
     const pending = flight.done;
@@ -257,11 +262,11 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
       const before = await current(signal);
       if (before?.status === 'withheld') return denyFeedRequest();
       if (!before) return unavailable();
-      const bytes = await bytesFor(before, signal, context);
+      const loaded = await bytesFor(before, signal, context);
       const etag = '"' + await digest(encoder.encode(JSON.stringify(before.identity))) + '"';
       const after = await current(signal);
       if (after?.status === 'withheld') return denyFeedRequest();
-      if (!bytes || !after || JSON.stringify(after.identity) !== JSON.stringify(before.identity)) return unavailable();
+      if (!loaded || !after || JSON.stringify(after.identity) !== JSON.stringify(before.identity)) return unavailable();
 
       const headers = { ...noStore, 'Cache-Control': 'private, no-cache, must-revalidate, no-transform',
         'Content-Type': representation.contentType, ETag: etag };
@@ -274,9 +279,15 @@ function createFeedArtifactHandler({ observe, mirrors, cache, recordFirstServe, 
       const servedAt = clock();
       if (signal.aborted || !Number.isSafeInteger(servedAt) || servedAt >= after.expiresAt ||
           (representation === semantic && servedAt >= after.identity.validThrough)) return unavailable();
+      // A stale or withdrawn semantic read must never fill the cache. Concurrent
+      // callers sharing the same cold result schedule at most one approved fill.
+      if (loaded.fillKey && !loaded.cacheFill) {
+        loaded.cacheFill = cacheBytes(loaded.fillKey, loaded.bytes, AbortSignal.timeout(mirrorDeadlineMs));
+        extend(context, loaded.cacheFill);
+      }
       if (matches) return new Response(null, { status: 304, headers });
       if (request.method === 'HEAD') return new Response(null, { headers });
-      const response = new Response(bytes, { headers });
+      const response = new Response(loaded.bytes, { headers });
       record(after.identity, servedAt, context);
       return response;
     } catch {
