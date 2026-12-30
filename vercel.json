@@ -42,7 +42,8 @@
       "ops/news-stage-diagnostics": false,
       "perf/collector-first-admission": false,
       "perf/home-edition-shell": false,
-      "perf/feed-translation-projection": false
+      "perf/feed-translation-projection": false,
+      "perf/sitemap-locator": false
     }
   }
 }
