@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const {randomUUID} = require('node:crypto');
 const {spawn, execFileSync} = require('node:child_process');
 const {once} = require('node:events');
-const {relative,dirname} = require('node:path');
+const {relative,dirname,join} = require('node:path');
+const {mkdir,mkdtemp,rename} = require('node:fs/promises');
 const Module = require('node:module');
 const {build} = require('esbuild');
 const {Pool} = require('pg');
@@ -23,7 +24,7 @@ const database = new Pool({connectionString:fixture.href,max:2,connectionTimeout
 const originals = Object.fromEntries(['lib/public-home.ts','lib/public-feed.ts','lib/top-three-public.ts','lib/top-three.ts','lib/coverage-store.ts'].map(
   file => [file,execFileSync('git',['show',baseline+':'+file],{encoding:'utf8'}),
 ]));
-const time = Date.now()-(rankingOnly?10*60_000:0);
+let time = Date.now();
 const RealDate = Date;
 global.Date = class extends RealDate {
   constructor(...args){super(...(args.length?args:[time]));}
@@ -168,20 +169,26 @@ const apiCall=(route,params)=>async()=>{
   return {status:r.status,cache:r.headers.get('cache-control'),body:await r.json()};
 };
 
+// Use a clean stock Next fetch cache for the separate synthetic database.
+async function isolateFetchCache(){
+  const active=join(root,'.next','cache','fetch-cache');
+  await mkdir(dirname(active),{recursive:true});
+  const stash=await mkdtemp(join(dirname(active),'top-three-fixture-'));
+  async function move(from,to){
+    try{await rename(from,to);return true;}
+    catch(error){if(error.code!=='ENOENT')throw error;return false;}
+  }
+  const saved=join(stash,'original');
+  const moved=await move(active,saved);
+  return async()=>{
+    await move(active,join(stash,'fixture'));
+    if(moved)await rename(saved,active);
+  };
+}
+
 async function builtHomepage(ranking) {
-  // Give this run a separate minute-cache key and the same clock as its comparison.
-  const clock=ranking?['--import','data:text/javascript,'+encodeURIComponent(`
-    const NativeDate=Date;
-    function DateAtFixtureTime(...args){
-      if(!new.target)return new NativeDate(${time}).toString();
-      return new NativeDate(...(args.length?args:[${time}]));
-    }
-    DateAtFixtureTime.prototype=NativeDate.prototype;
-    Object.setPrototypeOf(DateAtFixtureTime,NativeDate);
-    DateAtFixtureTime.now=()=>${time};
-    globalThis.Date=DateAtFixtureTime;
-  `)]:[];
-  const server=spawn(process.execPath,[...clock,require.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port','0'],{
+  const restore=ranking?await isolateFetchCache():null;
+  const server=spawn(process.execPath,[require.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port','0'],{
     env:{PATH:process.env.PATH,DATABASE_URL:fixture.href,NEWS_COVERAGE_WEB:'1',NEXT_TELEMETRY_DISABLED:'1',NODE_ENV:'production'},
     stdio:['ignore','pipe','pipe'],
   });
@@ -199,7 +206,7 @@ async function builtHomepage(ranking) {
         if(match){clearTimeout(timeout);resolve('http://127.0.0.1:'+match[1]);}
       });
     });
-    if(ranking){await builtRanking(origin,ranking);return;}
+    if(ranking)return await builtRanking(origin,ranking);
     const response=await fetch(origin+'/',{signal:AbortSignal.timeout(10000)});
     assert.equal(response.status,200);
     const html=await response.text();
@@ -222,6 +229,7 @@ async function builtHomepage(ranking) {
       await ended;
       clearTimeout(timer);
     }
+    await restore?.();
   }
 }
 
@@ -386,27 +394,41 @@ async function rejectBriefing(key){
   await database.query("INSERT INTO quality_reviews(task,artifact_id,actor,category,note) VALUES('briefing_semantics',$1,$2,'briefing_rejected','synthetic ranking hold') ON CONFLICT(task,artifact_id) DO UPDATE SET category='briefing_rejected'",[key,reviewerId]);
 }
 
-async function builtRanking(origin,{expected,revoke}){
+async function builtRanking(origin,{baseline,cacheControl}){
   const read=headers=>fetch(origin+rankingPath,{headers,signal:AbortSignal.timeout(10000)});
+  async function compareBuilt(response){
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get('cache-control'),cacheControl);
+    const bytes=await response.text();
+    const served=JSON.parse(bytes);
+    const before=time;
+    try{
+      // The unmodified Next process owns its clock. Replay the baseline at its exact minute.
+      time=Date.parse(served.asOf);
+      assert.ok(Number.isFinite(time));
+      const reference=await serve(topRequest(baseline.topThreeRoute));
+      assert.equal(reference.data.status,200);
+      assert.equal(bytes,reference.data.bytes);
+    }finally{time=before;}
+    return served;
+  }
   const first=await read();
-  assert.equal(first.status,200);
-  assert.equal(first.headers.get('cache-control'),expected.cache);
-  const bytes=await first.text();
-  assert.equal(bytes,expected.bytes);
+  const served=await compareBuilt(first);
   const etag=first.headers.get('etag');
   const headers={'If-None-Match':etag||'"synthetic-validator"'};
   const repeated=await read(headers);
   assert.ok(repeated.status===200||(etag&&repeated.status===304));
-  if(repeated.status===200)assert.equal(await repeated.text(),bytes);
+  if(repeated.status===200)await compareBuilt(repeated);
   else assert.equal(await repeated.text(),'');
+  const revoke=served.items.find(row=>row.id!==id(10))?.id;
+  assert.ok(revoke);
   await rejectBriefing(revoke);
-  const withdrawn=await read(headers);
-  assert.equal(withdrawn.status,200);
-  assert.equal(withdrawn.headers.get('cache-control'),expected.cache);
-  assert.ok(!(await withdrawn.json()).items.some(row=>row.id===revoke));
+  const withdrawn=await compareBuilt(await read(headers));
+  assert.ok(!withdrawn.items.some(row=>row.id===revoke));
   const invalid=await fetch(origin+rankingPath+'?scope=city',{signal:AbortSignal.timeout(10000)});
   assert.equal(invalid.status,400);
-  console.log(JSON.stringify({fixture:'built Top Three HTTP',conditionalStatus:repeated.status,etag:!!etag,withdrawalStatus:withdrawn.status}));
+  console.log(JSON.stringify({fixture:'built Top Three HTTP',conditionalStatus:repeated.status,etag:!!etag,withdrawalStatus:200}));
+  return revoke;
 }
 
 const stories=[
@@ -521,8 +543,7 @@ async function checkRanking(before,after){
   await qualify('equal publication time and one publisher',{},()=>true,70);
   cache.set(signature,cached);
 
-  const firstLead=current.items.find(row=>row.id!==id(10)).id;
-  await builtHomepage({expected:response,revoke:firstLead});
+  const firstLead=await builtHomepage({baseline:before,cacheControl:response.cache});
   const withdrawn=await pair('',{'If-None-Match':'"synthetic-validator"'});
   assert.equal(withdrawn.data.status,200);
   assert.ok(!JSON.parse(withdrawn.data.bytes).items.some(row=>row.id===firstLead));
