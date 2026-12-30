@@ -1,5 +1,5 @@
-import json,unittest,urllib.error
-from briefing_failure import failure_category, failure_label
+import io,json,unittest,urllib.error
+from briefing_failure import failure_category, failure_label, remember_result_rejection
 from model_runtime import ModelBusy
 
 class BriefingFailureTests(unittest.TestCase):
@@ -25,3 +25,24 @@ class BriefingFailureTests(unittest.TestCase):
         self.assertEqual(failure_label(error, 'persist'), 'http_error:persist:http_502')
         self.assertEqual(failure_label(RuntimeError('private token'), 'secret phase'), 'unclassified:unknown')
         self.assertLess(len(failure_label(error, 'archive')),100)
+
+    def test_only_exact_bounded_result_rejections_get_a_specific_category(self):
+        message = 'Briefing must be in English; output held for review.'
+        for status, body, content_type, length, reason in [
+            (422, {'error': message}, 'application/json', None, 'briefing_language_guard'),
+            (422, {'error': message, 'other': 'withheld'}, 'application/json', None, 'http_error'),
+            (422, {'error': 'synthetic secret'}, 'application/json', None, 'http_error'),
+            (422, {'error': message}, 'text/html', None, 'http_error'),
+            (422, {'error': message}, 'application/json', 2048, 'http_error'),
+            (422, {'error': message}, 'application/json', 3, 'http_error'),
+            (400, {'error': message}, 'application/json', None, 'http_error'),
+        ]:
+            with self.subTest(status=status, reason=reason, length=length):
+                raw = json.dumps(body).encode()
+                error = urllib.error.HTTPError('http://fixture', status, '', {
+                    'Content-Type': content_type, 'Content-Length': str(length if length is not None else len(raw)),
+                }, io.BytesIO(raw))
+                remember_result_rejection(error)
+                self.assertEqual(failure_category(error, 'persist'), reason)
+                self.assertEqual(failure_category(error, 'pinned'), 'http_error')
+                self.assertNotIn('synthetic secret', failure_label(error, 'persist'))
