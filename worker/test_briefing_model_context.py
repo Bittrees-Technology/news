@@ -11,6 +11,7 @@ from email.message import Message
 from unittest.mock import patch
 
 from briefing_failure import failure_label
+from briefing_quality import BRIEFING_RESPONSE_TOKENS, briefing_request
 from briefing_recovery import transient
 from model_runtime import ModelBusy, ModelContextExceeded, completion
 from model_supervisor import Supervisor, completion_response
@@ -162,3 +163,73 @@ class BriefingModelContextTests(unittest.TestCase):
             }),
         ])
         self.assertFalse((self.state / '.local/state/bittrees-news/generation-pending.json').exists())
+
+    def budgeted_upstream(self, count_result, *, cap=600, mode='production', task='briefing', enabled=True):
+        model = self.registry['models']['fake']
+        model.update(endpoint='http://127.0.0.1:8081/v1', context=4096,
+                     max_tokens=cap, briefing_token_budget=enabled)
+        evidence = 'A decisão está em revisão. 東京の資料には日付と制約がある。 ' * 120
+        prompt = briefing_request(
+            {'title': 'Notícia em Évora', 'kind': 'article', 'published_at': '2026-12-29'},
+            evidence, 'fake',
+        )
+        self.assertEqual(json.loads(prompt['messages'][1]['content'])['evidence'], evidence)
+        event = {'choices': [{'finish_reason': 'stop'}]}
+        with (patch('model_supervisor.read_registry', return_value=self.registry),
+              patch('model_supervisor.model_slot', return_value=nullcontext()),
+              patch.object(self.supervisor, 'prepare'),
+              patch('model_supervisor.urllib.request.build_opener') as opener,
+              patch('model_supervisor.urllib.request.urlopen', return_value=io.BytesIO(json.dumps(event).encode())) as generate):
+            tok = opener.return_value.open
+            tok.side_effect = count_result if isinstance(count_result, BaseException) else None
+            if tok.side_effect is None:
+                raw = count_result if isinstance(count_result, bytes) else json.dumps(count_result).encode()
+                tok.return_value = io.BytesIO(raw)
+            try:
+                status, result = completion_response(self.supervisor, prompt, mode, task)
+            except ModelBusy:
+                status, result = 503, {}
+            counted = tok.call_args.args[0] if tok.called else None
+            sent = generate.call_args.args[0] if generate.called else None
+            self.assertLessEqual(tok.call_count, 1)
+            self.assertLessEqual(generate.call_count, 1)
+            if counted:
+                self.assertEqual(counted.full_url, 'http://127.0.0.1:8081/v1/chat/completions/input_tokens')
+                self.assertEqual(tok.call_args.kwargs, {'timeout': 2})
+            if sent and counted:
+                self.assertEqual(counted.data, sent.data)
+            if sent:
+                self.assertEqual(json.loads(sent.data)['response_format'], prompt['response_format'])
+            return status, result, counted, sent
+
+    def test_exact_budget_preserves_the_full_completion_and_context_margin(self):
+        def counted(tokens):
+            return {'object': 'response.input_tokens', 'input_tokens': tokens}
+        status, _, probe, sent = self.budgeted_upstream(counted(4096 - BRIEFING_RESPONSE_TOKENS - 1))
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(probe)
+        self.assertEqual(json.loads(sent.data)['max_tokens'], 448)
+        for size in (4096 - BRIEFING_RESPONSE_TOKENS, 4728, 13914):
+            status, response, probe, sent = self.budgeted_upstream(counted(size))
+            self.assertEqual((status, response), (413, {'error': 'briefing_context_exceeded'}))
+            self.assertIsNotNone(probe)
+            self.assertIsNone(sent)
+
+    def test_unknown_budget_never_falls_through_to_inference(self):
+        for result in (TimeoutError(), b'not JSON', b' ' * 513, {}, {'object': 'response.input_tokens', 'input_tokens': True}):
+            with self.subTest(result=type(result)):
+                status, _, probe, sent = self.budgeted_upstream(result)
+                self.assertEqual(status, 503)
+                self.assertIsNotNone(probe)
+                self.assertIsNone(sent)
+        status, _, probe, sent = self.budgeted_upstream({}, cap=447)
+        self.assertEqual(status, 503)
+        self.assertIsNone(probe)
+        self.assertIsNone(sent)
+
+    def test_budget_checker_is_opt_in_for_production_briefings_only(self):
+        for setup in ({'enabled': False}, {'task': 'translation'}, {'mode': 'benchmark'}):
+            status, _, probe, sent = self.budgeted_upstream({}, **setup)
+            self.assertEqual(status, 200)
+            self.assertIsNone(probe)
+            self.assertIsNotNone(sent)
