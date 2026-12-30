@@ -49,11 +49,26 @@ function loader(source){
   './top-three-public':{async publicTopThree(preference,at){
    assert.equal(preference,globalEdition);assert.equal(at.toISOString(),clock);
    return {items:[ranked]};
+  },async publicLeadCandidates(preference,at){
+   assert.equal(preference,globalEdition);assert.equal(at.toISOString(),clock);
+   return {shortlist:[ranked]};
+  },displayedTopThree(preference,candidates,items){
+   assert.equal(preference,globalEdition);assert.deepEqual(items,candidates.shortlist);
+   return {items};
   }},
   './top-three':{globalEdition},
   './public-feed':{async publicFeedBatch(snapshot,before,category,balanced){
    assert.deepEqual([snapshot,before,category,balanced],[clock,null,'all',true]);
    return {items:[ranked,feed],next:'stable-cursor'};
+  },async publicFeedWindow(snapshot,before,category,balanced){
+   assert.deepEqual([snapshot,before,category,balanced],[clock,null,'all',true]);
+   return [ranked,feed];
+  },async feedDisplays(lanes){
+   assert.deepEqual(lanes,[[ranked],[ranked,feed]]);
+   return lanes;
+  },publicFeedPage(window,items,snapshot){
+   assert.deepEqual(items,window);assert.equal(snapshot,clock);
+   return {items,next:'stable-cursor'};
   }},
   './feed-order':{feedOrder},
  };

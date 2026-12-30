@@ -19,13 +19,21 @@ const liveCandidates=unstable_cache(async(snapshot:string)=>{
  return (await pool().query(`SELECT ${rankingColumns} FROM items WHERE owner_id IS NULL AND kind='article' AND published_at>$1::timestamptz-interval '24 hours' AND published_at<=$1 AND fetched_at<=$1 ORDER BY published_at DESC,id`,[snapshot])).rows;
 },['top-three-live-candidates-v3'],{revalidate:60});
 export const publicInterestLearning=unstable_cache(readInterestLearning,['top-three-interest-v1'],{revalidate:300});
-export async function publicTopThree(preference:EditionPreference,at=new Date()){
+export async function publicLeadCandidates(preference:EditionPreference,at=new Date()){
  const snapshot=new Date(Math.floor(+at/60000)*60000).toISOString();
  const [items,learning]=await Promise.all([liveCandidates(snapshot),publicInterestLearning().catch(()=>undefined)]);
  const shortlist=rankEditorialCandidates(items,preference,new Date(snapshot),learning).slice(0,120);
- const display=await feedDisplay(shortlist),byId=new Map(display.map(i=>[i.id,i]));
+ return {shortlist,snapshot,learning};
+}
+export function displayedTopThree(preference:EditionPreference,{shortlist,snapshot,learning}:Awaited<ReturnType<typeof publicLeadCandidates>>,display:Item[]){
+ const byId=new Map(display.map(i=>[i.id,i]));
  const result=selectTopThree(shortlist.filter(i=>byId.has(i.id)),preference,new Date(snapshot),learning);
  return {...result,learning:{available:!!learning,windowDays:30,minReaders:5,minTopicVotes:20,maxAdjustment:6},items:result.items.map(i=>byId.get(i.id)!)};
+}
+
+export async function publicTopThree(preference:EditionPreference,at=new Date()){
+ const candidates=await publicLeadCandidates(preference,at);
+ return displayedTopThree(preference,candidates,await feedDisplay(candidates.shortlist));
 }
 
 export async function publicDailyEmailLeads(preference:EditionPreference,at:Date) {

@@ -90,7 +90,7 @@ export async function saveCoverage(actor:string,input:unknown){
     return {id:edit.id,version};
   });
 }
-export async function reviewedCoverage(items:Item[],channel:'web'|'email'):Promise<Item[]>{
+export async function reviewedCoverage<T extends Item>(items:T[],channel:'web'|'email'):Promise<T[]>{
   if(!items.length || process.env.NEWS_COVERAGE_WEB!=='1' || (channel==='email'&&process.env.NEWS_COVERAGE_EMAIL!=='1'))return items;
   const result=await pool().query(`WITH wanted AS (SELECT DISTINCT event FROM news_coverage_members WHERE item_id=ANY($1::text[]))
     SELECT e.id AS event_id,e.edit,e.version,i.id,i.source_id,i.title,i.kind,i.owner_id,i.excerpt,i.source_context,i.url,i.authors,i.published_at

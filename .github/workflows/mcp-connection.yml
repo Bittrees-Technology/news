@@ -37,7 +37,7 @@ jobs:
       - name: Homepage edition outbound bytes and payload parity
         timeout-minutes: 2
         run: |
-          if ! git cat-file -e '3d331ba6d1026990444ddeabb390821b4dffa2ce:lib/public-home.ts'; then
+          if ! git cat-file -e '3d331ba6d1026990444ddeabb390821b4dffa2ce:lib/public-home.ts' 2>/dev/null; then
             git fetch --no-tags --depth=1 origin '3d331ba6d1026990444ddeabb390821b4dffa2ce'
           fi
           npx tsx scripts/checks/home-edition-projection.mjs
@@ -54,6 +54,15 @@ jobs:
           APP_URL: http://127.0.0.1:3070
           AUTH_SECRET: ci-only-news-session-proof-test-secret
       - run: npm run build
+      - name: Homepage shared display approval and protocol parity
+        timeout-minutes: 2
+        run: |
+          if ! git cat-file -e 'fc520142f168bb543cd0253bc032d07ee95ccc24:lib/public-home.ts' 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin 'fc520142f168bb543cd0253bc032d07ee95ccc24'
+          fi
+          node scripts/checks/home-shared-display.cjs
+        env:
+          NEWS_HOME_DISPLAY_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
       - name: Warm Briefings order, approval and protocol parity
         timeout-minutes: 2
         run: |
@@ -87,7 +96,7 @@ jobs:
       - name: Initial collector claims on disposable PostgreSQL
         timeout-minutes: 2
         run: |
-          if ! git cat-file -e 'c35d0ebc012eadc1f2b81ac0e82400912dcdcc30:lib/collect.ts'; then
+          if ! git cat-file -e 'c35d0ebc012eadc1f2b81ac0e82400912dcdcc30:lib/collect.ts' 2>/dev/null; then
             git fetch --no-tags --depth=1 origin 'c35d0ebc012eadc1f2b81ac0e82400912dcdcc30'
           fi
           npx tsx scripts/checks/collector-first-claims.mjs

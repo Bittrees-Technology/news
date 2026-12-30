@@ -1,9 +1,9 @@
 import type {Edition} from './model';
 import {unstable_cache} from 'next/cache';
 import {pool} from './db';
-import {publicTopThree} from './top-three-public';
+import {displayedTopThree,publicLeadCandidates} from './top-three-public';
 import {globalEdition} from './top-three';
-import {publicFeedBatch} from './public-feed';
+import {feedDisplays,publicFeedPage,publicFeedWindow} from './public-feed';
 import {feedOrder} from './feed-order';
 type HomeEdition = Omit<Edition,'data'> & {
  prepared_at:string;
@@ -24,9 +24,11 @@ async function latestHomeEdition(){
 // Public editorial data only. Session verification and preferences remain outside.
 export const publicHome=unstable_cache(async():Promise<Edition|null>=>{
  const snapshot=new Date().toISOString();
- const [edition,ranked,batch]=await Promise.all([latestHomeEdition(),publicTopThree(globalEdition,new Date(snapshot)),publicFeedBatch(snapshot,null,'all',true)]);
+ const [edition,ranking,window]=await Promise.all([latestHomeEdition(),publicLeadCandidates(globalEdition,new Date(snapshot)),publicFeedWindow(snapshot,null,'all',true)]);
  if(!edition)return null;
- const leads=ranked.items;
+ const [rankedDisplay,feedDisplay]=await feedDisplays([ranking.shortlist,window.slice(0,120)]);
+ const leads=displayedTopThree(globalEdition,ranking,rankedDisplay).items;
+ const batch=publicFeedPage(window,feedDisplay,snapshot);
  const leadIds=leads.map(i=>i.id);
  return JSON.parse(JSON.stringify({...edition,data:{...edition.data,items:feedOrder([...leads,...batch.items],leadIds)},feedPage:{next:batch.next,snapshot,leadIds,balanced:true}}));
 },['public-home-v6'],{revalidate:30});
