@@ -66,8 +66,11 @@ def api(config, action, data, open_response=urlopen):
 
 
 def checkpoint(file):
+    """Return None for a zero-byte checkpoint that must stay untouched."""
     try:
         with file.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size == 0:
+                return None
             value = decode_json(stream, 256 * 1024)
     except FileNotFoundError:
         return []
@@ -103,6 +106,10 @@ def run_cycle(config, state, idle_polling, open_response=urlopen):
         phase = "checkpoint_read"
         file = state / (job["id"].replace(":", "-") + "-grounded.json")
         stories = checkpoint(file)
+        save_progress = stories is not None
+        if not save_progress:
+            logging.warning("Editor empty checkpoint retained; rebuilding excerpts from current claim")
+            stories = []
         phase = "curation"
         # Respect server ranking and keep only passages still in current evidence.
         by_id = {}
@@ -122,10 +129,13 @@ def run_cycle(config, state, idle_polling, open_response=urlopen):
             if len(text) < 10:
                 continue
             stories.append({"id": item["id"], "summary": text})
-            phase = "checkpoint_write"
-            save_checkpoint(file, stories)
+            if save_progress:
+                phase = "checkpoint_write"
+                save_checkpoint(file, stories)
+                phase = "curation"
             logging.info("Prepared story %s of %s", len(stories), len(chosen))
-            phase = "curation"
+        if not save_progress and len(stories) < 3:
+            raise EditorFailure("insufficient_grounded_stories")
         brief = ("The Bittrees News desk selected " + str(len(stories)) + " source-linked stories across "
                  + ", ".join(dict.fromkeys(item["topic"] for item in chosen))
                  + ". Summaries retain source wording; follow each link for the full report.")
