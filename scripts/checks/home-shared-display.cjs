@@ -38,6 +38,8 @@ async function loader(candidate) {
     bundle:true,write:false,logLevel:'silent',external:['pg','pg-native','cloudflare:sockets'],
     stdin:{contents:[
       'export {publicHome} from "./lib/public-home";',
+      'export * as display from "./lib/public-feed";',
+      'export {articleRevision} from "./lib/coverage-review";',
       'export {GET as feed} from "./app/api/feed/route";',
       'export {publicTopThree} from "./lib/top-three-public";',
       'export {globalEdition} from "./lib/top-three";',
@@ -48,7 +50,15 @@ async function loader(candidate) {
     ].join('\n'),resolveDir:root},
     plugins:[{name:'fixture-cache',setup(b){
       b.onResolve({filter:/^next\/cache$/},args=>({path:args.path,namespace:'fixture'}));
-      b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'exports.unstable_cache = fn => fn;'}));
+      b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:`
+        exports.unstable_cache = (fn, key) => async (...args) => {
+          const cache = global.homeDisplayLeadCache;
+          if (!cache || key[0] !== 'top-three-live-candidates-v3') return fn(...args);
+          const signature = JSON.stringify(args);
+          if (!cache.has(signature)) cache.set(signature, await fn(...args));
+          return cache.get(signature);
+        };
+      `}));
       b.onLoad({filter:/(public-home|public-feed|top-three-public|coverage-store)\.ts$/},args=>{
         const file=relative(root,args.path);
         if(!candidate && Object.hasOwn(originals,file))return {contents:originals[file],loader:'ts',resolveDir:dirname(args.path)};
@@ -100,6 +110,15 @@ async function sampleExecution(statements) {
 
 const sources=['bbc-world','un-news','the-guardian-world','al-jazeera','dw-world','france24','propublica','techdirt','plos-one'];
 const englishName='SYNTHETIC HOMEPAGE';
+const reviewer='00000000-0000-4000-8000-000000000002';
+const documentQuery=row=>row.sql.includes('JOIN story_documents s ON s.item_id=i.id');
+
+async function saveRows(items){
+  const packed=JSON.stringify(items);
+  await database.query("INSERT INTO items(id,source_id,kind,title,url,topic,excerpt,published_at,fetched_at,source_context,owner_id) SELECT id,source_id,kind,title,url,'Science',excerpt,t,t,excerpt,owner FROM jsonb_to_recordset($1::jsonb) x(id text,source_id text,kind text,title text,url text,excerpt text,t timestamptz,owner uuid)",[packed]);
+  await database.query("INSERT INTO story_documents(item_id,document,generated_at) SELECT id,document,t FROM jsonb_to_recordset($1::jsonb) x(id text,document jsonb,t timestamptz) WHERE document IS NOT NULL",[packed]);
+}
+
 async function seed(lib){
   await database.query(lib.schema);
   const items=[];
@@ -123,9 +142,7 @@ async function seed(lib){
     items.push(item);
   }
   await database.query("INSERT INTO accounts(id) VALUES ('00000000-0000-4000-8000-000000000001')");
-  const packed=JSON.stringify(items);
-  await database.query("INSERT INTO items(id,source_id,kind,title,url,topic,excerpt,published_at,fetched_at,source_context,owner_id) SELECT id,source_id,kind,title,url,'Science',excerpt,t,t,excerpt,owner FROM jsonb_to_recordset($1::jsonb) x(id text,source_id text,kind text,title text,url text,excerpt text,t timestamptz,owner uuid)",[packed]);
-  await database.query("INSERT INTO story_documents(item_id,document,generated_at) SELECT id,document,t FROM jsonb_to_recordset($1::jsonb) x(id text,document jsonb,t timestamptz) WHERE document IS NOT NULL",[packed]);
+  await saveRows(items);
   await database.query("INSERT INTO editions(id,publish_at,published_at,brief,data) VALUES ('current',$1,$1,'Publication fixture',$2)",[timestamp(70),JSON.stringify({items:[],mode:'fixture',feedsOk:0,feedsFailed:0})]);
   for(let n=10;n<=14;n++){
     const item=items[n-1],key=lib.translationKey(item);
@@ -187,6 +204,159 @@ async function builtHomepage() {
   }
 }
 
+async function compareExecution(b,a) {
+  const samples={before:[],after:[]};
+  for(let i=0;i<9;i++){
+    for(const lane of i%2?[['after',a],['before',b]]:[['before',b],['after',a]]){
+      samples[lane[0]].push(await sampleExecution(lane[1].statements));
+    }
+  }
+  const median=values=>values.sort((x,y)=>x-y)[Math.floor(values.length/2)];
+  return {before:median(samples.before),after:median(samples.after)};
+}
+
+async function sameDisplay(before,after,lanes){
+  const legacy=await serve(()=>Promise.all(lanes.map(lane=>before.display.feedDisplay(lane))));
+  const candidate=await serve(()=>after.display.feedDisplays(lanes));
+  equals(legacy,candidate);
+  return candidate.data;
+}
+
+async function approveTranslation(lib,item,title){
+  const key=lib.translationKey(item);
+  const payload={title:item.title,summary:item.summary||item.excerpt};
+  const result={language:'pt',title,summary:'The government documented a newly approved measure 10.',model:'fixture'};
+  const note=JSON.stringify({fingerprint:lib.translationFingerprint(key,payload,result)});
+  await database.query("INSERT INTO translations(key,payload,result,status) VALUES($1,$2,$3,'done') ON CONFLICT(key) DO UPDATE SET payload=EXCLUDED.payload,result=EXCLUDED.result,status='done'",[key,payload,result]);
+  await database.query("INSERT INTO quality_reviews(task,artifact_id,actor,category,note) VALUES('translation',$1,$2,'translation_approved',$3) ON CONFLICT(task,artifact_id) DO UPDATE SET category='translation_approved',note=EXCLUDED.note",[key,reviewer,note]);
+  return key;
+}
+
+async function distinctRevisions(before,after){
+  const id10=id(10);
+  const item=async()=>(await database.query("SELECT * FROM items WHERE id=$1",[id10])).rows[0];
+  const cached=await item();
+  const oldKey=await approveTranslation(before,cached,'SYNTHETIC OLD APPROVED 10');
+  const title='O governo aprovou outra medida 10';
+  const excerpt='O governo anunciou outra medida recentemente. 10';
+  await database.query("UPDATE items SET title=$2,excerpt=$3,source_context=$3,source_id='p-blico' WHERE id=$1",[id10,title,excerpt]);
+  const fresh=await item();
+  assert.notEqual(fresh.source_id,cached.source_id);
+  const current=(await database.query("SELECT document FROM story_documents WHERE item_id=$1",[id10])).rows[0].document;
+  await database.query("UPDATE story_documents SET document=$2 WHERE item_id=$1",[id10,{...current,title,evidence:before.sourceEvidence(fresh)}]);
+  const newKey=await approveTranslation(before,fresh,'SYNTHETIC FRESH APPROVED 10');
+  assert.notEqual(oldKey,newKey);
+  const lanes=[[cached,cached],[fresh,fresh]];
+  const shown=await sameDisplay(before,after,lanes);
+  assert.deepEqual(shown.map(l=>l.map(row=>[row.title,row.translation_key])),[
+    Array(2).fill(['SYNTHETIC OLD APPROVED 10',oldKey]),Array(2).fill(['SYNTHETIC FRESH APPROVED 10',newKey]),
+  ]);
+  assert.ok(shown.flat().every(row=>!Object.hasOwn(row,'lane')));
+  await database.query("UPDATE quality_reviews SET category='translation_rejected' WHERE task='translation' AND artifact_id=$1",[oldKey]);
+  const revoked=await sameDisplay(before,after,lanes);
+  assert.equal(revoked[0].length,0);
+  assert.equal(revoked[1].length,2);
+  assert.ok(revoked[1].every(row=>row.translation_key===newKey));
+  assert.deepEqual(await sameDisplay(before,after,[[],[fresh]]),[[],[revoked[1][0]]]);
+  assert.deepEqual(await sameDisplay(before,after,[[fresh],[]]),[[revoked[1][0]],[]]);
+  await database.query("UPDATE story_documents SET document=jsonb_set(document,'{evidence,revision}',to_jsonb('obsolete'::text)) WHERE item_id=$1",[id10]);
+  assert.deepEqual(await sameDisplay(before,after,lanes),[[],[]]);
+  await database.query("UPDATE story_documents SET document=$2 WHERE item_id=$1",[id10,{...current,title,evidence:before.sourceEvidence(fresh)}]);
+  await database.query("INSERT INTO quality_reviews(task,artifact_id,actor,category,note) VALUES('briefing_semantics',$1,$2,'briefing_rejected','synthetic hold on current revision')",[id10,reviewer]);
+  assert.deepEqual(await sameDisplay(before,after,lanes),[[],[]]);
+}
+
+function recentRow(lib,n,family,minutes){
+  const t=timestamp(minutes);
+  const item={id:id(n),source_id:family,kind:'article',url:'https://example.invalid/cohort/'+n,t,
+    title:'SYNTHETIC HOME COHORT notice '+n,
+    excerpt:'The original published report includes recorded context and methodology '+n+'. '+('Detailed evidence and methodology for the public notice. '.repeat(22))};
+  return {...item,document:{version:2,kind:item.kind,title:item.title,publicationPolicy:'first-draft-v1',
+    evidence:lib.sourceEvidence(item),source:{url:item.url,publishedAt:t,authors:[]},generatedAt:t,model:'fixture',
+    briefing:{overview:'The published evidence reports a measurable local development and describes the methodology used.',
+      points:['The publisher described the exact context of the update.'],context:'The original description is retained for review.',
+      limitations:'The report did not provide outside confirmation.'}}};
+}
+
+async function addCoverage(lib,keys){
+  const event=randomUUID();
+  const rows=(await database.query('SELECT * FROM items WHERE id=ANY($1::text[]) ORDER BY id',[keys])).rows;
+  assert.equal(rows.length,2);
+  const title='SYNTHETIC CROSS-LANE COVERAGE';
+  const edit={id:event,version:1,state:'approved',title,
+    reports:rows.map(row=>({id:row.id,revision:lib.articleRevision(row),origin:row.source_id})),claims:[]};
+  await database.query('INSERT INTO news_coverage_events(id,version,edit) VALUES($1,1,$2)',[event,edit]);
+  await database.query('INSERT INTO news_coverage_members(item_id,event) SELECT unnest($1::text[]),$2',[keys,event]);
+  return {rows,title,event};
+}
+
+async function laneMeasurement(before,after,scope,expectedOverlap){
+  const baseline=await serve(before.publicHome),candidate=await serve(after.publicHome);
+  equals(baseline,candidate);
+  assert.ok(candidate.data.feedPage.next);
+  assert.ok(candidate.data.feedPage.leadIds.length>0);
+  const docs=baseline.statements.filter(documentQuery);
+  const merged=candidate.statements.filter(documentQuery);
+  assert.equal(docs.length,2);
+  assert.equal(merged.length,1);
+  const overlap=docs[0].args[0].filter(key=>docs[1].args[0].includes(key)).length;
+  assert.ok(expectedOverlap(overlap),scope+' unexpected overlap: '+overlap);
+  const expectedUnique=new Set(docs.flatMap(row=>row.args[0])).size;
+  assert.equal(new Set(merged[0].args[0]).size,expectedUnique);
+  assert.equal(merged[0].args[0].length,docs.reduce((sum,row)=>sum+row.args[0].length,0));
+  assert.ok(candidate.wire.queries<=baseline.wire.queries-3);
+  assert.ok(candidate.wire.outbound<=baseline.wire.outbound);
+  assert.ok(candidate.wire.inbound<baseline.wire.inbound);
+  const execution=await compareExecution(baseline,candidate);
+  console.log(JSON.stringify({fixture:scope,overlap,baselineDocumentKeys:docs.map(row=>row.args[0].length),
+    candidateDocumentKeys:merged[0].args[0].length,expectedUnique,before:baseline.wire,after:candidate.wire,
+    postgresExecutionMs:execution}));
+  assert.ok(execution.after<=execution.before*1.10+0.35,scope+' combined queries add material execution work');
+  return candidate.data;
+}
+
+async function lowOverlap(before,after){
+  await database.query('TRUNCATE items,news_coverage_events,news_coverage_members CASCADE');
+  const arrivals=(size,start,first,step)=>Array.from({length:size},(_,i)=>
+    recentRow(before,start+i,sources[i%sources.length],first+i*step));
+  await saveRows(arrivals(120,1001,749,4));
+  const leadCache=new Map();
+  global.homeDisplayLeadCache=leadCache;
+  const primed=await serve(before.publicHome);
+  assert.ok(primed.data.feedPage.leadIds.length>0);
+  const [signature]=leadCache.keys();
+  const cached=leadCache.get(signature);
+  assert.equal(cached.length,120);
+  await saveRows(arrivals(112,1,65,5));
+  const group=await addCoverage(before,[id(1),id(1050)]);
+  await database.query('ANALYZE items; ANALYZE story_documents; ANALYZE news_coverage_members');
+  const sparse=await laneMeasurement(before,after,'homepage sparse overlap',count=>count>0&&count<=15);
+  assert.equal(sparse.data.items.find(row=>row.id===id(1))?.coverage?.title,group.title);
+  await saveRows(arrivals(13,113,625,5));
+  await database.query('ANALYZE items; ANALYZE story_documents');
+  const disjoint=await laneMeasurement(before,after,'homepage disjoint cohorts',count=>count===0);
+  assert.equal(disjoint.data.items.find(row=>row.id===id(1))?.coverage?.title,group.title);
+  const crossed=await sameDisplay(before,after,[[group.rows[0]],[group.rows[1]]]);
+  assert.deepEqual(crossed.map(lane=>lane[0]?.coverage?.reports.map(report=>report.id)),[[id(1),id(1050)],[id(1),id(1050)]]);
+  await database.query('DELETE FROM news_coverage_members WHERE event=$1',[group.event]);
+  const removed=await sameDisplay(before,after,[[group.rows[0]],[group.rows[1]]]);
+  assert.ok(removed.every(lane=>lane.length===1&&!lane[0].coverage));
+  leadCache.set(signature,[]);
+  const emptyLeadBaseline=await serve(before.publicHome),emptyLeadCandidate=await serve(after.publicHome);
+  equals(emptyLeadBaseline,emptyLeadCandidate);
+  assert.equal(emptyLeadCandidate.data.feedPage.leadIds.length,0);
+  assert.ok(emptyLeadCandidate.data.data.items.length>0);
+  await database.query('DELETE FROM editions');
+  const missingBaseline=await serve(before.publicHome),missingCandidate=await serve(after.publicHome);
+  equals(missingBaseline,missingCandidate);
+  assert.equal(missingCandidate.data,null);
+  assert.equal(missingCandidate.statements.filter(documentQuery).length,0);
+  delete global.homeDisplayLeadCache;
+  console.log(JSON.stringify({fixture:'homepage edge cohorts',crossLaneCoverage:true,coverageWithdrawal:true,
+    missingEdition:true,emptyLead:true,emptyFeedDisplay:true,exactDifferentRevision:true,oldTranslationRevoked:true,
+    currentEvidenceDenied:true,currentSemanticHold:true}));
+}
+
 async function main(){
   const before=await loader(false),after=await loader(true);
   await admin.query('CREATE SCHEMA '+namespace);
@@ -206,15 +376,8 @@ async function main(){
   assert.ok(overlap>=10,'exercise overlap in real ranking and feed selection');
   assert.ok(b.wire.queries-a.wire.queries>=3);
   assert.ok(b.wire.outbound-a.wire.outbound>=20000,'exercise meaningful saved transfer');
-  const samples={before:[],after:[]};
-  for(let i=0;i<9;i++){
-    for(const lane of i%2?[['after',a],['before',b]]:[['before',b],['after',a]]){
-      samples[lane[0]].push(await sampleExecution(lane[1].statements));
-    }
-  }
-  const median=values=>values.sort((x,y)=>x-y)[Math.floor(values.length/2)];
-  const executionMs={before:median(samples.before),after:median(samples.after)};
-  assert.ok(executionMs.after <= executionMs.before*1.10+0.25,'combined plans must not add material CPU work');
+  const executionMs=await compareExecution(b,a);
+  assert.ok(executionMs.after<=executionMs.before*1.10+0.25,'combined plans must not add material CPU work');
   const options={snapshot:a.data.feedPage.snapshot,category:'all',balanced:'1',before:a.data.feedPage.next};
   const nextB=await serve(apiCall(before.feed,options)),nextA=await serve(apiCall(after.feed,options));
   equals(nextB,nextA);
@@ -242,10 +405,13 @@ async function main(){
   console.log(JSON.stringify({fixture:'homepage shared authority projection',overlappingItems:overlap,
     before:b.wire,after:a.wire,postgresExecutionMs:executionMs,next:true,filters:true,withdrawn:true,
     translationRevoked:true,invalidAuthority:true,productionModeHtml:true}));
+  await distinctRevisions(before,after);
+  await lowOverlap(before,after);
 }
 main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{
   client?.release();
   delete global.newsPool;
+  delete global.homeDisplayLeadCache;
   await database.end();
   await admin.query('DROP SCHEMA IF EXISTS '+namespace+' CASCADE');
   await admin.end();
