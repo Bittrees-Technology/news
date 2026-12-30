@@ -99,7 +99,17 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
   }catch(error){if(!committed)await client.query('ROLLBACK');throw error;}
   finally{client.release();}
  }
- const writer=createSemanticWriters({transaction,store:{
+ const collectionIdentity={issuer:'fixture:supervisor',principal:'fixture:single-collector',
+  workloadRevision:'3'.repeat(64),policyRevision:'4'.repeat(64)};
+ let grantOverride:Record<string,unknown>={},denyAfterWrites:number|null=null;
+ const makeWriter=(withBinding=true)=>createSemanticWriters({transaction,collectionBinding:withBinding?{
+  identity:collectionIdentity,
+  async verify(scope){
+   if(denyAfterWrites!==null&&publicWrites>denyAfterWrites)return null;
+   const now=Date.now();
+   return {...scope,...collectionIdentity,issuedAt:now,expiresAt:now+30000,...grantOverride};
+  },
+ }:undefined,store:{
   async read(){if(unreachable)throw Error('fixture barrier unavailable');return structuredClone(control);},
   async compareAndSwap({revision,next}){
    if(revision!==control.revision)return false;
@@ -115,6 +125,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
   const bound=await conn.query('SELECT 1 FROM items i WHERE i.owner_id IS NULL AND (EXISTS (SELECT 1 FROM fixture_writer_translation_origins o WHERE o.key=$1 AND o.item_id=i.id) OR EXISTS (SELECT 1 FROM news_briefing_translation_origins o WHERE o.translation_key=$1 AND o.item_id=i.id))',[key]);
   if(bound.rowCount!==1)throw Error('fixture is missing public translation authority');
  }});
+ let writer=makeWriter();
  const mirrors=['fixture-acer','fixture-offsite'];
  const stores=mirrors.map(id=>{
   const capacity={limitBytes:512000,occupiedOtherBytes:0,perFileOverheadBytes:24,reserveBytes:1000};
@@ -252,6 +263,66 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  assert.deepEqual(noop.result,{affectedIds:[]});
  assert.equal(await revision(provider.id),providerRevision);
  await publish(noop);
+
+ // The new caller starts unbound. An exact grant and current source lease
+ // protect both the database mutation and its independent publication fence.
+ const guarded=command(),scope={sourceId:'bbc-world',lease:randomUUID()};
+ const guardedItem:Item={...provider,id:'9'.repeat(64),source_id:scope.sourceId,
+  url:'https://example.invalid/guarded-collector'};
+ const collectGuarded=()=>writer.collectClaimedPublic(guarded,scope,[guardedItem],[guardedItem.id],signal);
+ const controlBefore=structuredClone(control),writesBefore=publicWrites;
+ await assert.rejects(makeWriter(false).collectClaimedPublic(guarded,scope,[guardedItem],[guardedItem.id],signal),/unavailable/);
+ for(const wrong of [
+  {audience:'fixture:read-only'}, {principal:'fixture:other-worker'}, {issuer:'fixture:untrusted'},
+  {workloadRevision:'5'.repeat(64)}, {policyRevision:'6'.repeat(64)}, {sourceId:'eco'},
+  {lease:randomUUID()}, {operationId:randomUUID()}, {expectedEpoch:guarded.expectedEpoch+1},
+  {expectedSourceRevision:'7'.repeat(64)}, {batchDigest:'0'.repeat(64)}, {expiresAt:Date.now()-1},
+  {issuedAt:Date.now()-60001,expiresAt:Date.now()+1}, {issuedAt:Date.now()+60000},
+ ]){
+  grantOverride=wrong;
+  await assert.rejects(collectGuarded(),/collector grant is unavailable/);
+ }
+ grantOverride={};
+ await assert.rejects(writer.collectClaimedPublic(guarded,scope,[{...guardedItem,source_id:'eco'}],[guardedItem.id],signal),/unavailable/);
+ assert.deepEqual(control,controlBefore);
+ assert.equal(publicWrites,writesBefore);
+ const setLease=(lease:string,expired=false)=>db.query(`INSERT INTO sources(id,collection_lease,collection_lease_until)
+  VALUES($1,$2,clock_timestamp()+((CASE WHEN $3::boolean THEN -60 ELSE 60 END)*interval '1 second'))
+  ON CONFLICT(id) DO UPDATE SET collection_lease=excluded.collection_lease,collection_lease_until=excluded.collection_lease_until`,
+  [scope.sourceId,lease,expired]);
+ await setLease(randomUUID());
+ await assert.rejects(collectGuarded(),/source lease is unavailable/);
+ await denied();
+ await setLease(scope.lease,true);
+ await assert.rejects(collectGuarded(),/source lease is unavailable/);
+ assert.equal(await revision(guardedItem.id),undefined);
+ assert.equal(publicWrites,writesBefore);
+ await setLease(scope.lease);
+ // Revoke the locally attested grant after the SQL write but before commit.
+ denyAfterWrites=publicWrites;
+ await assert.rejects(collectGuarded(),/collector grant is unavailable/);
+ denyAfterWrites=null;
+ await denied();
+ assert.equal(await revision(guardedItem.id),undefined);
+ assert.equal((await db.query('SELECT 1 FROM news_semantic_writer_receipts WHERE operation_id=$1',[guarded.operationId])).rowCount,0);
+ lostCommit=true;
+ await assert.rejects(collectGuarded(),/commit response lost/);
+ const savedRevision=await revision(guardedItem.id),savedWrites=publicWrites;
+ assert.ok(savedRevision);
+ await setLease(randomUUID()); // A replacement may not rerun an acknowledged or uncertain source write.
+ writer=makeWriter();
+ await denied();
+ const guardedReceipt=await collectGuarded();
+ assert.deepEqual(guardedReceipt.result,{affectedIds:[guardedItem.id]});
+ assert.equal(await revision(guardedItem.id),savedRevision);
+ assert.equal(publicWrites,savedWrites);
+ assert.equal((await db.query('SELECT 1 FROM news_semantic_writer_receipts WHERE operation_id=$1',[guarded.operationId])).rowCount,1);
+ grantOverride={principal:'fixture:other-worker'};
+ await assert.rejects(collectGuarded(),/collector grant is unavailable/);
+ grantOverride={};
+ await denied();
+ await publish(guardedReceipt);
+ console.log('Verified dormant collector binding, exact trusted workload and source lease, precommit revocation, rollback and lost-acknowledgment replay.');
 
  const due=await writer.previewTranslationEnqueue(authorize,signal);
  assert.ok(due.some(row=>row.item_id===enqueueId));
