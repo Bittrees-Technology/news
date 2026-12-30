@@ -495,7 +495,8 @@ async function collectorCommitRaceFixture(pool:Pool){
  let commitStarted:((pid:number)=>void)|undefined;
  let loseCommitAck=false;
  async function transaction<T>(callback:(db:PoolClient)=>Promise<T>){
-  const db=await pool.connect();let committed=false,journaled=false;
+  const db=await pool.connect();let committed=false;
+  const attempt={journaled:false};
   try{
    await db.query('BEGIN');
    await db.query('SET LOCAL search_path TO "'+namespace+'",public');
@@ -506,18 +507,18 @@ async function collectorCommitRaceFixture(pool:Pool){
       assert.equal(control.value.phase,'closed');
       publicWrites++;
      }
-     if(sql.trimStart().startsWith('INSERT INTO news_semantic_writer_receipts'))journaled=true;
+     if(sql.trimStart().startsWith('INSERT INTO news_semantic_writer_receipts'))attempt.journaled=true;
      return db.query(sql,params);
     };
    }});
    const result=await callback(guarded);
-   const started=journaled&&commitStarted;
+   const started=attempt.journaled?commitStarted:undefined;
    const pid=started?(await db.query('SELECT pg_backend_pid() AS pid')).rows[0].pid:0;
    const committing=db.query('COMMIT');
    if(started)started(pid);
    await committing;
    committed=true;
-   if(journaled&&loseCommitAck){loseCommitAck=false;throw Error('fixture collector commit response lost');}
+   if(attempt.journaled&&loseCommitAck){loseCommitAck=false;throw Error('fixture collector commit response lost');}
    return result;
   }catch(error){if(!committed)await db.query('ROLLBACK');throw error;}
   finally{db.release();}
@@ -612,10 +613,12 @@ async function collectorCommitRaceFixture(pool:Pool){
    override={policyRevision:'6'.repeat(64)}; // External authority advances while COMMIT is already executing.
    await denied();
   }finally{
-   await locker.query('SELECT pg_advisory_unlock($1::bigint)',[lockKey]);
-   locker.release();
-   commitStarted=undefined;
-   await pending?.catch(()=>{});
+   try{await locker.query('SELECT pg_advisory_unlock($1::bigint)',[lockKey]);}
+   finally{
+    locker.release();
+    commitStarted=undefined;
+    await pending?.catch(()=>{});
+   }
   }
   await assert.rejects(pending!,/collector commit response lost/);
   const committed=await rows();
