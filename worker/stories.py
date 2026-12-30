@@ -85,7 +85,11 @@ while True:
    try:record_editorial_metrics(state,config.get('last_model_used',config['model']),timings,[],failure_category(e,phase))
    except (OSError,ValueError,KeyError,TypeError):logging.warning('Local editorial telemetry unavailable')
   delay=recovery.delay()
-  if job and not pending.exists():
+  if (phase=='persist' and pending.exists() and isinstance(e,urllib.error.HTTPError) and e.code in (400,422)):
+   # A definite result rejection replaced the result journal with its lease-bound retry.
+   try:pending.flush()
+   except Exception:pass
+  elif job and not pending.exists():
    try:pending.save('retry',{'id':job['item_id'],'lease':job['lease'],'busy':isinstance(e,ModelBusy) or transient(e) or defer_archive_error(e,phase),'error':failure_label(e,phase)})
    except Exception:pass
  time.sleep(delay if delay is not None else briefing_delay(completed,config.get('briefing_success_pause_seconds',5)))

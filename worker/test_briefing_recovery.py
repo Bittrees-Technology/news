@@ -1,4 +1,4 @@
-import json, pathlib, tempfile, unittest, urllib.error
+import io, json, pathlib, tempfile, unittest, urllib.error
 from unittest.mock import Mock, patch
 from briefing_recovery import PendingWrite, Backoff, transient, model_ready
 from model_supervisor import Supervisor
@@ -24,6 +24,89 @@ class Recovery(unittest.TestCase):
    path=pathlib.Path(folder)/'pending.json'
    with self.assertRaises(urllib.error.HTTPError):PendingWrite(path,Mock(side_effect=http(400))).save('result',{})
    self.assertFalse(path.exists())
+
+ def test_recovered_result_rejection_replaces_journal_with_exact_retry(self):
+  with tempfile.TemporaryDirectory() as folder:
+   path=pathlib.Path(folder)/'pending.json'
+   data={'id':'a'*64,'lease':'f40566a2-7362-4c72-80bd-21fb36945afd','briefing':{'overview':'synthetic withheld proposal'}}
+   with self.assertRaises(urllib.error.HTTPError):
+    PendingWrite(path,Mock(side_effect=http(503))).save('result',data)
+   raw=json.dumps({'error':'Briefing must be in English; output held for review.'}).encode()
+   decline=urllib.error.HTTPError('http://fixture',422,'synthetic',{'Content-Type':'application/json','Content-Length':str(len(raw))},io.BytesIO(raw))
+   send=Mock(side_effect=decline)
+   with self.assertRaises(urllib.error.HTTPError):
+    PendingWrite(path,send).flush()
+   send.assert_called_once_with('result',data)
+   retry={'id':data['id'],'lease':data['lease'],'busy':False,'error':'briefing_language_guard:persist:http_422'}
+   self.assertEqual(json.loads(path.read_text()),{'route':'retry','data':retry})
+   self.assertNotIn('synthetic withheld proposal',path.read_text())
+   self.assertEqual(path.stat().st_mode&0o777,0o600)
+   with self.assertRaises(urllib.error.HTTPError):
+    PendingWrite(path,Mock(side_effect=http(503))).flush()
+   self.assertEqual(json.loads(path.read_text()),{'route':'retry','data':retry})
+   already_settled=Mock(side_effect=http(409))
+   PendingWrite(path,already_settled).flush()
+   already_settled.assert_called_once_with('retry',retry)
+   self.assertFalse(path.exists())
+
+ def test_recovered_rejection_settles_without_a_new_claim_or_model_call(self):
+  import runpy
+  class Finished(Exception):pass
+  with tempfile.TemporaryDirectory() as folder:
+   home=pathlib.Path(folder)
+   cfg=home/'.config/bittrees-news'
+   cfg.mkdir(parents=True)
+   (cfg/'editor.json').write_text(json.dumps({'site':'http://fixture','token':'fixture','model_url':'http://model/v1','model':'fixture'}))
+   pending=home/'.local/state/bittrees-news/generation-pending.json'
+   pending.parent.mkdir(parents=True)
+   data={'id':'a'*64,'lease':'f40566a2-7362-4c72-80bd-21fb36945afd','briefing':{'overview':'synthetic withheld proposal'}}
+   pending.write_text(json.dumps({'route':'result','data':data}))
+   events=[]
+   raw=json.dumps({'error':'Source evidence is an error message; briefing held for review'}).encode()
+   def request(req,**_):
+    route=req.full_url.rsplit('/',1)[-1]
+    events.append((route,json.loads(req.data)))
+    if route=='result':
+     raise urllib.error.HTTPError(req.full_url,422,'synthetic',{'Content-Type':'application/json','Content-Length':str(len(raw))},io.BytesIO(raw))
+    self.assertEqual(route,'retry')
+    return io.BytesIO(b'{"ok":true}')
+   with patch('pathlib.Path.home',return_value=home),patch('sys.argv',['stories.py']),patch('briefing_recovery.model_ready') as model_ready,patch('model_runtime.completion') as completion,patch('urllib.request.urlopen',side_effect=request),patch('time.sleep',side_effect=Finished),self.assertLogs(level='WARNING') as logs:
+    with self.assertRaises(Finished):
+     runpy.run_path(str(pathlib.Path(__file__).with_name('stories.py')),run_name='__main__')
+    model_ready.assert_not_called()
+    completion.assert_not_called()
+   self.assertEqual(events,[('result',data),('retry',{'id':data['id'],'lease':data['lease'],'busy':False,'error':'source_evidence_failure:persist:http_422'})])
+   self.assertIn('category=source_evidence_failure phase=persist',logs.output[0])
+   self.assertNotIn('synthetic',logs.output[0])
+   self.assertFalse(pending.exists())
+
+ def test_first_result_rejection_sends_one_retry_on_the_current_lease(self):
+  import hashlib, runpy
+  class Finished(Exception):pass
+  with tempfile.TemporaryDirectory() as folder:
+   home=pathlib.Path(folder)
+   cfg=home/'.config/bittrees-news'
+   cfg.mkdir(parents=True)
+   (cfg/'editor.json').write_text(json.dumps({'site':'http://fixture','token':'fixture','model_url':'http://model/v1','model':'fixture'}))
+   briefing={'overview':'The study enrolled 120 adults during 2025 and reported results for the specified observation period.', 'points':['The study enrolled 120 adults during 2025.'],'context':'The reported study examined adults during 2025.','limitations':'Long-term outcomes were not supplied in the source.'}
+   job={'item_id':'a'*64,'lease':'f40566a2-7362-4c72-80bd-21fb36945afd','kind':'article','source_id':'fixture','title':'A study','published_at':'2026-01-01','excerpt':'A study enrolled 120 adults during 2025.'}
+   job['job']={'version':1,'schemaVersion':1,'promptVersion':1,'scope':'public','task':'briefing','dependencies':['public-source-evidence'],'artifactId':job['item_id'],'lease':job['lease'],'deadline':'2099-01-01T00:00:00Z','contentRevision':hashlib.sha256(json.dumps([job['title'],job['excerpt']],separators=(',',':')).encode()).hexdigest()}
+   calls=[]
+   def request(req,**_):
+    route=req.full_url.rsplit('/',1)[-1]
+    calls.append((route,json.loads(req.data)))
+    if route=='claim':return io.BytesIO(json.dumps(job).encode())
+    if route=='result':raise http(422)
+    self.assertEqual(route,'retry')
+    return io.BytesIO(b'{"ok":true}')
+   with patch('pathlib.Path.home',return_value=home),patch('sys.argv',['stories.py']),patch('briefing_recovery.model_ready',return_value=True),patch('model_runtime.completion',return_value={'choices':[{'message':{'content':json.dumps(briefing)}}]}) as complete,patch('urllib.request.urlopen',side_effect=request),patch('time.sleep',side_effect=Finished):
+    with self.assertRaises(Finished):
+     runpy.run_path(str(pathlib.Path(__file__).with_name('stories.py')),run_name='__main__')
+    complete.assert_called_once()
+   self.assertEqual([route for route,_ in calls],['claim','result','retry'])
+   self.assertEqual(calls[-1][1],{'id':job['item_id'],'lease':job['lease'],'busy':False,'error':'http_error:persist:http_422'})
+   self.assertFalse((home/'.local/state/bittrees-news/generation-pending.json').exists())
+
  def test_auth_failure_is_not_bypassed(self):
   with tempfile.TemporaryDirectory() as folder:
    path=pathlib.Path(folder)/'pending.json'
