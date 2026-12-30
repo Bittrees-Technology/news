@@ -121,16 +121,18 @@ try{
  // Actual built Next handler. The server sees only the disposable schema.
  const require=createRequire(import.meta.url);
  const bin=require.resolve('next/dist/bin/next');
- server=spawn(process.execPath,[bin,'start','--hostname','127.0.0.1','--port','0'],{
+ const nextServer=spawn(process.execPath,[bin,'start','--hostname','127.0.0.1','--port','0'],{
   env:{PATH:process.env.PATH,DATABASE_URL:fixture.href,NEXT_TELEMETRY_DISABLED:'1',NODE_ENV:'production'},
+  stdio:['ignore','pipe','pipe'],
  });
+ server=nextServer;
  const origin=await new Promise<string>((resolve,reject)=>{
   const timer=setTimeout(()=>reject(Error('Next test server did not start')),15_000);
-  server!.once('error',error=>{clearTimeout(timer);reject(error);});
-  server!.once('exit',code=>{clearTimeout(timer);reject(Error('Next test server exited '+code));});
+  nextServer.once('error',error=>{clearTimeout(timer);reject(error);});
+  nextServer.once('exit',code=>{clearTimeout(timer);reject(Error('Next test server exited '+code));});
   let output='';
-  server!.stderr.on('data',()=>{});
-  server!.stdout.on('data',chunk=>{
+  nextServer.stderr.on('data',()=>{});
+  nextServer.stdout.on('data',chunk=>{
    output=(output+chunk).slice(-2000);
    const match=output.match(/http:\/\/(?:127\.0\.0\.1|localhost):(\d+)/);
    if(match){clearTimeout(timer);resolve('http://127.0.0.1:'+match[1]);}
