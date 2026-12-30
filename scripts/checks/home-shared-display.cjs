@@ -8,7 +8,8 @@ const {build} = require('esbuild');
 const {Pool} = require('pg');
 
 const root = process.cwd();
-const baseline = 'fc520142f168bb543cd0253bc032d07ee95ccc24';
+const rankingOnly = process.env.NEWS_TOP_THREE_RANKING_TEST==='1';
+const baseline = rankingOnly?'4925b261ff6164a3caa80d44b35ce8807f2eb787':'fc520142f168bb543cd0253bc032d07ee95ccc24';
 const input = new URL(process.env.NEWS_HOME_DISPLAY_TEST_URL || 'invalid:');
 if (input.protocol !== 'postgresql:' || input.hostname !== '127.0.0.1' || input.searchParams.size)
   throw Error('Use isolated loopback PostgreSQL');
@@ -19,10 +20,10 @@ process.env.DATABASE_URL = fixture.href;
 process.env.NEWS_COVERAGE_WEB = '1';
 const admin = new Pool({connectionString:input.href,max:1,connectionTimeoutMillis:5000,query_timeout:12000});
 const database = new Pool({connectionString:fixture.href,max:2,connectionTimeoutMillis:5000,query_timeout:12000});
-const originals = Object.fromEntries(['lib/public-home.ts','lib/public-feed.ts','lib/top-three-public.ts','lib/coverage-store.ts'].map(
+const originals = Object.fromEntries(['lib/public-home.ts','lib/public-feed.ts','lib/top-three-public.ts','lib/top-three.ts','lib/coverage-store.ts'].map(
   file => [file,execFileSync('git',['show',baseline+':'+file],{encoding:'utf8'}),
 ]));
-const time = Date.now();
+const time = Date.now()-(rankingOnly?10*60_000:0);
 const RealDate = Date;
 global.Date = class extends RealDate {
   constructor(...args){super(...(args.length?args:[time]));}
@@ -41,8 +42,11 @@ async function loader(candidate) {
       'export * as display from "./lib/public-feed";',
       'export {articleRevision} from "./lib/coverage-review";',
       'export {GET as feed} from "./app/api/feed/route";',
-      'export {publicTopThree} from "./lib/top-three-public";',
-      'export {globalEdition} from "./lib/top-three";',
+      'export {GET as topThreeRoute} from "./app/api/top-three/route";',
+      rankingOnly
+        ? 'export {publicTopThree,publicLeadCandidates,displayedTopThree} from "./lib/top-three-public";'
+        : 'export {publicTopThree} from "./lib/top-three-public";',
+      'export {globalEdition,editionPreferenceSchema} from "./lib/top-three";',
       'export {schema} from "./lib/db";',
       'export {sourceEvidence} from "./lib/source-evidence";',
       'export {translationKey} from "./lib/translation";',
@@ -59,7 +63,7 @@ async function loader(candidate) {
           return cache.get(signature);
         };
       `}));
-      b.onLoad({filter:/(public-home|public-feed|top-three-public|coverage-store)\.ts$/},args=>{
+      b.onLoad({filter:/(public-home|public-feed|top-three-public|top-three|coverage-store)\.ts$/},args=>{
         const file=relative(root,args.path);
         if(!candidate && Object.hasOwn(originals,file))return {contents:originals[file],loader:'ts',resolveDir:dirname(args.path)};
       });
@@ -78,7 +82,7 @@ function measuredQuery(sql, args) {
     const socket=client.connection.stream;
     const before=[socket.bytesRead,socket.bytesWritten];
     const result=await client.query(sql,args);
-    measurements.push({sql,args,outbound:socket.bytesRead-before[0],inbound:socket.bytesWritten-before[1]});
+    measurements.push({sql,args,rows:result.rows.length,outbound:socket.bytesRead-before[0],inbound:socket.bytesWritten-before[1]});
     return result;
   });
   pending=lookup.catch(()=>{});
@@ -164,8 +168,12 @@ const apiCall=(route,params)=>async()=>{
   return {status:r.status,cache:r.headers.get('cache-control'),body:await r.json()};
 };
 
-async function builtHomepage() {
-  const server=spawn(process.execPath,[require.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port','0'],{
+async function builtHomepage(ranking) {
+  // Give this run a separate minute-cache key and the same clock as its comparison.
+  const clock=ranking?['--import','data:text/javascript,'+encodeURIComponent(
+    'const NativeDate=Date;globalThis.Date=class extends NativeDate{constructor(...a){super(...(a.length?a:['+time+']));}static now(){return '+time+';}}'
+  )]:[];
+  const server=spawn(process.execPath,[...clock,require.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port','0'],{
     env:{PATH:process.env.PATH,DATABASE_URL:fixture.href,NEWS_COVERAGE_WEB:'1',NEXT_TELEMETRY_DISABLED:'1',NODE_ENV:'production'},
     stdio:['ignore','pipe','pipe'],
   });
@@ -193,6 +201,7 @@ async function builtHomepage() {
     assert.equal(feed.headers.get('cache-control'),'private, no-store');
     const page=await feed.json();
     assert.ok(page.items.length>0&&page.items.every(item=>item.kind==='podcast'));
+    if(ranking)await builtRanking(origin,ranking);
   } finally {
     if(server.exitCode===null&&server.signalCode===null){
       const ended=once(server,'exit');
@@ -358,12 +367,170 @@ async function lowOverlap(before,after){
     currentEvidenceDenied:true,currentSemanticHold:true}));
 }
 
+const reviewerId='00000000-0000-4000-8000-000000000002';
+const rankingPath='/api/top-three';
+
+async function rejectBriefing(key){
+  await database.query("INSERT INTO quality_reviews(task,artifact_id,actor,category,note) VALUES('briefing_semantics',$1,$2,'briefing_rejected','synthetic ranking hold') ON CONFLICT(task,artifact_id) DO UPDATE SET category='briefing_rejected'",[key,reviewerId]);
+}
+
+async function builtRanking(origin,{expected,revoke}){
+  const read=headers=>fetch(origin+rankingPath,{headers,signal:AbortSignal.timeout(10000)});
+  const first=await read();
+  assert.equal(first.status,200);
+  assert.equal(first.headers.get('cache-control'),expected.cache);
+  const bytes=await first.text();
+  assert.equal(bytes,expected.bytes);
+  const etag=first.headers.get('etag');
+  const headers={'If-None-Match':etag||'"synthetic-validator"'};
+  const repeated=await read(headers);
+  assert.ok(repeated.status===200||(etag&&repeated.status===304));
+  if(repeated.status===200)assert.equal(await repeated.text(),bytes);
+  else assert.equal(await repeated.text(),'');
+  await rejectBriefing(revoke);
+  const withdrawn=await read(headers);
+  assert.equal(withdrawn.status,200);
+  assert.equal(withdrawn.headers.get('cache-control'),expected.cache);
+  assert.ok(!(await withdrawn.json()).items.some(row=>row.id===revoke));
+  const invalid=await fetch(origin+rankingPath+'?scope=city',{signal:AbortSignal.timeout(10000)});
+  assert.equal(invalid.status,400);
+  console.log(JSON.stringify({fixture:'built Top Three HTTP',conditionalStatus:repeated.status,etag:!!etag,withdrawalStatus:withdrawn.status}));
+}
+
+const stories=[
+  ['Lisbon drinking water outage','Portugal officials in Lisbon report interrupted water supply after a critical distribution failure.'],
+  ['Porto hospital reopens emergency wing','A Portugal health authority in Porto confirmed emergency care is back after repairs.'],
+  ['Lisbon metro approves new tram timetable','Portugal transport officials in Lisbon agreed to change access to the metro network.'],
+  ['Coastal energy network adds reserve capacity','Portugal and Spain agreed on a treaty to protect electricity supply after a grid disruption.'],
+  ['Regional fire crews issue evacuation order','District emergency services in Portugal issued a new public safety evacuation order.'],
+  ['Scientists test new malaria treatment','A hospital study described an international vaccine trial and the evidence it collected.'],
+  ['Court ruling reins in financial risks','A national court handed down a decision affecting cross-border public budgets.'],
+  ['Drought policy brings agriculture relief','The Portugal parliament approved regional funding to maintain food production.'],
+  ['Bridge inspection changes city traffic','A regional engineering office released inspection records and a city crossing schedule.'],
+  ['New protocol repairs communications fault','An independent engineering report described a network failure and verified the restoration.'],
+];
+
+async function prepareRanking(lib){
+  const proposed=[];
+  for(let n=1;n<=104;n++){
+    if(n>=5&&n<=15)continue;
+    const [headline,details]=stories[(n-1)%stories.length];
+    const title=englishName+' '+headline+' '+n;
+    const excerpt=details+' '+('Independent documentation records the timing, scope and outcome. '.repeat(22));
+    proposed.push({id:id(n),title,excerpt});
+  }
+  await database.query("UPDATE items i SET title=x.title,excerpt=x.excerpt,source_context=x.excerpt FROM jsonb_to_recordset($1::jsonb) x(id text,title text,excerpt text) WHERE i.id=x.id",[JSON.stringify(proposed)]);
+  const rows=(await database.query("SELECT i.*,s.document FROM items i JOIN story_documents s ON s.item_id=i.id WHERE i.id=ANY($1::text[])",[proposed.map(row=>row.id)])).rows;
+  await database.query("UPDATE story_documents s SET document=x.document FROM jsonb_to_recordset($1::jsonb) x(id text,document jsonb) WHERE s.item_id=x.id",[JSON.stringify(rows.map(row=>({id:row.id,document:{...row.document,title:row.title,evidence:lib.sourceEvidence(row)}})))]);
+  const readers=Array.from({length:5},()=>randomUUID());
+  await database.query('INSERT INTO accounts(id) SELECT unnest($1::uuid[])',[readers]);
+  await database.query('INSERT INTO article_feedback(account_id,item_id,value) SELECT account_id,item_id,1 FROM unnest($1::uuid[]) account_id CROSS JOIN unnest($2::text[]) item_id',[readers,[1,2,3,4,16].map(id)]);
+  await database.query('ANALYZE items; ANALYZE story_documents; ANALYZE article_feedback');
+}
+
+function topRequest(route,query='',headers={}){
+  return async()=>{
+    const r=await route(new Request('http://127.0.0.1'+rankingPath+query,{headers}));
+    return {status:r.status,cache:r.headers.get('cache-control'),etag:r.headers.get('etag'),bytes:await r.text()};
+  };
+}
+
+function cpu(operations,repeats){
+  const samples={before:[],after:[]};
+  for(let i=0;i<repeats;i++)for(const run of Object.values(operations))run();
+  for(let i=0;i<7;i++){
+    for(const lane of i%2?['after','before']:['before','after']){
+      const start=process.cpuUsage();
+      for(let j=0;j<repeats;j++)operations[lane]();
+      const elapsed=process.cpuUsage(start);
+      samples[lane].push((elapsed.user+elapsed.system)/1000/repeats);
+    }
+  }
+  return {before:samples.before.sort((a,b)=>a-b)[3],after:samples.after.sort((a,b)=>a-b)[3]};
+}
+
+async function checkRanking(before,after){
+  await prepareRanking(before);
+  const cache=global.homeDisplayLeadCache=new Map();
+  async function pair(query='',headers={}){
+    const baseline=await serve(topRequest(before.topThreeRoute,query,headers));
+    const candidate=await serve(topRequest(after.topThreeRoute,query,headers));
+    equals(baseline,candidate);
+    assert.deepEqual(candidate.wire,baseline.wire);
+    assert.deepEqual(candidate.statements.map(({sql,args,rows})=>({sql,args,rows})),
+      baseline.statements.map(({sql,args,rows})=>({sql,args,rows})));
+    return candidate;
+  }
+  async function qualify(label,input,accept,minimum){
+    const preference=before.editionPreferenceSchema.parse(input);
+    const original=await before.publicLeadCandidates(preference);
+    const next=await after.publicLeadCandidates(preference);
+    assert.deepEqual(next,original);
+    const [display]=await after.display.feedDisplays([next.shortlist]);
+    assert.ok(display.length>=minimum);
+    const accepted=display.filter(accept);
+    const operations={before:()=>before.displayedTopThree(preference,original,accepted),
+      after:()=>after.displayedTopThree(preference,next,accepted)};
+    assert.deepEqual(operations.after(),operations.before());
+    const timing=cpu(operations,accepted.length>=30?22:80);
+    console.log(JSON.stringify({fixture:'Top Three post-approval ranking CPU',case:label,
+      shortlist:next.shortlist.length,accepted:accepted.length,cpuMs:timing}));
+    if(accepted.length>=30)assert.ok(timing.after<timing.before*0.85,label+' should eliminate material repeat scoring');
+    else assert.ok(timing.after<=timing.before*1.10+0.12,label+' must avoid a sparse-path regression');
+    return display;
+  }
+  // Pretend the existing minute cache has a prior publication-candidate list; the editorial checks still run.
+  delete global.homeDisplayLeadCache;
+  const cold=await pair();
+  global.homeDisplayLeadCache=cache;
+  const primed=await before.publicLeadCandidates(before.globalEdition);
+  assert.ok(primed.learning?.stories[id(1)]?.readers>=5);
+  const response=(await pair()).data;
+  const [signature]=cache.keys();
+  const cached=cache.get(signature);
+  assert.ok(cached.length>=100);
+  const current=JSON.parse(response.bytes);
+  assert.equal(current.items.length,3);
+  assert.equal(response.cache,'public, max-age=30, s-maxage=60');
+  assert.equal(response.etag,null);
+  for(const query of ['?scope=region&country=PT','?scope=city&country=PT&city=Lisbon','?scope=city&country=PT&city=NoSuchPlace','?scope=city']){
+    await pair(query);
+  }
+  const visible=await qualify('representative global',{},()=>true,70);
+  assert.ok(visible.some(row=>row.id===id(10)),'exercise approved translation');
+  assert.ok(!visible.some(row=>[5,6,7,8,9,11,12,13,14,15].map(id).includes(row.id)));
+  await qualify('representative regional',{scope:'region',country:'PT'},()=>true,25);
+  await qualify('sparse approval',{},row=>[1,2,3].map(id).includes(row.id),70);
+  await qualify('empty approval',{},()=>false,70);
+
+  // The repeated sort must also preserve ties, duplicate events and publisher-family skips.
+  cache.set(signature,cached.map(row=>({...row,source_id:'bbc-world',published_at:timestamp(120)})));
+  await pair();
+  await qualify('equal publication time and one publisher',{},()=>true,70);
+  cache.set(signature,cached);
+
+  const firstLead=current.items.find(row=>row.id!==id(10)).id;
+  await builtHomepage({expected:response,revoke:firstLead});
+  const withdrawn=await pair('',{'If-None-Match':'"synthetic-validator"'});
+  assert.equal(withdrawn.data.status,200);
+  assert.ok(!JSON.parse(withdrawn.data.bytes).items.some(row=>row.id===firstLead));
+  await database.query("UPDATE quality_reviews SET category='translation_rejected' WHERE task='translation'");
+  const notTranslated=await qualify('current translation revocation',{},()=>true,65);
+  assert.ok(!notTranslated.some(row=>row.id===id(10)));
+  await database.query("UPDATE story_documents SET document=jsonb_set(document,'{evidence,revision}',to_jsonb('stale revision'::text)) WHERE item_id NOT IN ($1,$2,$3)",[id(1),id(2),id(3)]);
+  const sparse=await pair();
+  assert.ok(JSON.parse(sparse.data.bytes).metrics.candidates<=3);
+  console.log(JSON.stringify({fixture:'Top Three route parity',status:response.status,coldWire:cold.wire,warmWire:withdrawn.wire,
+    exactResponse:true,exactSqlAndRowCounts:true,withdrawal:true,translationRevocation:true,learnedFeedback:true,cachePolicy:true}));
+}
+
 async function main(){
   const before=await loader(false),after=await loader(true);
   await admin.query('CREATE SCHEMA '+namespace);
   await seed(before);
   client=await database.connect();
   global.newsPool={query:measuredQuery};
+  if(rankingOnly){await checkRanking(before,after);return;}
   const b=await serve(before.publicHome),a=await serve(after.publicHome);
   equals(b,a);
   assert.ok(a.data?.data.items.length>=25,'exercise a populated homepage');

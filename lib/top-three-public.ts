@@ -8,7 +8,7 @@ import {translationKey,translationStatus} from './translation';
 import {englishDigestItems} from './digest-language';
 import {rankingColumns} from './ranking-projection';
 import {feedDisplay} from './public-feed';
-import {chooseEditorialLeads,rankEditorialCandidates,selectTopThree,type EditionPreference} from './top-three';
+import {chooseEditorialLeads,rankEditorialCandidates,selectRankedTopThree,type EditionPreference} from './top-three';
 import {readInterestLearning} from './top-three-learning-db';
 export const hourlyTopCandidates=unstable_cache(async(hour:string)=>{
  const at=new Date(hour);
@@ -27,7 +27,8 @@ export async function publicLeadCandidates(preference:EditionPreference,at=new D
 }
 export function displayedTopThree(preference:EditionPreference,{shortlist,snapshot,learning}:Awaited<ReturnType<typeof publicLeadCandidates>>,display:Item[]){
  const byId=new Map(display.map(i=>[i.id,i]));
- const result=selectTopThree(shortlist.filter(i=>byId.has(i.id)),preference,new Date(snapshot),learning);
+ // Display approval removes entries without changing the rank or evidence of those that pass.
+ const result=selectRankedTopThree(shortlist.filter(i=>byId.has(i.id)),preference,new Date(snapshot));
  return {...result,learning:{available:!!learning,windowDays:30,minReaders:5,minTopicVotes:20,maxAdjustment:6},items:result.items.map(i=>byId.get(i.id)!)};
 }
 

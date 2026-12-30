@@ -63,6 +63,16 @@ jobs:
           node scripts/checks/home-shared-display.cjs
         env:
           NEWS_HOME_DISPLAY_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
+      - name: Top Three route parity and ranking CPU
+        timeout-minutes: 2
+        run: |
+          if ! git cat-file -e '4925b261ff6164a3caa80d44b35ce8807f2eb787:lib/top-three.ts' 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin '4925b261ff6164a3caa80d44b35ce8807f2eb787'
+          fi
+          node scripts/checks/home-shared-display.cjs
+        env:
+          NEWS_HOME_DISPLAY_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
+          NEWS_TOP_THREE_RANKING_TEST: '1'
       - name: Warm Briefings order, approval and protocol parity
         timeout-minutes: 2
         run: |
