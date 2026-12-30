@@ -1,0 +1,251 @@
+const assert = require('node:assert/strict');
+const {randomUUID} = require('node:crypto');
+const {spawn, execFileSync} = require('node:child_process');
+const {once} = require('node:events');
+const {relative} = require('node:path');
+const Module = require('node:module');
+const {build} = require('esbuild');
+const {Pool} = require('pg');
+
+const root = process.cwd();
+const baseline = 'fc520142f168bb543cd0253bc032d07ee95ccc24';
+const input = new URL(process.env.NEWS_HOME_DISPLAY_TEST_URL || 'invalid:');
+if (input.protocol !== 'postgresql:' || input.hostname !== '127.0.0.1' || input.searchParams.size)
+  throw Error('Use isolated loopback PostgreSQL');
+const namespace = 'home_display_' + randomUUID().replaceAll('-', '');
+const fixture = new URL(input);
+fixture.searchParams.set('options', '-c search_path=' + namespace);
+process.env.DATABASE_URL = fixture.href;
+process.env.NEWS_COVERAGE_WEB = '1';
+const admin = new Pool({connectionString:input.href,max:1,connectionTimeoutMillis:5000,query_timeout:12000});
+const database = new Pool({connectionString:fixture.href,max:2,connectionTimeoutMillis:5000,query_timeout:12000});
+const originals = Object.fromEntries(['lib/public-home.ts','lib/public-feed.ts','lib/top-three-public.ts','lib/coverage-store.ts'].map(
+  file => [file,execFileSync('git',['show',baseline+':'+file],{encoding:'utf8'}),
+]));
+const time = Date.now();
+const RealDate = Date;
+global.Date = class extends RealDate {
+  constructor(...args){super(...(args.length?args:[time]));}
+  static now(){return time;}
+};
+const id = n => n.toString(16).padStart(64,'0');
+const timestamp = minutes => new Date(time - minutes * 60_000).toISOString();
+let client, pending = Promise.resolve(), measurements;
+
+async function loader(candidate) {
+  const built = await build({
+    absWorkingDir:root,platform:'node',format:'cjs',target:'node22',
+    bundle:true,write:false,logLevel:'silent',external:['pg','pg-native','cloudflare:sockets'],
+    stdin:{contents:[
+      'export {publicHome} from "./lib/public-home";',
+      'export {GET as feed} from "./app/api/feed/route";',
+      'export {publicTopThree} from "./lib/top-three-public";',
+      'export {globalEdition} from "./lib/top-three";',
+      'export {schema} from "./lib/db";',
+      'export {sourceEvidence} from "./lib/source-evidence";',
+      'export {translationKey} from "./lib/translation";',
+      'export {translationFingerprint} from "./lib/translation-review";',
+    ].join('\n'),resolveDir:root},
+    plugins:[{name:'fixture-cache',setup(b){
+      b.onResolve({filter:/^next\/cache$/},args=>({path:args.path,namespace:'fixture'}));
+      b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'exports.unstable_cache = fn => fn;'}));
+      b.onLoad({filter:/(public-home|public-feed|top-three-public|coverage-store)\.ts$/},args=>{
+        const file=relative(root,args.path);
+        if(!candidate && Object.hasOwn(originals,file))return {contents:originals[file],loader:'ts'};
+      });
+    }}],
+  });
+  const filename=root+'/'+(candidate?'candidate-fixture.cjs':'baseline-fixture.cjs');
+  const compiled=new Module(filename,module);
+  compiled.filename=filename;
+  compiled.paths=Module._nodeModulePaths(root);
+  compiled._compile(built.outputFiles[0].text,filename);
+  return compiled.exports;
+}
+
+function measuredQuery(sql, args) {
+  const lookup = pending.then(async()=>{
+    const socket=client.connection.stream;
+    const before=[socket.bytesRead,socket.bytesWritten];
+    const result=await client.query(sql,args);
+    measurements.push({sql,args,outbound:socket.bytesRead-before[0],inbound:socket.bytesWritten-before[1]});
+    return result;
+  });
+  pending=lookup.catch(()=>{});
+  return lookup;
+}
+
+function wire(rows) {
+  return rows.reduce((total,row)=>({
+    queries:total.queries+1,outbound:total.outbound+row.outbound,inbound:total.inbound+row.inbound,
+  }),{queries:0,outbound:0,inbound:0});
+}
+
+async function serve(fn) {
+  measurements=[];
+  const data=await fn();
+  await pending;
+  return {data,statements:measurements,wire:wire(measurements)};
+}
+
+async function sampleExecution(statements) {
+  let total=0;
+  for(const {sql,args} of statements){
+    assert.match(sql,/^\s*(SELECT|WITH)\b/i);
+    const plan=(await client.query('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '+sql,args)).rows[0]['QUERY PLAN'][0];
+    total+=plan['Execution Time'];
+  }
+  return total;
+}
+
+const sources=['bbc-world','un-news','the-guardian-world','al-jazeera','dw-world','france24','propublica','techdirt','plos-one'];
+const englishName='SYNTHETIC HOMEPAGE';
+async function seed(lib){
+  await database.query(lib.schema);
+  const items=[];
+  for(let n=1;n<=195;n++){
+    const t=timestamp(65+n*(n<=120?12:15));
+    const foreign=n>=10&&n<=15, podcast=n>=185, privateRow=n===9;
+    const source_id=foreign?'eco':sources[(n-1)%sources.length];
+    const title=foreign?'O governo anunciou uma medida '+n:englishName+' report '+n;
+    const excerpt=foreign?'O governo anunciou uma nova medida. '+n:
+      'The original source reports independent observations for project '+n+'. '+('Detailed evidence and methodology for the public notice. '.repeat(22));
+    const item={id:id(n),source_id,kind:podcast?'podcast':'article',title,excerpt,t,owner:privateRow?'00000000-0000-4000-8000-000000000001':null,url:'https://example.invalid/story/'+n};
+    const evidence=lib.sourceEvidence(item);
+    if(n===8)evidence.revision='obsolete';
+    const briefing={overview:'The published evidence reports a measurable local development and describes the methodology used.',
+      points:['The publisher described the exact context of the update.'],context:'The original description is retained for review.',
+      limitations:'The report did not provide outside confirmation.'};
+    item.document={version:2,kind:item.kind,title,publicationPolicy:'first-draft-v1',generatedAt:t,model:'fixture',
+      evidence,source:{url:item.url,publishedAt:t,authors:[]},briefing};
+    if(n===6)item.document=null;
+    if(n===7)item.document.briefing={overview:'Malformed'};
+    items.push(item);
+  }
+  const packed=JSON.stringify(items);
+  await database.query("INSERT INTO items(id,source_id,kind,title,url,topic,excerpt,published_at,fetched_at,source_context,owner_id) SELECT id,source_id,kind,title,url,'Science',excerpt,t,t,excerpt,owner FROM jsonb_to_recordset($1::jsonb) x(id text,source_id text,kind text,title text,url text,excerpt text,t timestamptz,owner uuid)",[packed]);
+  await database.query("INSERT INTO story_documents(item_id,document,generated_at) SELECT id,document,t FROM jsonb_to_recordset($1::jsonb) x(id text,document jsonb,t timestamptz) WHERE document IS NOT NULL",[packed]);
+  await database.query("INSERT INTO editions(id,publish_at,published_at,brief,data) VALUES ('current',$1,$1,'Publication fixture',$2)",[timestamp(70),JSON.stringify({items:[],mode:'fixture',feedsOk:0,feedsFailed:0})]);
+  for(let n=10;n<=14;n++){
+    const item=items[n-1],key=lib.translationKey(item);
+    const payload={title:item.title,summary:item.excerpt};
+    const result={language:'pt',title:englishName+' approved translation '+n,
+      summary:'The government announced a newly documented measure '+n+'.',model:'fixture'};
+    const fingerprint=lib.translationFingerprint(key,payload,result);
+    await database.query("INSERT INTO translations(key,payload,result,status) VALUES($1,$2,$3,$4)",[key,payload,result,n===13?'pending':'done']);
+    if(n!==14)await database.query("INSERT INTO quality_reviews(task,artifact_id,actor,category,note) VALUES('translation',$1,'00000000-0000-4000-8000-000000000002',$2,$3)",[
+      key,n===11?'translation_rejected':'translation_approved',n===12?'malformed note':JSON.stringify({fingerprint})]);
+  }
+  await database.query("INSERT INTO quality_reviews(task,artifact_id,actor,category,note) VALUES('briefing_semantics',$1,'00000000-0000-4000-8000-000000000002','briefing_rejected','synthetic hold')",[id(5)]);
+  await database.query('ANALYZE items; ANALYZE story_documents; ANALYZE quality_reviews; ANALYZE translations');
+}
+
+function equals(before,after){assert.deepEqual(after.data,before.data);}
+const apiCall=(route,params)=>async()=>{
+  const r=await route(new Request('http://127.0.0.1/api/feed?'+new URLSearchParams(params)));
+  return {status:r.status,cache:r.headers.get('cache-control'),body:await r.json()};
+};
+
+async function builtHomepage() {
+  const server=spawn(process.execPath,[require.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port','0'],{
+    env:{PATH:process.env.PATH,DATABASE_URL:fixture.href,NEWS_COVERAGE_WEB:'1',NEXT_TELEMETRY_DISABLED:'1',NODE_ENV:'production'},
+    stdio:['ignore','pipe','pipe'],
+  });
+  try {
+    const origin=await new Promise((resolve,reject)=>{
+      const timeout=setTimeout(()=>reject(Error('Next test start timed out')),20000);
+      server.once('error',error=>{clearTimeout(timeout);reject(error);});
+      server.once('exit',code=>{clearTimeout(timeout);reject(Error('Next test server exited '+code));});
+      let output='';
+      server.stderr.on('data',()=>{});
+      server.stdout.on('data',chunk=>{
+        output=(output+chunk).slice(-2000);
+        const match=output.match(/http:\/\/(?:127\.0\.0\.1|localhost):(\d+)/);
+        if(match){clearTimeout(timeout);resolve('http://127.0.0.1:'+match[1]);}
+      });
+    });
+    const response=await fetch(origin+'/',{signal:AbortSignal.timeout(10000)});
+    assert.equal(response.status,200);
+    const html=await response.text();
+    assert.match(html,/SYNTHETIC HOMEPAGE/);
+    assert.doesNotMatch(html,/SYNTHETIC HOMEPAGE report (5|6|7|8|9)\b/);
+    assert.match(html,/application\/ld\+json/);
+    const feed=await fetch(origin+'/api/feed?'+new URLSearchParams({snapshot:new RealDate().toISOString(),category:'podcasts',balanced:'1'}),{signal:AbortSignal.timeout(8000)});
+    assert.equal(feed.status,200);
+    assert.equal(feed.headers.get('cache-control'),'private, no-store');
+    const page=await feed.json();
+    assert.ok(page.items.length>0&&page.items.every(item=>item.kind==='podcast'));
+  } finally {
+    if(server.exitCode===null&&server.signalCode===null){
+      const ended=once(server,'exit');
+      server.kill();
+      const timer=setTimeout(()=>server.kill('SIGKILL'),3000).unref();
+      await ended;
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function main(){
+  const before=await loader(false),after=await loader(true);
+  await admin.query('CREATE SCHEMA '+namespace);
+  await seed(before);
+  client=await database.connect();
+  global.newsPool={query:measuredQuery};
+  const b=await serve(before.publicHome),a=await serve(after.publicHome);
+  equals(b,a);
+  assert.ok(a.data?.data.items.length>=25,'exercise a populated homepage');
+  assert.ok(a.data.feedPage.next);
+  for(const n of [5,6,7,8,9,11,12,13,14,15])assert.ok(!a.data.data.items.some(item=>item.id===id(n)),String(n));
+  const baselineDocs=b.statements.filter(row=>row.sql.includes('JOIN story_documents s ON s.item_id=i.id'));
+  const candidateDocs=a.statements.filter(row=>row.sql.includes('JOIN story_documents s ON s.item_id=i.id'));
+  assert.equal(baselineDocs.length,2);
+  assert.equal(candidateDocs.length,1);
+  const overlap=baselineDocs[0].args[0].filter(key=>baselineDocs[1].args[0].includes(key)).length;
+  assert.ok(overlap>=10,'exercise overlap in real ranking and feed selection');
+  assert.ok(b.wire.queries-a.wire.queries>=3);
+  assert.ok(b.wire.outbound-a.wire.outbound>=20000,'exercise meaningful saved transfer');
+  const samples={before:[],after:[]};
+  for(let i=0;i<9;i++){
+    for(const lane of i%2?[['after',a],['before',b]]:[['before',b],['after',a]]){
+      samples[lane[0]].push(await sampleExecution(lane[1].statements));
+    }
+  }
+  const median=values=>values.sort((x,y)=>x-y)[Math.floor(values.length/2)];
+  const executionMs={before:median(samples.before),after:median(samples.after)};
+  assert.ok(executionMs.after <= executionMs.before*1.10+0.25,'combined plans must not add material CPU work');
+  const options={snapshot:a.data.feedPage.snapshot,category:'all',balanced:'1',before:a.data.feedPage.next};
+  const nextB=await serve(apiCall(before.feed,options)),nextA=await serve(apiCall(after.feed,options));
+  equals(nextB,nextA);
+  assert.equal(nextA.data.status,200);
+  assert.ok(nextA.data.body.items.length&&!nextA.data.body.items.some(item=>a.data.data.items.some(loaded=>loaded.id===item.id&&!a.data.feedPage.leadIds.includes(loaded.id))));
+  for(const category of ['news','podcasts','data','invalid']){
+    const params={snapshot:options.snapshot,category,balanced:'0'};
+    equals(await serve(apiCall(before.feed,params)),await serve(apiCall(after.feed,params)));
+  }
+  const lead=(await serve(()=>after.publicTopThree(after.globalEdition))).data.items[0];
+  assert.ok(lead);
+  equals(await serve(()=>before.publicTopThree(before.globalEdition)),await serve(()=>after.publicTopThree(after.globalEdition)));
+  await database.query("INSERT INTO quality_reviews(task,artifact_id,actor,category,note) VALUES('briefing_semantics',$1,'00000000-0000-4000-8000-000000000002','briefing_rejected','withdrawn in fixture') ON CONFLICT(task,artifact_id) DO UPDATE SET category='briefing_rejected'",[lead.id]);
+  const withdrawnBefore=await serve(before.publicHome),withdrawnAfter=await serve(after.publicHome);
+  equals(withdrawnBefore,withdrawnAfter);
+  assert.ok(!withdrawnAfter.data.data.items.some(item=>item.id===lead.id));
+  const translated=await serve(apiCall(after.feed,{snapshot:options.snapshot,category:'news',balanced:'0'}));
+  assert.ok(translated.data.body.items.some(item=>item.id===id(10)),'exercise approved translation before revoking');
+  await database.query("UPDATE quality_reviews SET category='translation_rejected' WHERE task='translation'");
+  const revokeParams={snapshot:options.snapshot,category:'news',balanced:'0'};
+  const revokedB=await serve(apiCall(before.feed,revokeParams)),revokedA=await serve(apiCall(after.feed,revokeParams));
+  equals(revokedB,revokedA);
+  assert.ok(!revokedA.data.body.items.some(item=>item.id===id(10)));
+  await builtHomepage();
+  console.log(JSON.stringify({fixture:'homepage shared authority projection',overlappingItems:overlap,
+    before:b.wire,after:a.wire,postgresExecutionMs:executionMs,next:true,filters:true,withdrawn:true,
+    translationRevoked:true,invalidAuthority:true,productionModeHtml:true}));
+}
+main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{
+  client?.release();
+  delete global.newsPool;
+  await database.end();
+  await admin.query('DROP SCHEMA IF EXISTS '+namespace+' CASCADE');
+  await admin.end();
+});

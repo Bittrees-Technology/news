@@ -134,13 +134,24 @@ try {
   `);
   await put('lib/top-three.js', 'export const globalEdition = {};');
   await put('lib/top-three-public.js', `
-    export async function publicTopThree() {
-      return { items:[{id:'current-lead', title:'Current approved lead', url:'https://example.org/lead', kind:'article'}] };
+    export async function publicLeadCandidates() {
+      return { shortlist:[{id:'current-lead', title:'Current approved lead', url:'https://example.org/lead', kind:'article'}] };
+    }
+    export function displayedTopThree(_preference,candidates,items) {
+      if(items[0]!==candidates.shortlist[0])throw Error('Lead lane changed before composing the homepage');
+      return {items};
     }
   `);
   await put('lib/public-feed.js', `
-    export async function publicFeedBatch() {
-      return { items:[{id:'current-story', title:'Current approved story', url:'https://example.org/story', kind:'article'}], next:'fixture-cursor' };
+    export async function publicFeedWindow() {
+      return [{id:'current-story', title:'Current approved story', url:'https://example.org/story', kind:'article'}];
+    }
+    export async function feedDisplays(lanes) {
+      if(lanes.length!==2)throw Error('Expected batched homepage display lanes');
+      return lanes;
+    }
+    export function publicFeedPage(_rows,items) {
+      return {items,next:'fixture-cursor'};
     }
   `);
   await put('lib/roles.js', 'export const scoreVisibility = edition => edition;');
