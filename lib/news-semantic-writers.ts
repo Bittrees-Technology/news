@@ -37,7 +37,7 @@ const workloadName=(value:string)=>typeof value==='string'&&value.length<=128&&/
 const validTurn=(value:string)=>typeof value==='string'&&/^(?:0|[1-9]\d{0,14})$/.test(value)&&BigInt(value)<999999999999999n&&BigInt(value).toString()===value;
 type State={incarnation:string;epoch:number;source_revision:string};
 type Result={ok:boolean;itemId?:string;documentDigest?:string}|{processed:number|null}|{affectedIds:string[]}|{claim:{key:string;lease:string}|null;expired:number}|{settled:number};
-type Receipt={intent:Intent;incarnation:string;epoch:number;sourceRevision:string;result:Result};
+type Receipt={intent:Intent;incarnation:string;epoch:number;sourceRevision:string;publication:'eligible'|'authority-held';result:Result};
 type PendingPolicy=Omit<Awaited<ReturnType<ReadSemanticApprovalCut>>,'status'|'sourceRevision'>;
 type GateStore={
  read(signal:AbortSignal):Promise<{revision:number|string;value:unknown}|null>;
@@ -95,12 +95,12 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    const row=await marker(db,true);
    const saved=await stored(db,closed.intent.operationId);
    signal.throwIfAborted();
-   if(!saved||!sameEpoch(row,saved.receipt)||!equal(saved.receipt.intent,closed.intent))return null;
+   if(!saved||saved.receipt.publication!=='eligible'||!sameEpoch(row,saved.receipt)||!equal(saved.receipt.intent,closed.intent))return null;
    return saved.installation;
   });
  }});
  async function execute(command:Command,kind:string,input:unknown,authorize:Authorization,
-  apply:(db:PoolClient)=>Promise<Result>,signal:AbortSignal,beforeCommit?:(db:PoolClient)=>Promise<void>){
+  apply:(db:PoolClient)=>Promise<Result>,signal:AbortSignal,authorityHeld?:{beforeCommit:(db:PoolClient)=>Promise<void>}){
   await authorize();
   const intent={operationId:command.operationId,expectedEpoch:command.expectedEpoch,
    expectedSourceRevision:command.expectedSourceRevision,intentDigest:fingerprint([kind,input])};
@@ -127,13 +127,14 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    await gate.requireClosed(intent,signal);
    signal.throwIfAborted();
    const sourceRevision=fingerprint([closed.incarnation,closed.epoch,intent]);
-   const receipt={intent,incarnation:closed.incarnation,epoch:closed.epoch,sourceRevision,result};
+   const receipt:Receipt={intent,incarnation:closed.incarnation,epoch:closed.epoch,sourceRevision,
+    publication:authorityHeld?'authority-held':'eligible',result};
    await db.query('INSERT INTO news_semantic_writer_receipts(operation_id,epoch,receipt) VALUES($1,$2,$3)',
     [intent.operationId,receipt.epoch,JSON.stringify(receipt)]);
    await db.query('UPDATE news_semantic_writer_source SET epoch=$1,source_revision=$2,position=position+1 WHERE singleton',
     [receipt.epoch,sourceRevision]);
-   if(beforeCommit){
-    await beforeCommit(db);
+   if(authorityHeld){
+    await authorityHeld.beforeCommit(db);
     await gate.requireClosed(intent,signal);
    }
    return receipt;
@@ -194,11 +195,11 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
     await requireSourceLease(db,scope);
     await prepared.apply(db);
     return {affectedIds:prepared.mutation.affectedIds};
-   },signal,async db=>{
+   },signal,{async beforeCommit(db){
     await readGrant();
-    // Keep the source row locked and recheck expiry after the journal write.
+    // The local lock fences competing source claims, but cannot serialize remote revocation with COMMIT.
     await requireSourceLease(db,scope);
-   });
+   }});
   },
   claimPublicTranslation(command:Command,input:{priorTurn:string;expiredKeys:readonly string[];claimedKey:string|null},
    authorize:Authorization,signal:AbortSignal){
@@ -337,6 +338,11 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
   async publish(receipt:Receipt,readPolicy:(db:Pick<PoolClient,'query'>)=>Promise<PendingPolicy>,
    publisher:Publisher,signal:AbortSignal){
    const {intent}=receipt;
+   const previouslySaved=await transaction(db=>stored(db,intent.operationId));
+   // Until an independent ordering protocol exists, this durable source receipt
+   // cannot authorize publication. A legacy receipt without a disposition is held.
+   if(!previouslySaved||previouslySaved.receipt.publication!=='eligible'||!equal(previouslySaved.receipt,receipt))
+    throw unavailable();
    const control=(await gate.readControl(signal)).value;
    if(control.phase==='open'&&control.lastOperationId===intent.operationId){
     const current=await gate.install(intent.operationId,signal);
@@ -345,7 +351,6 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    }
    const confirm=()=>gate.requireClosed(intent,signal);
    await confirm();
-   const previouslySaved=await transaction(db=>stored(db,intent.operationId));
    const observed=previouslySaved?.publisher_plan?null:await readSemanticOverviewPair(async db=>{
     const row=await marker(db);
     const saved=await stored(db,intent.operationId);

@@ -49,7 +49,8 @@
       "perf/briefings-cold-review": false,
       "perf/top-three-reuse-ranking": false,
       "test/news-main-fence-compatibility": false,
-      "test/news-collector-workload-binding": false
+      "test/news-collector-workload-binding": false,
+      "test/news-collector-commit-ordering": false
     }
   }
 }

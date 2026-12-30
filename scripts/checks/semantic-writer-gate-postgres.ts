@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {generateKeyPairSync,randomUUID,sign} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
+import {setTimeout as delay} from 'node:timers/promises';
+import {schema} from '../../lib/db';
 import {briefingFingerprintSql} from '../../lib/briefing-semantic-review';
 import {translationFingerprint} from '../../lib/translation-review';
 import {canonical,digest} from '../../lib/news-publication-authority.mjs';
@@ -99,17 +101,7 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
   }catch(error){if(!committed)await client.query('ROLLBACK');throw error;}
   finally{client.release();}
  }
- const collectionIdentity={issuer:'fixture:supervisor',principal:'fixture:single-collector',
-  workloadRevision:'3'.repeat(64),policyRevision:'4'.repeat(64)};
- let grantOverride:Record<string,unknown>={},denyAfterWrites:number|null=null;
- const makeWriter=(withBinding=true)=>createSemanticWriters({transaction,collectionBinding:withBinding?{
-  identity:collectionIdentity,
-  async verify(scope){
-   if(denyAfterWrites!==null&&publicWrites>denyAfterWrites)return null;
-   const now=Date.now();
-   return {...scope,...collectionIdentity,issuedAt:now,expiresAt:now+30000,...grantOverride};
-  },
- }:undefined,store:{
+ const writer=createSemanticWriters({transaction,store:{
   async read(){if(unreachable)throw Error('fixture barrier unavailable');return structuredClone(control);},
   async compareAndSwap({revision,next}){
    if(revision!==control.revision)return false;
@@ -125,7 +117,6 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
   const bound=await conn.query('SELECT 1 FROM items i WHERE i.owner_id IS NULL AND (EXISTS (SELECT 1 FROM fixture_writer_translation_origins o WHERE o.key=$1 AND o.item_id=i.id) OR EXISTS (SELECT 1 FROM news_briefing_translation_origins o WHERE o.translation_key=$1 AND o.item_id=i.id))',[key]);
   if(bound.rowCount!==1)throw Error('fixture is missing public translation authority');
  }});
- let writer=makeWriter();
  const mirrors=['fixture-acer','fixture-offsite'];
  const stores=mirrors.map(id=>{
   const capacity={limitBytes:512000,occupiedOtherBytes:0,perFileOverheadBytes:24,reserveBytes:1000};
@@ -263,66 +254,6 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  assert.deepEqual(noop.result,{affectedIds:[]});
  assert.equal(await revision(provider.id),providerRevision);
  await publish(noop);
-
- // The new caller starts unbound. An exact grant and current source lease
- // protect both the database mutation and its independent publication fence.
- const guarded=command(),scope={sourceId:'bbc-world',lease:randomUUID()};
- const guardedItem:Item={...provider,id:'9'.repeat(64),source_id:scope.sourceId,
-  url:'https://example.invalid/guarded-collector'};
- const collectGuarded=()=>writer.collectClaimedPublic(guarded,scope,[guardedItem],[guardedItem.id],signal);
- const controlBefore=structuredClone(control),writesBefore=publicWrites;
- await assert.rejects(makeWriter(false).collectClaimedPublic(guarded,scope,[guardedItem],[guardedItem.id],signal),/unavailable/);
- for(const wrong of [
-  {audience:'fixture:read-only'}, {principal:'fixture:other-worker'}, {issuer:'fixture:untrusted'},
-  {workloadRevision:'5'.repeat(64)}, {policyRevision:'6'.repeat(64)}, {sourceId:'eco'},
-  {lease:randomUUID()}, {operationId:randomUUID()}, {expectedEpoch:guarded.expectedEpoch+1},
-  {expectedSourceRevision:'7'.repeat(64)}, {batchDigest:'0'.repeat(64)}, {expiresAt:Date.now()-1},
-  {issuedAt:Date.now()-60001,expiresAt:Date.now()+1}, {issuedAt:Date.now()+60000},
- ]){
-  grantOverride=wrong;
-  await assert.rejects(collectGuarded(),/collector grant is unavailable/);
- }
- grantOverride={};
- await assert.rejects(writer.collectClaimedPublic(guarded,scope,[{...guardedItem,source_id:'eco'}],[guardedItem.id],signal),/unavailable/);
- assert.deepEqual(control,controlBefore);
- assert.equal(publicWrites,writesBefore);
- const setLease=(lease:string,expired=false)=>db.query(`INSERT INTO sources(id,collection_lease,collection_lease_until)
-  VALUES($1,$2,clock_timestamp()+((CASE WHEN $3::boolean THEN -60 ELSE 60 END)*interval '1 second'))
-  ON CONFLICT(id) DO UPDATE SET collection_lease=excluded.collection_lease,collection_lease_until=excluded.collection_lease_until`,
-  [scope.sourceId,lease,expired]);
- await setLease(randomUUID());
- await assert.rejects(collectGuarded(),/source lease is unavailable/);
- await denied();
- await setLease(scope.lease,true);
- await assert.rejects(collectGuarded(),/source lease is unavailable/);
- assert.equal(await revision(guardedItem.id),undefined);
- assert.equal(publicWrites,writesBefore);
- await setLease(scope.lease);
- // Revoke the locally attested grant after the SQL write but before commit.
- denyAfterWrites=publicWrites;
- await assert.rejects(collectGuarded(),/collector grant is unavailable/);
- denyAfterWrites=null;
- await denied();
- assert.equal(await revision(guardedItem.id),undefined);
- assert.equal((await db.query('SELECT 1 FROM news_semantic_writer_receipts WHERE operation_id=$1',[guarded.operationId])).rowCount,0);
- lostCommit=true;
- await assert.rejects(collectGuarded(),/commit response lost/);
- const savedRevision=await revision(guardedItem.id),savedWrites=publicWrites;
- assert.ok(savedRevision);
- await setLease(randomUUID()); // A replacement may not rerun an acknowledged or uncertain source write.
- writer=makeWriter();
- await denied();
- const guardedReceipt=await collectGuarded();
- assert.deepEqual(guardedReceipt.result,{affectedIds:[guardedItem.id]});
- assert.equal(await revision(guardedItem.id),savedRevision);
- assert.equal(publicWrites,savedWrites);
- assert.equal((await db.query('SELECT 1 FROM news_semantic_writer_receipts WHERE operation_id=$1',[guarded.operationId])).rowCount,1);
- grantOverride={principal:'fixture:other-worker'};
- await assert.rejects(collectGuarded(),/collector grant is unavailable/);
- grantOverride={};
- await denied();
- await publish(guardedReceipt);
- console.log('Verified dormant collector binding, exact trusted workload and source lease, precommit revocation, rollback and lost-acknowledgment replay.');
 
  const due=await writer.previewTranslationEnqueue(authorize,signal);
  assert.ok(due.some(row=>row.item_id===enqueueId));
@@ -543,4 +474,177 @@ export async function semanticWriterGateFixture(db:Pool,briefingId:string,foreig
  console.log('Verified bounded public collection and enqueue, exact expiry and claim, provider/custody holds, and no-write idle replay.');
  assert.ok(publicWrites>=10);
  console.log('Verified actual semantic writer closure, rollback and lost-commit replay, both scopes, partial install, and expiry.');
+ await collectorCommitRaceFixture(db);
+}
+
+
+async function collectorCommitRaceFixture(pool:Pool){
+ const namespace='collector_commit_'+randomUUID().replaceAll('-','');
+ const lockKey=String(7810021+process.pid);
+ const signal=new AbortController().signal;
+ const sourceRevision='a'.repeat(64),incarnation=randomUUID();
+ const command={operationId:randomUUID(),expectedEpoch:5,expectedSourceRevision:sourceRevision};
+ const source={sourceId:'bbc-world',lease:randomUUID()};
+ const identity={issuer:'fixture:supervisor',principal:'fixture:single-collector',
+  workloadRevision:'3'.repeat(64),policyRevision:'4'.repeat(64)};
+ const item:Item={id:'8'.repeat(64),source_id:source.sourceId,kind:'article',topic:'Science',title:'Synthetic public article',
+  excerpt:'A publisher reported the results of a coastal survey.',url:'https://example.invalid/guarded-collector',
+  published_at:new Date().toISOString(),summary_kind:'excerpt'};
+ let control={revision:1,value:{phase:'open',incarnation,epoch:5,sourceRevision,validThrough:Date.now()+60000}};
+ let override:Record<string,unknown>={},denyAfterWrites:number|null=null,publicWrites=0,scopedReads=0;
+ let commitStarted:((pid:number)=>void)|undefined;
+ let loseCommitAck=false;
+ async function transaction<T>(callback:(db:PoolClient)=>Promise<T>){
+  const db=await pool.connect();let committed=false;
+  const attempt={journaled:false};
+  try{
+   await db.query('BEGIN');
+   await db.query('SET LOCAL search_path TO "'+namespace+'",public');
+   const guarded=new Proxy(db,{get(target,key,receiver){
+    if(key!=='query')return Reflect.get(target,key,receiver);
+    return async(sql:string,params?:unknown[])=>{
+     if(sql.trimStart().startsWith('INSERT INTO items')){
+      assert.equal(control.value.phase,'closed');
+      publicWrites++;
+     }
+     if(sql.trimStart().startsWith('INSERT INTO news_semantic_writer_receipts'))attempt.journaled=true;
+     return db.query(sql,params);
+    };
+   }});
+   const result=await callback(guarded);
+   const started=attempt.journaled?commitStarted:undefined;
+   const pid=started?(await db.query('SELECT pg_backend_pid() AS pid')).rows[0].pid:0;
+   const committing=db.query('COMMIT');
+   if(started)started(pid);
+   await committing;
+   committed=true;
+   if(attempt.journaled&&loseCommitAck){loseCommitAck=false;throw Error('fixture collector commit response lost');}
+   return result;
+  }catch(error){if(!committed)await db.query('ROLLBACK');throw error;}
+  finally{db.release();}
+ }
+ const makeWriter=(bound=true)=>createSemanticWriters({transaction,collectionBinding:bound?{
+  identity,
+  async verify(scope){
+   if(denyAfterWrites!==null&&publicWrites>denyAfterWrites)return null;
+   const now=Date.now();
+   return {...scope,...identity,issuedAt:now,expiresAt:now+30000,...override};
+  },
+ }:undefined,store:{
+  async read(){return structuredClone(control);},
+  async compareAndSwap({revision,next}){if(revision!==control.revision)return false;control={revision:revision+1,value:next};return true;},
+ },async readScopedInstall(){scopedReads++;throw Error('An unresolved commit cannot inspect a scoped install');},
+ async verifyPublicTranslation(){throw Error('Unexpected translation admission');}});
+ let writer=makeWriter();
+ const submit=()=>writer.collectClaimedPublic(command,source,[item],[item.id],signal);
+ const rows=()=>transaction(async db=>{
+  const stored=(await db.query('SELECT receipt FROM news_semantic_writer_receipts WHERE operation_id=$1',[command.operationId])).rows[0];
+  const result=(await db.query('SELECT xmin::text version FROM items WHERE id=$1',[item.id])).rows[0];
+  return {receipt:stored?.receipt,version:result?.version};
+ });
+ const setLease=(lease:string,expired=false)=>transaction(db=>db.query(
+  "UPDATE sources SET collection_lease=$2,collection_lease_until=clock_timestamp()+((CASE WHEN $3::boolean THEN -60 ELSE 60 END)*interval '1 second') WHERE id=$1",
+  [source.sourceId,lease,expired]));
+ async function denied(){
+  for(const url of semanticWriterScopes)await assert.rejects(writer.gate.readFence({url,signal},async()=>{
+   throw Error('A closed barrier cannot make a current scoped observation');
+  }),/unavailable/);
+ }
+ const noPublisher={plans:{},stores:[],fences:{},seal(){throw Error('An unresolved commit cannot seal an artifact');}};
+ const noPolicy=async()=>{throw Error('An unresolved commit cannot prepare a public cut');};
+ await pool.query('CREATE SCHEMA "'+namespace+'"');
+ try{
+  await transaction(async db=>{
+   await db.query(schema.replace('REVOKE ALL ON SCHEMA public FROM PUBLIC;',''));
+   await db.query(semanticWriterFixtureSchema);
+   await db.query("CREATE TABLE news_briefing_translation_due (item_id text PRIMARY KEY REFERENCES items(id),wake_operation uuid NOT NULL,queued_at timestamptz NOT NULL DEFAULT now(),state text NOT NULL DEFAULT 'due')");
+   await db.query('INSERT INTO news_semantic_writer_source VALUES(true,$1,5,$2,0)',[incarnation,sourceRevision]);
+   await db.query('INSERT INTO sources(id) VALUES($1)',[source.sourceId]);
+   // This constraint trigger really runs during PostgreSQL COMMIT, after the verifier recheck.
+   await db.query("CREATE FUNCTION collector_wait_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock("+lockKey+"::bigint); RETURN NEW; END $$");
+   await db.query('CREATE CONSTRAINT TRIGGER collector_commit_wait AFTER INSERT ON news_semantic_writer_receipts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION collector_wait_at_commit()');
+  });
+  const controlBefore=structuredClone(control);
+  await assert.rejects(makeWriter(false).collectClaimedPublic(command,source,[item],[item.id],signal),/unavailable/);
+  for(const wrong of [
+   {audience:'fixture:read-only'}, {principal:'fixture:other-worker'}, {issuer:'fixture:untrusted'},
+   {workloadRevision:'5'.repeat(64)}, {policyRevision:'6'.repeat(64)}, {sourceId:'eco'},
+   {lease:randomUUID()}, {operationId:randomUUID()}, {expectedEpoch:6}, {expectedSourceRevision:'7'.repeat(64)},
+   {batchDigest:'0'.repeat(64)}, {expiresAt:Date.now()-1}, {issuedAt:Date.now()-60001,expiresAt:Date.now()+1},
+   {issuedAt:Date.now()+60000},
+  ]){
+   override=wrong;
+   await assert.rejects(submit(),/collector grant is unavailable/);
+  }
+  override={};
+  await assert.rejects(writer.collectClaimedPublic(command,source,[{...item,source_id:'eco'}],[item.id],signal),/unavailable/);
+  assert.deepEqual(control,controlBefore);
+  assert.equal(publicWrites,0);
+  await setLease(randomUUID());
+  await assert.rejects(submit(),/source lease is unavailable/);
+  await denied();
+  await setLease(source.lease,true);
+  await assert.rejects(submit(),/source lease is unavailable/);
+  assert.equal(publicWrites,0);
+  await setLease(source.lease);
+  denyAfterWrites=publicWrites;
+  await assert.rejects(submit(),/collector grant is unavailable/);
+  denyAfterWrites=null;
+  await denied();
+  assert.deepEqual(await rows(),{receipt:undefined,version:undefined});
+
+  const locker=await pool.connect();
+  let pending:Promise<unknown>|undefined;
+  try{
+   await locker.query('SELECT pg_advisory_lock($1::bigint)',[lockKey]);
+   const started=new Promise<number>(resolve=>{commitStarted=resolve;});
+   loseCommitAck=true;
+   pending=submit();
+   const pid=await Promise.race([started,pending.then(()=>{throw Error('COMMIT unexpectedly finished');}),
+    delay(1500,undefined,{ref:false}).then(()=>{throw Error('COMMIT did not start');})]);
+   const deadline=Date.now()+1200;
+   for(;;){
+    const waiting=await pool.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=$1 AND NOT granted",[pid]);
+    if(waiting.rowCount)break;
+    if(Date.now()>=deadline)throw Error('COMMIT never waited at the deferred PostgreSQL trigger');
+    await delay(15);
+   }
+   assert.deepEqual(await rows(),{receipt:undefined,version:undefined});
+   override={policyRevision:'6'.repeat(64)}; // External authority advances while COMMIT is already executing.
+   await denied();
+  }finally{
+   try{await locker.query('SELECT pg_advisory_unlock($1::bigint)',[lockKey]);}
+   finally{
+    locker.release();
+    commitStarted=undefined;
+    await pending?.catch(()=>{});
+   }
+  }
+  await assert.rejects(pending!,/collector commit response lost/);
+  const committed=await rows();
+  assert.ok(committed.version);
+  assert.equal(committed.receipt.publication,'authority-held');
+  const written=publicWrites;
+  writer=makeWriter();
+  await assert.rejects(submit(),/collector grant is unavailable/);
+  await assert.rejects(writer.publish(committed.receipt,noPolicy,noPublisher,signal),/unavailable/);
+  await assert.rejects(writer.gate.install(command.operationId,signal),/unavailable/);
+  await denied();
+  assert.equal(scopedReads,0);
+
+  // Even a freshly verified exact historical retry returns a receipt only.
+  override={};
+  await setLease(randomUUID());
+  assert.deepEqual(await submit(),committed.receipt);
+  assert.equal(publicWrites,written);
+  assert.deepEqual(await rows(),committed);
+  await assert.rejects(writer.publish({...committed.receipt,publication:'eligible'},noPolicy,noPublisher,signal),/unavailable/);
+  // A pre-disposition receipt from an older writer/restore cannot upgrade itself.
+  const legacy=await transaction(async db=>(await db.query(
+   "UPDATE news_semantic_writer_receipts SET receipt=receipt-'publication' WHERE operation_id=$1 RETURNING receipt",
+   [command.operationId])).rows[0].receipt);
+  await assert.rejects(writer.publish(legacy,noPolicy,noPublisher,signal),/unavailable/);
+  await denied();
+  console.log('Verified real PostgreSQL COMMIT after late workload-epoch revocation, with a durable held receipt, closed scopes and no replayed write or publication.');
+ }finally{await pool.query('DROP SCHEMA "'+namespace+'" CASCADE');}
 }
