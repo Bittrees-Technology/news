@@ -11,6 +11,7 @@ import {reviewTranslation,translationDecisionSchema} from './translation-review'
 import {qualityReviewSchema,saveQualityReview} from './quality-review';
 import {claimTranslation,saveTranslation,translationClaimJournalLimit,translationResultSchema} from './translation';
 import type {Item} from './model';
+import {sources} from './catalog';
 import {storyPinSchema,storyResultSchema} from './story-documents';
 import {prepareListingCollection,prepareListingDraft,prepareListingPin} from './briefing-listing-writers';
 import {dueListingTranslations,settleListingTranslationWake} from './briefing-listing-translation-producer';
@@ -23,9 +24,16 @@ type Transaction=<T>(fn:(db:PoolClient)=>Promise<T>)=>Promise<T>;
 type Command={operationId:string;expectedEpoch:number;expectedSourceRevision:string};
 type Intent=Command&{intentDigest:string};
 type Authorization=()=>Promise<void>;
+const collectionAudience='news:guarded-collection-v1' as const;
+type CollectionLease={sourceId:string;lease:string};
+type CollectionGrantRequest=Readonly<Command&CollectionLease&{audience:typeof collectionAudience;batchDigest:string}>;
+type CollectionIdentity={issuer:string;principal:string;workloadRevision:string;policyRevision:string};
+type CollectionGrant=CollectionGrantRequest&CollectionIdentity&{issuedAt:number;expiresAt:number};
+type VerifyCollectionGrant=(scope:CollectionGrantRequest,signal:AbortSignal)=>Promise<CollectionGrant|null>;
 type Due={item_id:string;wake_operation:string};
 const key=(value:string)=>typeof value==='string'&&value.length===64&&/^[a-f0-9]{64}$/.test(value);
 const uuid=(value:string)=>typeof value==='string'&&value.length===36&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+const workloadName=(value:string)=>typeof value==='string'&&value.length<=128&&/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(value);
 const validTurn=(value:string)=>typeof value==='string'&&/^(?:0|[1-9]\d{0,14})$/.test(value)&&BigInt(value)<999999999999999n&&BigInt(value).toString()===value;
 type State={incarnation:string;epoch:number;source_revision:string};
 type Result={ok:boolean;itemId?:string;documentDigest?:string}|{processed:number|null}|{affectedIds:string[]}|{claim:{key:string;lease:string}|null;expired:number}|{settled:number};
@@ -60,11 +68,14 @@ export const semanticWriterFixtureSchema=`
   operation_id uuid PRIMARY KEY,epoch integer NOT NULL UNIQUE,receipt jsonb NOT NULL,publisher_plan jsonb,installation jsonb
  );`;
 
-export function createSemanticWriters({transaction,store,readScopedInstall,verifyPublicTranslation}:{
+export function createSemanticWriters({transaction,store,readScopedInstall,verifyPublicTranslation,collectionBinding}:{
  transaction:Transaction;store:GateStore;
  readScopedInstall:(url:string,signal:AbortSignal)=>Promise<unknown>;
  verifyPublicTranslation:(db:PoolClient,key:string)=>Promise<void>;
+ // A trusted server-side port. No live caller, issuer or credential is installed here.
+ collectionBinding?:{identity:CollectionIdentity;verify:VerifyCollectionGrant};
 }){
+ const collector=collectionBinding&&{identity:{...collectionBinding.identity},verify:collectionBinding.verify};
  async function marker(db:Pick<PoolClient,'query'>,lock=false){
   const row=(await db.query<State&{position:number}>(`SELECT incarnation,epoch,source_revision,position
    FROM news_semantic_writer_source WHERE singleton${lock?' FOR UPDATE':''}`)).rows[0];
@@ -89,7 +100,7 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
   });
  }});
  async function execute(command:Command,kind:string,input:unknown,authorize:Authorization,
-  apply:(db:PoolClient)=>Promise<Result>,signal:AbortSignal){
+  apply:(db:PoolClient)=>Promise<Result>,signal:AbortSignal,beforeCommit?:(db:PoolClient)=>Promise<void>){
   await authorize();
   const intent={operationId:command.operationId,expectedEpoch:command.expectedEpoch,
    expectedSourceRevision:command.expectedSourceRevision,intentDigest:fingerprint([kind,input])};
@@ -121,6 +132,10 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
     [intent.operationId,receipt.epoch,JSON.stringify(receipt)]);
    await db.query('UPDATE news_semantic_writer_source SET epoch=$1,source_revision=$2,position=position+1 WHERE singleton',
     [receipt.epoch,sourceRevision]);
+   if(beforeCommit){
+    await beforeCommit(db);
+    await gate.requireClosed(intent,signal);
+   }
    return receipt;
   });
  }
@@ -136,15 +151,54 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
   return (await db.query(`SELECT coalesce(data->>'claims','0') AS turn FROM worker_state
    WHERE id='scheduler-translation'${lock?' FOR UPDATE':''}`)).rows[0]?.turn??'0';
  }
+ function collection(command:Command,items:readonly Item[],expectedIds:readonly string[]){
+  if(!items.length||items.length>128||new Set(items.map(item=>item.id)).size!==items.length)throw unavailable();
+  return prepareListingCollection(command.operationId,items,expectedIds,true);
+ }
+ async function requireSourceLease(db:PoolClient,scope:CollectionLease){
+  const lease=await db.query(`SELECT id FROM sources WHERE id=$1 AND collection_lease=$2
+   AND collection_lease_until>clock_timestamp() FOR UPDATE`,[scope.sourceId,scope.lease]);
+  if(lease.rowCount!==1)throw Error('Guarded collector source lease is unavailable');
+ }
  return {
   gate,
   collectPublic(command:Command,items:readonly Item[],expectedIds:readonly string[],authorize:Authorization,signal:AbortSignal){
-   if(!items.length||items.length>128||new Set(items.map(item=>item.id)).size!==items.length)throw unavailable();
-   const prepared=prepareListingCollection(command.operationId,items,expectedIds,true);
+   const prepared=collection(command,items,expectedIds);
    return execute(command,'public-collection',prepared.mutation,authorize,async db=>{
     await prepared.apply(db);
     return {affectedIds:prepared.mutation.affectedIds};
    },signal);
+  },
+  async collectClaimedPublic(command:Command,lease:CollectionLease,items:readonly Item[],expectedIds:readonly string[],signal:AbortSignal){
+   if(!collector||!uuid(lease.lease)||!uuid(command.operationId)||
+      !key(command.expectedSourceRevision)||!Number.isSafeInteger(command.expectedEpoch)||command.expectedEpoch<1||
+      !sources.some(source=>source.id===lease.sourceId)||items.some(item=>item.source_id!==lease.sourceId))throw unavailable();
+   const prepared=collection(command,items,expectedIds);
+   const scope=Object.freeze({audience:collectionAudience,sourceId:lease.sourceId,lease:lease.lease,
+    operationId:command.operationId,expectedEpoch:command.expectedEpoch,expectedSourceRevision:command.expectedSourceRevision,
+    batchDigest:fingerprint([prepared.mutation.intentDigest,prepared.mutation.affectedIds])});
+   const readGrant=async()=>{
+    signal.throwIfAborted();
+    const grant=await collector.verify(scope,signal);
+    signal.throwIfAborted();
+    const now=Date.now();
+    if(!grant||!Object.entries(scope).every(([field,value])=>grant[field as keyof CollectionGrant]===value)||
+       !workloadName(grant.issuer)||!workloadName(grant.principal)||!key(grant.workloadRevision)||!key(grant.policyRevision)||
+       !Number.isSafeInteger(grant.issuedAt)||!Number.isSafeInteger(grant.expiresAt)||grant.issuedAt>now||
+       grant.expiresAt<=now||grant.expiresAt-grant.issuedAt>60000||
+       !equal(collector.identity,{issuer:grant.issuer,principal:grant.principal,
+        workloadRevision:grant.workloadRevision,policyRevision:grant.policyRevision}))
+     throw Error('Guarded collector grant is unavailable');
+   };
+   return execute(scope,'claimed-public-collection',{scope,identity:collector.identity},readGrant,async db=>{
+    await requireSourceLease(db,scope);
+    await prepared.apply(db);
+    return {affectedIds:prepared.mutation.affectedIds};
+   },signal,async db=>{
+    await readGrant();
+    // Keep the source row locked and recheck expiry after the journal write.
+    await requireSourceLease(db,scope);
+   });
   },
   claimPublicTranslation(command:Command,input:{priorTurn:string;expiredKeys:readonly string[];claimedKey:string|null},
    authorize:Authorization,signal:AbortSignal){
