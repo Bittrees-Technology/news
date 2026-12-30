@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const {randomUUID} = require('node:crypto');
 const {spawn, execFileSync} = require('node:child_process');
 const {once} = require('node:events');
-const {relative} = require('node:path');
+const {relative,dirname} = require('node:path');
 const Module = require('node:module');
 const {build} = require('esbuild');
 const {Pool} = require('pg');
@@ -51,7 +51,7 @@ async function loader(candidate) {
       b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'exports.unstable_cache = fn => fn;'}));
       b.onLoad({filter:/(public-home|public-feed|top-three-public|coverage-store)\.ts$/},args=>{
         const file=relative(root,args.path);
-        if(!candidate && Object.hasOwn(originals,file))return {contents:originals[file],loader:'ts'};
+        if(!candidate && Object.hasOwn(originals,file))return {contents:originals[file],loader:'ts',resolveDir:dirname(args.path)};
       });
     }}],
   });
@@ -122,6 +122,7 @@ async function seed(lib){
     if(n===7)item.document.briefing={overview:'Malformed'};
     items.push(item);
   }
+  await database.query("INSERT INTO accounts(id) VALUES ('00000000-0000-4000-8000-000000000001')");
   const packed=JSON.stringify(items);
   await database.query("INSERT INTO items(id,source_id,kind,title,url,topic,excerpt,published_at,fetched_at,source_context,owner_id) SELECT id,source_id,kind,title,url,'Science',excerpt,t,t,excerpt,owner FROM jsonb_to_recordset($1::jsonb) x(id text,source_id text,kind text,title text,url text,excerpt text,t timestamptz,owner uuid)",[packed]);
   await database.query("INSERT INTO story_documents(item_id,document,generated_at) SELECT id,document,t FROM jsonb_to_recordset($1::jsonb) x(id text,document jsonb,t timestamptz) WHERE document IS NOT NULL",[packed]);
@@ -223,7 +224,7 @@ async function main(){
     const params={snapshot:options.snapshot,category,balanced:'0'};
     equals(await serve(apiCall(before.feed,params)),await serve(apiCall(after.feed,params)));
   }
-  const lead=(await serve(()=>after.publicTopThree(after.globalEdition))).data.items[0];
+  const lead=(await serve(()=>after.publicTopThree(after.globalEdition))).data.items.find(item=>item.id!==id(10));
   assert.ok(lead);
   equals(await serve(()=>before.publicTopThree(before.globalEdition)),await serve(()=>after.publicTopThree(after.globalEdition)));
   await database.query("INSERT INTO quality_reviews(task,artifact_id,actor,category,note) VALUES('briefing_semantics',$1,'00000000-0000-4000-8000-000000000002','briefing_rejected','withdrawn in fixture') ON CONFLICT(task,artifact_id) DO UPDATE SET category='briefing_rejected'",[lead.id]);
