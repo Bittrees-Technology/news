@@ -48,7 +48,11 @@
       "perf/news-home-shared-display": false,
       "perf/briefings-cold-review": false,
       "perf/top-three-reuse-ranking": false,
-      "test/news-main-fence-compatibility": false
+      "test/news-main-fence-compatibility": false,
+      "feat/feed-edge-wire-rss": false,
+      "ops/news-feed-admission-intake": false,
+      "test/feed-news-admission-integration": false,
+      "test/feed-main-stack-compatibility": false
     }
   }
 }

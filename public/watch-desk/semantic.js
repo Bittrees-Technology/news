@@ -24,11 +24,33 @@ export function archiveWordMap(container, source, period) {
     const signature=JSON.stringify([root?.key,root?.label,root?.reports,nearby.map(e=>[e.key,e.label,e.reports,e.group]),pairs]);
     if(signature===graphSignature)return;
     graphSignature=signature;
-    if(!root){clearBubbleMap(graph);return;}
+    if(!root){
+      clearBubbleMap(graph);
+      delete graph.dataset.focusWord;
+      return;
+    }
     drawBubbleMap(graph,{label:root.label,count:root.reports,term:root.key,open:()=>select(root.key)},
       nearby.map(entry=>({label:entry.label,count:entry.reports,term:entry.key,group:entry.group||'Related terms',
         open:()=>select(entry.key),openLink:()=>select(root.key,entry.key)})),
       {dense:true,pairs,openPair:(left,right)=>select(left,right)});
+  }
+  function drawOverview(){
+    drawGraph(overview?.focus,overview?.connections||[],overview?.pairConnections);
+  }
+  function hideSuggestions(){
+    if(!suggestions)return;
+    suggestions.hidden=true;
+    suggestions.replaceChildren();
+  }
+  function clearMapSelection(){
+    controller?.abort();controller=null;
+    clearTimeout(timer);timer=null;
+    chosen=false;browseState=null;
+    term='';related='';after='';before='';recent=false;
+    summary.textContent='Browse words';
+    results.replaceChildren();
+    status.textContent='';
+    drawGraph(null,[]);
   }
   async function loadOverview(){
     if(overviewBusy)return;
@@ -42,21 +64,26 @@ export function archiveWordMap(container, source, period) {
         (data.focus&&!data.ready?' Indexing is in progress.':''));
       caption.replaceChildren(document.createTextNode(data.coverage.words.toLocaleString()+' terms across '+
         data.coverage.briefings.toLocaleString()+' indexed briefings'+(source?' from this source':'')+'.'),counted);
-      if(!chosen)drawGraph(data.focus,data.connections,data.pairConnections);
-      if(suggestions){
-        suggestions.hidden=!data.focus||!data.connections.length;
-        if(!suggestions.hidden){
-          const list=node('ul','');list.className='connection-index';
-          for(const link of data.connections.slice(0,3)){
-            const open=button('',()=>select(data.focus.key,link.key));
-            open.append(node('span',data.focus.label+' and '+link.label),node('small',link.reports.toLocaleString()+' shared '+(link.reports===1?'briefing':'briefings')));
-            const li=node('li','');li.append(open);list.append(li);
-          }
-          suggestions.replaceChildren(node('h3','Explore a connection'),list);
+      if(!data.focus&&!data.coverage.briefings){
+        clearMapSelection();
+        caption.append(node('span',' No published briefings in this selection.'));
+      }else if(!chosen)drawGraph(data.focus,data.connections,data.pairConnections);
+      if(suggestions&&data.focus&&data.connections.length){
+        const list=node('ul','');list.className='connection-index';
+        for(const link of data.connections.slice(0,3)){
+          const open=button('',()=>select(data.focus.key,link.key));
+          open.append(node('span',data.focus.label+' and '+link.label),node('small',link.reports.toLocaleString()+' shared '+(link.reports===1?'briefing':'briefings')));
+          const li=node('li','');li.append(open);list.append(li);
         }
-      }
-      if(!data.focus&&!data.coverage.briefings)caption.append(node('span',' No published briefings in this selection.'));
-    }catch{caption.replaceChildren(node('span','Map totals unavailable. '),button('Retry',loadOverview));}
+        suggestions.replaceChildren(node('h3','Explore a connection'),list);
+        suggestions.hidden=false;
+      }else hideSuggestions();
+    }catch{
+      overview=undefined;
+      clearMapSelection();
+      hideSuggestions();
+      caption.replaceChildren(node('span','Map totals unavailable. '),button('Retry',loadOverview));
+    }
     finally{overviewBusy=false;}
   }
   void loadOverview();
@@ -124,7 +151,7 @@ export function archiveWordMap(container, source, period) {
       if(data.aliases.length)metrics.append(node('p','Also reported as '+data.aliases.join(', ')+'.'));
       parts.push(metrics);
     }else{
-      chosen=false;drawGraph(overview?.focus,overview?.connections||[],overview?.pairConnections);
+      chosen=false;drawOverview();
       parts.push(button('Back to map',backToMap),button('Browse words',backToWords));
     }
     results.replaceChildren(...parts);
@@ -167,19 +194,19 @@ export function archiveWordMap(container, source, period) {
   function backToWords(){
     const saved=browseState;browseState=null;
     term='';related='';before='';after=saved?.after||'';recent=saved?.recent||false;search.value=saved?.query||'';
-    chosen=false;if(overview)drawGraph(overview.focus,overview.connections,overview.pairConnections);
+    chosen=false;drawOverview();
     summary.textContent='Browse words';results.replaceChildren();reveal(search);void refresh(true);
   }
   function select(key,neighbor=''){
     chosen=!!key;
-    if(!key&&overview)drawGraph(overview.focus,overview.connections,overview.pairConnections);
+    if(!key)drawOverview();
     clearTimeout(timer);timer=null;term=key;related=neighbor;after='';before='';recent=false;search.value='';container.open=true;
     summary.textContent=key?'Briefing details':'Browse words';reveal(summary);
     results.replaceChildren();status.textContent='Loading…';void refresh(true);
   }
   search.oninput=()=>{
     browseState=null;summary.textContent='Browse words';
-    chosen=false;if(overview)drawGraph(overview.focus,overview.connections,overview.pairConnections);
+    chosen=false;drawOverview();
     controller?.abort();controller=null;term='';related='';after='';before='';recent=false;container.open=true;results.replaceChildren();status.textContent='Searching…';
     clearTimeout(timer);timer=null;
     if(search.value.trim().length===1){status.textContent='Enter at least two characters.';return;}
