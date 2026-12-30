@@ -337,7 +337,8 @@ async function lowOverlap(before,after){
   const disjoint=await laneMeasurement(before,after,'homepage disjoint cohorts',count=>count===0);
   assert.equal(disjoint.data.items.find(row=>row.id===id(2001))?.coverage?.title,group.title);
   const crossed=await sameDisplay(before,after,[[group.rows[0]],[group.rows[1]]]);
-  assert.deepEqual(crossed.map(lane=>lane[0]?.coverage?.reports.map(report=>report.id)),[[id(2001),id(1050)],[id(2001),id(1050)]]);
+  const reviewedOrder=group.rows.map(row=>row.id);
+  assert.deepEqual(crossed.map(lane=>lane[0]?.coverage?.reports.map(report=>report.id)),[reviewedOrder,reviewedOrder]);
   await database.query('DELETE FROM news_coverage_members WHERE event=$1',[group.event]);
   const removed=await sameDisplay(before,after,[[group.rows[0]],[group.rows[1]]]);
   assert.ok(removed.every(lane=>lane.length===1&&!lane[0].coverage));
