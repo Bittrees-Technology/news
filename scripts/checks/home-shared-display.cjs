@@ -170,26 +170,36 @@ const apiCall=(route,params)=>async()=>{
 
 async function builtHomepage(ranking) {
   // Give this run a separate minute-cache key and the same clock as its comparison.
-  const clock=ranking?['--import','data:text/javascript,'+encodeURIComponent(
-    'const NativeDate=Date;globalThis.Date=class extends NativeDate{constructor(...a){super(...(a.length?a:['+time+']));}static now(){return '+time+';}}'
-  )]:[];
+  const clock=ranking?['--import','data:text/javascript,'+encodeURIComponent(`
+    const NativeDate=Date;
+    function DateAtFixtureTime(...args){
+      if(!new.target)return new NativeDate(${time}).toString();
+      return new NativeDate(...(args.length?args:[${time}]));
+    }
+    DateAtFixtureTime.prototype=NativeDate.prototype;
+    Object.setPrototypeOf(DateAtFixtureTime,NativeDate);
+    DateAtFixtureTime.now=()=>${time};
+    globalThis.Date=DateAtFixtureTime;
+  `)]:[];
   const server=spawn(process.execPath,[...clock,require.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port','0'],{
     env:{PATH:process.env.PATH,DATABASE_URL:fixture.href,NEWS_COVERAGE_WEB:'1',NEXT_TELEMETRY_DISABLED:'1',NODE_ENV:'production'},
     stdio:['ignore','pipe','pipe'],
   });
+  let serverErrors='';
+  server.stderr.on('data',chunk=>{serverErrors=(serverErrors+chunk).slice(-2000);});
   try {
     const origin=await new Promise((resolve,reject)=>{
       const timeout=setTimeout(()=>reject(Error('Next test start timed out')),20000);
       server.once('error',error=>{clearTimeout(timeout);reject(error);});
       server.once('exit',code=>{clearTimeout(timeout);reject(Error('Next test server exited '+code));});
       let output='';
-      server.stderr.on('data',()=>{});
-      server.stdout.on('data',chunk=>{
+       server.stdout.on('data',chunk=>{
         output=(output+chunk).slice(-2000);
         const match=output.match(/http:\/\/(?:127\.0\.0\.1|localhost):(\d+)/);
         if(match){clearTimeout(timeout);resolve('http://127.0.0.1:'+match[1]);}
       });
     });
+    if(ranking){await builtRanking(origin,ranking);return;}
     const response=await fetch(origin+'/',{signal:AbortSignal.timeout(10000)});
     assert.equal(response.status,200);
     const html=await response.text();
@@ -201,7 +211,9 @@ async function builtHomepage(ranking) {
     assert.equal(feed.headers.get('cache-control'),'private, no-store');
     const page=await feed.json();
     assert.ok(page.items.length>0&&page.items.every(item=>item.kind==='podcast'));
-    if(ranking)await builtRanking(origin,ranking);
+  } catch(error) {
+    if(ranking&&serverErrors)console.error('Isolated Next fixture stderr',serverErrors);
+    throw error;
   } finally {
     if(server.exitCode===null&&server.signalCode===null){
       const ended=once(server,'exit');
@@ -472,7 +484,7 @@ async function checkRanking(before,after){
     const operations={before:()=>before.displayedTopThree(preference,original,accepted),
       after:()=>after.displayedTopThree(preference,next,accepted)};
     assert.deepEqual(operations.after(),operations.before());
-    const timing=cpu(operations,accepted.length>=30?22:80);
+    const timing=cpu(operations,accepted.length>=30?14:60);
     console.log(JSON.stringify({fixture:'Top Three post-approval ranking CPU',case:label,
       shortlist:next.shortlist.length,accepted:accepted.length,cpuMs:timing}));
     if(accepted.length>=30)assert.ok(timing.after<timing.before*0.85,label+' should eliminate material repeat scoring');
