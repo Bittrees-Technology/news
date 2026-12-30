@@ -72,6 +72,16 @@ jobs:
           node scripts/checks/warm-briefings-opening.cjs
         env:
           NEWS_OPENING_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
+      - name: Cold Briefings continuation and protocol parity
+        timeout-minutes: 2
+        run: |
+          if ! git cat-file -e '686c72d1172e18320764721ef7a1c22284e7a67a:lib/briefing-feed.ts' 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin '686c72d1172e18320764721ef7a1c22284e7a67a'
+          fi
+          node scripts/checks/warm-briefings-opening.cjs
+        env:
+          NEWS_OPENING_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
+          NEWS_BRIEFING_QUERY_MODE: cold
       - run: npm run typecheck
       - name: Actual MCP credential isolation on disposable PostgreSQL
         run: npx tsx scripts/check-mcp-connection.ts

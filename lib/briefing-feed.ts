@@ -26,8 +26,8 @@ const historyQuery=(watch:boolean,byIds=false,opening=false)=>{
  // The warm opening needs to see every review, but only an approval sets the reader clock.
  const reviewTime=opening?"CASE WHEN q.category='briefing_approved' THEN q.reviewed_at END":'q.reviewed_at';
  const legacyTime=watch?watchTime:`coalesce(d.published,greatest(d.generated_at,${reviewTime}),i.published_at)`;
- const defaultApproval=opening?`,CASE WHEN q.artifact_id IS NULL
-      THEN ${noBriefingReviewRequiredSql('i.source_id','d.document',englishIds)} END AS opening_default_approval`:'';
+ const defaultApproval=`,CASE WHEN q.artifact_id IS NULL
+      THEN ${noBriefingReviewRequiredSql('i.source_id','d.document',englishIds)} END AS opening_default_approval`;
  const current=`
  SELECT s.item_id,s.document,s.cid,
    CASE WHEN s.pinned_at<=$1 THEN s.pinned_at END AS published,s.generated_at
@@ -49,7 +49,7 @@ const historyQuery=(watch:boolean,byIds=false,opening=false)=>{
    (NOT (${firstDraft} AND ${needsTranslation(englishIds)}) OR
       (tq.artifact_id IS NOT NULL AND tr.result->>'language'<>'en'
        AND nullif(btrim(tr.result->>'title'),'') IS NOT NULL
-       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready${defaultApproval}
+       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready${narrow||opening?defaultApproval:''}
  FROM ${relation} d JOIN items i ON i.id=d.item_id
  LEFT JOIN quality_reviews q ON ${watch||narrow||opening?'':'d.published IS NULL AND '}q.task='briefing_semantics'
    AND q.artifact_id=i.id ${narrow||filterHolds||opening?'':"AND q.category='briefing_approved'"}
@@ -121,6 +121,7 @@ export async function briefingBatch(before:string|null=null,selected:string|null
  const read=(db:ReaderDb)=>readBatch(db,before,selected,snapshot,channel,sourceId);
  return publicReaderSnapshot(read);
 }
+type ReaderWindowRow=Record<string,any>&{id:string;briefing_published_at:string;opening_default_approval?:boolean|null};
 async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string){
  const watch=channel==='watch';
  const historySql=historyQuery(watch);
@@ -132,7 +133,8 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  if(!watch && (selected||(before&&!position))){
   const id=selected||before!;
   if(!briefingItemId(id))return empty;
-  const row=(await db.query(historyQuery(false,true)+` SELECT *,${stampSql} AS briefing_published_at
+  // A legacy ID-only bookmark needs the row's position, not its display data.
+  const row=(await db.query(historyQuery(false,true)+` SELECT ${selected?'*':'id'},${stampSql} AS briefing_published_at
     FROM history WHERE translation_ready AND publication_time<=$1`,[snapshot,[id],englishSourceIds])).rows[0];
   if(!row)return empty;
   if(selected){
@@ -146,8 +148,8 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  // Continue past any remaining malformed, rejected or untranslated documents until a real next post or EOF.
  const scanSize=64;
  const initialSize=watch?52:16;
- const append=async(rows:Record<string,any>[])=>{
-  const published=await publishedBriefingEntries(rows,db);
+ const append=async(rows:ReaderWindowRow[])=>{
+  const published=watch?await publishedBriefingEntries(rows,db):await publishedOpeningEntries(rows,db);
   entries.push(...(watch?published.filter(eligibleForWatch):published));
  };
  let firstWindow=true;
@@ -158,7 +160,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
   const watchFields=`id,source_id,owner_id,kind,title,url,topic,tags,authors,publication,
    excerpt,summary,CASE WHEN source_context COLLATE "C"=excerpt COLLATE "C" THEN NULL ELSE source_context END AS source_context,
    published_at,fetched_at,date_basis,released_at,document,cid,briefing_drafted_at`;
-  const pick=` SELECT ${watch?watchFields:'id,cid,publication_time,translation_ready'},${stampSql} AS briefing_published_at FROM history
+  const pick=` SELECT ${watch?watchFields:'id,cid,publication_time,translation_ready,opening_default_approval'},${stampSql} AS briefing_published_at FROM history
    WHERE translation_ready AND publication_time<=$1 AND ($2::timestamptz IS NULL OR (publication_time,id)<($2,$3::text))
     ${sourceId?'AND source_id=$6':''}
     AND document#>>'{evidence,revision}' IS NOT NULL
@@ -166,19 +168,19 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
       WHERE task='briefing_semantics' AND category='briefing_approved'))`:''}
    ORDER BY publication_time DESC,id DESC LIMIT $5`;
   const sql=watch?historySql+pick:historySql+`, chosen AS MATERIALIZED (${pick})
-   SELECT display.*,coalesce(s.document,v.document) AS document,k.cid,k.publication_time,k.translation_ready,k.briefing_published_at
+   SELECT display.*,coalesce(s.document,v.document) AS document,k.cid,k.publication_time,k.translation_ready,k.briefing_published_at,k.opening_default_approval
    FROM chosen k JOIN items i ON i.id=k.id LEFT JOIN story_documents s ON s.item_id=k.id AND s.document IS NOT NULL
    LEFT JOIN briefing_versions v ON s.item_id IS NULL AND v.item_id=k.id AND v.cid=k.cid
    ${readerDisplayJoin}
    ORDER BY k.publication_time DESC,k.id DESC`;
   const args=[snapshot,position?.time??null,position?.id??null,englishSourceIds,scanSize,...(sourceId?[sourceId]:[])];
-  let rows:Record<string,any>[];
+  let rows:ReaderWindowRow[];
   if(firstWindow){
    // Resume the same ordered window if exact checks leave too few entries.
    // COMMIT or ROLLBACK closes the cursor before releasing the connection.
    await db.query('DECLARE reader_window NO SCROLL CURSOR FOR '+sql,args);
    const fetchRows=async(count:number)=>{
-    const batch=(await db.query(`FETCH FORWARD ${count} FROM reader_window`)).rows;
+    const batch=(await db.query<ReaderWindowRow>(`FETCH FORWARD ${count} FROM reader_window`)).rows;
     await append(batch);
     return batch;
    };
@@ -196,7 +198,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
    if(rows.length<remaining)break;
    firstWindow=false;
   }else{
-   rows=(await db.query(sql,args)).rows;
+   rows=(await db.query<ReaderWindowRow>(sql,args)).rows;
    await append(rows);
    if(rows.length<scanSize)break;
   }
