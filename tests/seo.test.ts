@@ -4,7 +4,7 @@ import {briefingMetadata,briefingSchema,schemaJson} from '../lib/briefing-seo';
 import {pageMetadata,siteDescription,homeTitle} from '../lib/seo';
 import sitemap from '../app/sitemap';
 import {briefingSearchNote,heldBriefingCids} from '../lib/briefing-search-review';
-import {briefingPath} from '../lib/briefing-links';
+import {briefingCidPattern,briefingPath} from '../lib/briefing-links';
 const item={title:'Original title',translation:{title:'English title'},url:'https://example.org/report',authors:['Source reporter'],publication:'Source publication',published_at:'2026-09-27T12:00:00Z',document:{generatedAt:'2026-09-28T10:00:00Z',briefing:{overview:'A grounded overview.'}}};
 test('public previews use the full home identity, TBN child titles and translated briefing titles and creation dates',()=>{
  const home=pageMetadata(homeTitle,siteDescription,'/');
@@ -52,7 +52,7 @@ test('sitemap selects only public completed stories and published snapshot feeds
   queries.push(sql);
   if(sql.includes('FROM story_documents')){
    assert.ok(sql.includes('s.cid <> ALL($1::text[])'));
-   assert.deepEqual(parameters,[heldBriefingCids]);
+   assert.deepEqual(parameters,[heldBriefingCids,briefingCidPattern]);
   }
   return {rows:sql.includes('FROM newspapers')?[{slug:'paper',snapshot_feed_slugs:['science'],feed_slugs:['science','private-draft']}]:[]};}};
  try{

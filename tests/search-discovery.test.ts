@@ -22,7 +22,7 @@ test('story, archived and legacy query metadata agree with the sitemap canonical
   if(sql.includes('jsonb_to_recordset'))return {rows:[{id,approved:true}]};
   if(sql.includes('FROM history') && Array.isArray(params[1]) && params[1].includes(id))return {rows:[{...served,briefing_published_at:'2026-10-21T00:00:00.000000Z'}]};
   if(sql.includes('FROM history'))return {rows:[]};
-  if(sql.includes('SELECT s.item_id'))return {rows:[{item_id:id,cid,generated_at:item.document.generatedAt}]};
+  if(sql.includes(' AS short_id'))return {rows:[{item_id:null,short_id:cid.slice(-12),generated_at:item.document.generatedAt}]};
   return {rows:sql.includes('WHERE i.id=$1')||sql.includes('FROM briefing_versions')?[served]:[]};
  }};
  try{
