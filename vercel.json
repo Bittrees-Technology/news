@@ -44,7 +44,8 @@
       "perf/home-edition-shell": false,
       "perf/feed-translation-projection": false,
       "perf/briefings-opening-default-review": false,
-      "ops/news-briefing-context-retry": false
+      "ops/news-briefing-context-retry": false,
+      "ops/news-briefing-input-budget": false
     }
   }
 }
