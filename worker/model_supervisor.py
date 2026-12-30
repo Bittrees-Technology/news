@@ -3,7 +3,7 @@
 import argparse,atexit,hashlib,json,os,pathlib,subprocess,threading,time,urllib.request,urllib.error,socketserver
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from model_registry import read_registry
-from model_runtime import model_slot,ModelBusy
+from model_runtime import model_slot,ModelBusy, ModelContextExceeded, CONTEXT_REJECTION, model_http_error_body
 from briefing_recovery import transient
 
 class Supervisor:
@@ -64,7 +64,12 @@ class Supervisor:
                     result=self.review_completion(m,request)
                 else:
                     req=urllib.request.Request(m['endpoint']+'/chat/completions',data=json.dumps(request).encode(),headers={'Content-Type':'application/json'})
-                    with urllib.request.urlopen(req,timeout=900) as response:result=json.load(response)
+                    try:
+                        with urllib.request.urlopen(req,timeout=900) as response:result=json.load(response)
+                    except urllib.error.HTTPError as error:
+                        if task == 'briefing' and mode == 'production' and confirmed_context_overflow(error):
+                            raise ModelContextExceeded() from None
+                        raise
                 finished=time.monotonic()
                 if m.get('managed'):self.last_used=finished
                 result['news_metrics']={'model_id':name,'digest':m['sha256'],'load_seconds':round(loaded-start,3),'inference_seconds':round(finished-loaded,3),'mode':mode}
@@ -115,6 +120,25 @@ class Supervisor:
                     if self.process and time.monotonic()-self.last_used>read_registry(self.registry)['idle_seconds']:self.unload()
                 finally:self.mutex.release()
 
+def confirmed_context_overflow(error):
+    if error.code != 400:
+        return False
+    body = model_http_error_body(error)
+    detail = body.get('error') if isinstance(body, dict) else None
+    if not isinstance(detail, dict) or detail.get('type') != 'exceed_context_size_error' or detail.get('code') != 400:
+        return False
+    prompt_tokens = detail.get('n_prompt_tokens')
+    context_tokens = detail.get('n_ctx')
+    return type(prompt_tokens) is int and type(context_tokens) is int and prompt_tokens >= context_tokens > 0
+
+
+def completion_response(supervisor, request, mode, task):
+    try:
+        return 200, supervisor.run(request, mode, task)
+    except ModelContextExceeded:
+        return 413, {'error': CONTEXT_REJECTION}
+
+
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--registry',required=True);p.add_argument('--state',required=True);p.add_argument('--port',type=int,default=8092);args=p.parse_args()
     from filesystem_sandbox import restrict_files
@@ -134,7 +158,7 @@ if __name__=='__main__':
             if self.path!='/v1/chat/completions':return self.reply(404,{'error':'Not found'})
             size=int(self.headers.get('Content-Length','0'))
             if size<1 or size>100000:return self.reply(400,{'error':'Invalid request size'})
-            try:self.reply(200,supervisor.run(json.loads(self.rfile.read(size)),self.headers.get('X-News-Mode','production'),self.headers.get('X-News-Task','briefing')))
+            try:self.reply(*completion_response(supervisor,json.loads(self.rfile.read(size)),self.headers.get('X-News-Mode','production'),self.headers.get('X-News-Task','briefing')))
             except ModelBusy:self.reply(503,{'error':'Model busy or insufficient memory'})
             except Exception as e:self.reply(502,{'error':type(e).__name__})
     class UnixServer(socketserver.ThreadingMixIn,socketserver.UnixStreamServer):

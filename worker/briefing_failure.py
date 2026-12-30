@@ -1,8 +1,11 @@
 """Content-free failure categories for public briefing work."""
 import json
 import urllib.error
+from model_runtime import ModelContextExceeded
 
 def failure_category(error, phase):
+    if isinstance(error, ModelContextExceeded):
+        return 'model_context_exceeded'
     if isinstance(error, urllib.error.HTTPError):
         if error.code == 409 and phase in ('persist','pinned'):
             return 'stale_lease'

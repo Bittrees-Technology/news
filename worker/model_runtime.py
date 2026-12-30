@@ -1,10 +1,32 @@
 """One local inference at a time; cache successful calls by exact request content."""
-import contextlib, fcntl, hashlib, json, logging, math, os, pathlib, time, urllib.request, urllib.error
+import contextlib, fcntl, hashlib, http.client, json, logging, math, os, pathlib, time, urllib.request, urllib.error
 
 from model_registry import read_registry,artifact_key
 
 class ModelBusy(Exception):
     pass
+
+
+class ModelContextExceeded(Exception):
+    pass
+
+
+CONTEXT_REJECTION = 'briefing_context_exceeded'
+
+
+def model_http_error_body(error):
+    """Read only a small model error body, never its free-form message."""
+    if error.fp is None or error.headers is None:
+        return None
+    if error.headers.get_content_type() != 'application/json':
+        return None
+    try:
+        body = error.read(4097)
+        if len(body) <= 4096:
+            return json.loads(body)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    return None
 
 @contextlib.contextmanager
 def inference_slot(state, *, wait_seconds=0):
@@ -106,6 +128,10 @@ def completion(config, state, data, priority, timeout=900, timings=None, validat
             with urllib.request.urlopen(req,timeout=timeout) as r:result=json.load(r)
         except urllib.error.HTTPError as e:
             if e.code==503:raise ModelBusy()
+            if gateway and priority == 'briefing' and e.code == 413:
+                body = model_http_error_body(e)
+                if body == {'error': CONTEXT_REJECTION}:
+                    raise ModelContextExceeded() from None
             raise
         add_inference_timings(timings,result)
         if result['choices'][0].get('finish_reason') == 'length':
