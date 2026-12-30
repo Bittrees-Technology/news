@@ -4,7 +4,7 @@ import {briefingCursor,briefingItemId,parseBriefingCursor} from './briefing-curs
 import {publicReaderSnapshot,type ReaderDb} from './public-reader-snapshot';
 import {englishSourceIds,firstDraftSql,noBriefingReviewRequiredSql} from './briefing-semantic-review';
 import {eligibleForWatch} from './watch-desk';
-import {publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
+import {publishedBriefingEntries,publishedOpeningEntries,readerDisplayJoin} from './briefing-display';
 // A post appears once. Prefer the current document, including an editorial hold.
 // If only immutable history survives, use the latest archived version of that post.
 // For the live wire, publication begins when the last required editorial gate opens.
@@ -21,9 +21,13 @@ const translationJoin=(watch:boolean,englishIds:string)=>{
  return `LEFT JOIN translations tr ON tr.key=CASE WHEN ${needed} THEN ${key} END AND tr.status='done'
  LEFT JOIN quality_reviews tq ON tq.task='translation' AND tq.artifact_id=tr.key AND tq.category='translation_approved'`;
 };
-const historyQuery=(watch:boolean,byIds=false)=>{
+const historyQuery=(watch:boolean,byIds=false,opening=false)=>{
  const englishIds=byIds?'$3':'$4';
- const legacyTime=watch?watchTime:'coalesce(d.published,greatest(d.generated_at,q.reviewed_at),i.published_at)';
+ // The warm opening needs to see every review, but only an approval sets the reader clock.
+ const reviewTime=opening?"CASE WHEN q.category='briefing_approved' THEN q.reviewed_at END":'q.reviewed_at';
+ const legacyTime=watch?watchTime:`coalesce(d.published,greatest(d.generated_at,${reviewTime}),i.published_at)`;
+ const defaultApproval=opening?`,CASE WHEN q.artifact_id IS NULL
+      THEN ${noBriefingReviewRequiredSql('i.source_id','d.document',englishIds)} END AS opening_default_approval`:'';
  const current=`
  SELECT s.item_id,s.document,s.cid,
    CASE WHEN s.pinned_at<=$1 THEN s.pinned_at END AS published,s.generated_at
@@ -45,10 +49,10 @@ const historyQuery=(watch:boolean,byIds=false)=>{
    (NOT (${firstDraft} AND ${needsTranslation(englishIds)}) OR
       (tq.artifact_id IS NOT NULL AND tr.result->>'language'<>'en'
        AND nullif(btrim(tr.result->>'title'),'') IS NOT NULL
-       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready
+       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready${defaultApproval}
  FROM ${relation} d JOIN items i ON i.id=d.item_id
- LEFT JOIN quality_reviews q ON ${watch||narrow?'':'d.published IS NULL AND '}q.task='briefing_semantics'
-   AND q.artifact_id=i.id ${narrow||filterHolds?'':"AND q.category='briefing_approved'"}
+ LEFT JOIN quality_reviews q ON ${watch||narrow||opening?'':'d.published IS NULL AND '}q.task='briefing_semantics'
+   AND q.artifact_id=i.id ${narrow||filterHolds||opening?'':"AND q.category='briefing_approved'"}
  ${translationJoin(watch,englishIds)}
  ${displayById?readerDisplayJoin:''}
  WHERE i.owner_id IS NULL AND i.fetched_at<=$1
@@ -103,11 +107,11 @@ export async function latestReader():ReturnType<typeof briefingBatch>{
  if(loaded)return loaded;
  if(!seed.next || Date.now()-Date.parse(seed.snapshot)>=orderLifetimeMs)return briefingBatch();
  return publicReaderSnapshot(async db=>{
-  const rows=(await db.query(historyQuery(false,true)+`
+  const rows=(await db.query(historyQuery(false,true,true)+`
    SELECT *,${stampSql} AS briefing_published_at FROM history
    WHERE translation_ready AND publication_time<=$1 ORDER BY publication_time DESC,id DESC`,
    [seed.snapshot,seed.ids,englishSourceIds])).rows;
-  const entries=await publishedBriefingEntries(rows,db);
+  const entries=await publishedOpeningEntries(rows,db);
   if(entries.length!==seed.ids.length||entries.some((e,i)=>briefingCursor(e)!==seed.keys[i]))
    return readBatch(db,null,null,new Date().toISOString(),'reader');
   return JSON.parse(JSON.stringify({entries,next:seed.next,snapshot:seed.snapshot}));

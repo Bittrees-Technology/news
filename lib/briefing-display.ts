@@ -16,7 +16,23 @@ export async function publishedBriefingEntries(items:any[],db?:Pick<import('pg')
  return (await inspectBriefingEntries(items,db)).entries;
 }
 export async function inspectBriefingEntries(items:any[],db?:Pick<import('pg').Pool,'query'>){
- const checked=await reviewedBriefingItems(items,db);
+ return inspectReviewedBriefingEntries(await reviewedBriefingItems(items,db),db);
+}
+
+// Rows come from the warm opening query in the same read snapshot. Only an
+// absent review can use the default. Every stored review still checks the
+// exact client-side document and evidence through the normal verifier.
+export async function publishedOpeningEntries(rows:(Record<string,any>&{id:string;opening_default_approval:boolean|null})[],db:Pick<import('pg').Pool,'query'>){
+ const requiresReview=rows.filter(row=>typeof row.opening_default_approval!=='boolean');
+ const checked=await reviewedBriefingItems(requiresReview,db);
+ const byId=new Map(checked.map(row=>[row.id,row.briefing_semantic_approved]));
+ const entries=rows.map(({opening_default_approval,...row})=>({
+  ...row,briefing_semantic_approved:typeof opening_default_approval==='boolean'?opening_default_approval:byId.get(row.id)===true,
+ }));
+ return (await inspectReviewedBriefingEntries(entries,db)).entries;
+}
+
+async function inspectReviewedBriefingEntries(checked:any[],db?:Pick<import('pg').Pool,'query'>){
  const prepared=checked.filter(raw=>raw.briefing_semantic_approved && raw.document &&
   !briefingSearchNote(raw.cid) && !failedEvidence(raw) &&
   raw.document.evidence?.revision===sourceEvidence(raw).revision &&
