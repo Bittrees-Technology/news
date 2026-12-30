@@ -22,7 +22,7 @@ export async function inspectBriefingEntries(items:any[],db?:Pick<import('pg').P
 // Rows come from the warm opening query in the same read snapshot. Only an
 // absent review can use the default. Every stored review still checks the
 // exact client-side document and evidence through the normal verifier.
-export async function publishedOpeningEntries(rows:(Record<string,any>&{opening_default_approval:boolean|null})[],db:Pick<import('pg').Pool,'query'>){
+export async function publishedOpeningEntries(rows:(Record<string,any>&{id:string;opening_default_approval:boolean|null})[],db:Pick<import('pg').Pool,'query'>){
  const requiresReview=rows.filter(row=>typeof row.opening_default_approval!=='boolean');
  const checked=await reviewedBriefingItems(requiresReview,db);
  const byId=new Map(checked.map(row=>[row.id,row.briefing_semantic_approved]));
