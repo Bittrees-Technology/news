@@ -40,7 +40,15 @@
       "test/briefings-keyboard-focus-boundary": false,
       "perf/defer-hidden-briefings-reading": false,
       "perf/briefings-own-reading-write": false,
-      "ops/news-stage-diagnostics": false
+      "ops/news-stage-diagnostics": false,
+      "perf/collector-first-admission": false,
+      "perf/home-edition-shell": false,
+      "perf/feed-translation-projection": false,
+      "perf/briefings-opening-default-review": false,
+      "perf/news-home-shared-display": false,
+      "perf/briefings-cold-review": false,
+      "perf/top-three-reuse-ranking": false,
+      "test/news-main-fence-compatibility": false
     }
   }
 }

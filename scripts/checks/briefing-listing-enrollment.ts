@@ -5,6 +5,8 @@ import {schema} from '../../lib/db';
 import type {Item} from '../../lib/model';
 import {briefingListingJournalFixtureSchema,briefingListingMutationRevision,createBriefingListingJournal} from '../../lib/briefing-listing-journal';
 import {briefingListingUrl} from '../../lib/news-briefing-listing.mjs';
+import {briefingBatch,readBriefingListingCutEntries} from '../../lib/briefing-feed';
+import {publicBriefingClock} from '../../lib/briefing-listing-clock';
 import {createPublicationFence} from '../../lib/news-publication-fence.mjs';
 import {enqueueListingTranslation,translationEnqueuePayloadDigest} from '../../lib/briefing-listing-translation-origin';
 import {
@@ -332,6 +334,67 @@ export async function checkBriefingListingEnrollment(pool:Pool){
   });
   await assert.rejects(transaction(diagnostic.apply),/failure changed/);
   await checkPublicTranslationProjection(transaction,{editorId,unproven,approve,expectedIds:[editorItem.id,english.id],pendingKey:newKey});
+  // The merged reader can use same-snapshot default approval for the legacy window.
+  // The release compiler must still require the exact persisted translation origin.
+  await transaction(async db=>{await approve(db,oldestKey);await approve(db,unprovenKey);});
+  const releaseRows=(changedIds:string[]|null)=>transaction(async db=>{
+   const selectionThrough=(await db.query(`SELECT ${exact('transaction_timestamp()')} AS clock`)).rows[0].clock;
+   return (await readBriefingListingCutEntries(db,{sourceRevision:id(190),priorSourceRevision:null,sequence:1,
+    policyDigest:id(2),snapshot:publicBriefingClock(selectionThrough)!,selectionThrough,
+    invalidateRetained:true,changedIds})).entries;
+  },true);
+  async function legacyRows(){
+   const state=globalThis as typeof globalThis & {newsPool?:unknown};
+   const prior=state.newsPool;
+   state.newsPool={async connect(){
+    const db=await pool.connect();
+    return {async query(sql:string,params?:unknown[]){
+     const result=await db.query(sql,params);
+     if(sql.startsWith('BEGIN ISOLATION LEVEL'))await db.query(`SET LOCAL search_path TO "${namespace}",public`);
+     return result;
+    },release:db.release.bind(db)};
+   }};
+   try{return (await briefingBatch()).entries;}
+   finally{state.newsPool=prior;}
+  }
+  const both=[editorItem.id,unproven.id];
+  const visible=(rows:any[],key:string)=>rows.some(row=>row.id===key);
+  const old=await legacyRows();
+  assert.ok(both.every(key=>visible(old,key)));
+  assert.ok(old.every(row=>!Object.hasOwn(row,'opening_default_approval')));
+  for(const scope of [null,both]){
+   const release=await releaseRows(scope);
+   assert.ok(visible(release,editorItem.id));
+   assert.ok(!visible(release,unproven.id));
+  }
+  const withdraw={operationId:randomUUID(),affectedIds:[editorItem.id],intentDigest:id(191)};
+  const withdrew=await begin(withdraw);
+  const revoke=async(db:PoolClient)=>{
+   const row=(await db.query('SELECT payload,result FROM translations WHERE key=$1',[oldestKey])).rows[0];
+   await reviewTranslation(actor,{key:oldestKey,decision:'reject',
+    fingerprint:translationFingerprint(oldestKey,row.payload,row.result),note:'Synthetic withdrawal for merged reader qualification.'},
+    fn=>fn(db));
+  };
+  failBefore=true;
+  await assert.rejects(journal.mutate(withdraw,revoke,signal),/Crash before/);
+  assert.ok(visible(await releaseRows(both),editorItem.id));
+  await assert.rejects(fence.readFence({url:briefingListingUrl,signal}),/unavailable/);
+  await assert.rejects(fence.reconcile(withdrew,signal),/unavailable/);
+  loseAck=true;
+  await assert.rejects(journal.mutate(withdraw,revoke,signal),/Lost commit/);
+  journal=makeJournal();fence=makeFence();
+  await assert.rejects(fence.readFence({url:briefingListingUrl,signal}),/unavailable/);
+  assert.equal((await journal.mutate(withdraw,revoke,signal)).replayed,true);
+  await fence.reconcile(withdrew,signal);
+  assert.equal((await fence.readFence({url:briefingListingUrl,signal})).status,'withheld');
+  await assert.rejects(fence.reconcile(diagnosticOp,signal),/unavailable/);
+  assert.ok(!visible(await legacyRows(),editorItem.id));
+  for(const scope of [null,both]){
+   const release=await releaseRows(scope);
+   assert.ok(both.every(key=>!visible(release,key)));
+  }
+  console.log('PASS: merged legacy and release compiler separate origins, with withdrawal, rollback, lost acknowledgment, exact replay and stale reconciliation denial.');
+
   console.log('PASS: durable translation producer waits for source, holds legacy jobs, replays after lost acknowledgment and claims exactly once.');
   console.log('PASS: exact legacy translation provenance and holds, edition summary/enqueue atomic recovery, idle crash/replay, and oldest job on turn ten.');
  }finally{await pool.query(`DROP SCHEMA "${namespace}" CASCADE`);}

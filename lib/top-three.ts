@@ -61,7 +61,10 @@ export function chooseEditorialLeads<T extends Item>(ranked:T[]) {
 }
 
 export function selectTopThree(items:Item[],preference=globalEdition,at=new Date(),learning?:TopThreeLearning) {
- const eligible=rankEditorialCandidates(items,preference,at,learning);
+ return selectRankedTopThree(rankEditorialCandidates(items,preference,at,learning),preference,at);
+}
+
+export function selectRankedTopThree(eligible:ReturnType<typeof rankEditorialCandidates>,preference:EditionPreference,at:Date) {
  const {selected,publisherRepeatsSkipped,eventRepeatsSkipped}=chooseEditorialLeads(eligible);
  return {version:topThreeVersion,asOf:at.toISOString(),preference,items:selected,
   metrics:{candidates:eligible.length,selected:selected.length,publisherRepeatsSkipped,eventRepeatsSkipped,selectedMeanAgeHours:selected.length?Math.round(selected.reduce((n,i)=>n+(+at-Date.parse(i.published_at))/3600000,0)/selected.length*10)/10:null,selectedMeanRelevance:selected.length?Math.round(selected.reduce((n,i)=>n+i.ranking.factors.relevance,0)/selected.length):null,publishers:new Set(selected.map(publisherFamily)).size,limitedEvidence:eligible.filter(i=>i.excerpt.trim().length<160).length,unknownGeography:eligible.filter(i=>!geographyFor({...i,summary:'',topic:''}).countries.length).length},

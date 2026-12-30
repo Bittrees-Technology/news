@@ -128,18 +128,47 @@ try {
       return (await cookies()).get('fixture-session')?.value === 'signed' ? { id: 'fixture', role: 'member' } : null;
     }
   `);
+  await put('lib/home-loader.js', compile(await readFile(join(repo, 'lib/public-home.ts'), 'utf8'), 'public-home.ts'));
+  await put('lib/feed-order.js', compile(await readFile(join(repo, 'lib/feed-order.ts'), 'utf8'), 'feed-order.ts'));
   await put('lib/public-home.js', `
     import { appendFileSync } from 'node:fs';
+    import { publicHome as load } from './home-loader';
     export async function publicHome() {
       appendFileSync(process.env.FIXTURE_TRACE, 'home\\n');
-      return { data: { items: [] }, published_at: '2026-01-01T00:00:00Z' };
+      return load();
+    }
+  `);
+  await put('lib/top-three.js', 'export const globalEdition = {};');
+  await put('lib/top-three-public.js', `
+    export async function publicLeadCandidates() {
+      return { shortlist:[{id:'current-lead', title:'Current approved lead', url:'https://example.org/lead', kind:'article'}] };
+    }
+    export function displayedTopThree(_preference,candidates,items) {
+      if(items[0]!==candidates.shortlist[0])throw Error('Lead lane changed before composing the homepage');
+      return {items};
+    }
+  `);
+  await put('lib/public-feed.js', `
+    export async function publicFeedWindow() {
+      return [{id:'current-story', title:'Current approved story', url:'https://example.org/story', kind:'article'}];
+    }
+    export async function feedDisplays(lanes) {
+      if(lanes.length!==2)throw Error('Expected batched homepage display lanes');
+      return lanes;
+    }
+    export function publicFeedPage(_rows,items) {
+      return {items,next:'fixture-cursor'};
     }
   `);
   await put('lib/roles.js', 'export const scoreVisibility = edition => edition;');
   await put('components/edition-schema.js', 'export function EditionSchema(){ return null; }');
   await put('components/newspaper.js', `
     export function Newspaper({ edition, initiallySignedIn }) {
-      return <h1>{edition ? 'Current fixture edition' : 'Edition unavailable'} {initiallySignedIn ? '(member)' : '(guest)'}</h1>;
+      return <><h1>{edition?.brief ?? 'Edition unavailable'} {initiallySignedIn ? '(member)' : '(guest)'}</h1>
+        {edition && <ol aria-label="Published stories" data-cursor={edition.feedPage.next}>
+          {edition.data.items.map(item => <li key={item.id}>{item.title}</li>)}
+        </ol>}
+      </>;
     }
   `);
   await writeBriefingsFixture();
@@ -215,6 +244,9 @@ try {
       await page.waitForURL(origin + '/');
       const heading = page.getByRole('heading', { name: `Current fixture edition (${signed ? 'member' : 'guest'})` });
       await heading.waitFor();
+      const stories = page.getByRole('list', { name: 'Published stories' });
+      assert.deepEqual(await stories.locator('li').allTextContents(), ['Current approved lead', 'Current approved story']);
+      assert.equal(await stories.getAttribute('data-cursor'), 'fixture-cursor');
       assert.equal(rootFlights().length, 1);
       const refreshed = (await executions()) - before;
       assert(refreshed >= 1, 'Explicit homepage navigation did not run the edition lookup');
@@ -305,6 +337,11 @@ async function writeBriefingsFixture() {
     import { track } from './briefings-fixture';
     export function pool() {
       return {async query(sql, values) {
+        if (sql.includes("THEN data-'items'") &&
+            sql.includes('WHERE published_at IS NOT NULL ORDER BY publish_at DESC LIMIT 1')) {
+          return { rows: [{ id:'fixture', brief:'Current fixture edition',
+            published_at:'2026-01-01T00:00:00Z', data:{ mode:'fixture' } }] };
+        }
         if (sql === 'fixture appearance lookup') {
           track('appearance lookup', {ids: values[0], at: values[1]});
           return {rows: values[0].map(id => ({
