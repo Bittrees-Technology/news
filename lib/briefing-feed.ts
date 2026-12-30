@@ -26,8 +26,8 @@ const historyQuery=(watch:boolean,byIds=false,opening=false)=>{
  // The warm opening needs to see every review, but only an approval sets the reader clock.
  const reviewTime=opening?"CASE WHEN q.category='briefing_approved' THEN q.reviewed_at END":'q.reviewed_at';
  const legacyTime=watch?watchTime:`coalesce(d.published,greatest(d.generated_at,${reviewTime}),i.published_at)`;
- const defaultApproval=opening?`,CASE WHEN q.artifact_id IS NULL
-      THEN ${noBriefingReviewRequiredSql('i.source_id','d.document',englishIds)} END AS opening_default_approval`:'';
+ const defaultApproval=`,CASE WHEN q.artifact_id IS NULL
+      THEN ${noBriefingReviewRequiredSql('i.source_id','d.document',englishIds)} END AS opening_default_approval`;
  const current=`
  SELECT s.item_id,s.document,s.cid,
    CASE WHEN s.pinned_at<=$1 THEN s.pinned_at END AS published,s.generated_at
@@ -49,7 +49,7 @@ const historyQuery=(watch:boolean,byIds=false,opening=false)=>{
    (NOT (${firstDraft} AND ${needsTranslation(englishIds)}) OR
       (tq.artifact_id IS NOT NULL AND tr.result->>'language'<>'en'
        AND nullif(btrim(tr.result->>'title'),'') IS NOT NULL
-       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready${defaultApproval}
+       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready${narrow||opening?defaultApproval:''}
  FROM ${relation} d JOIN items i ON i.id=d.item_id
  LEFT JOIN quality_reviews q ON ${watch||narrow||opening?'':'d.published IS NULL AND '}q.task='briefing_semantics'
    AND q.artifact_id=i.id ${narrow||filterHolds||opening?'':"AND q.category='briefing_approved'"}
@@ -132,7 +132,8 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  if(!watch && (selected||(before&&!position))){
   const id=selected||before!;
   if(!briefingItemId(id))return empty;
-  const row=(await db.query(historyQuery(false,true)+` SELECT *,${stampSql} AS briefing_published_at
+  // A legacy ID-only bookmark needs the row's position, not its display data.
+  const row=(await db.query(historyQuery(false,true)+` SELECT ${selected?'*':'id'},${stampSql} AS briefing_published_at
     FROM history WHERE translation_ready AND publication_time<=$1`,[snapshot,[id],englishSourceIds])).rows[0];
   if(!row)return empty;
   if(selected){
@@ -147,7 +148,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  const scanSize=64;
  const initialSize=watch?52:16;
  const append=async(rows:Record<string,any>[])=>{
-  const published=await publishedBriefingEntries(rows,db);
+  const published=watch?await publishedBriefingEntries(rows,db):await publishedOpeningEntries(rows,db);
   entries.push(...(watch?published.filter(eligibleForWatch):published));
  };
  let firstWindow=true;
@@ -158,7 +159,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
   const watchFields=`id,source_id,owner_id,kind,title,url,topic,tags,authors,publication,
    excerpt,summary,CASE WHEN source_context COLLATE "C"=excerpt COLLATE "C" THEN NULL ELSE source_context END AS source_context,
    published_at,fetched_at,date_basis,released_at,document,cid,briefing_drafted_at`;
-  const pick=` SELECT ${watch?watchFields:'id,cid,publication_time,translation_ready'},${stampSql} AS briefing_published_at FROM history
+  const pick=` SELECT ${watch?watchFields:'id,cid,publication_time,translation_ready,opening_default_approval'},${stampSql} AS briefing_published_at FROM history
    WHERE translation_ready AND publication_time<=$1 AND ($2::timestamptz IS NULL OR (publication_time,id)<($2,$3::text))
     ${sourceId?'AND source_id=$6':''}
     AND document#>>'{evidence,revision}' IS NOT NULL
@@ -166,7 +167,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
       WHERE task='briefing_semantics' AND category='briefing_approved'))`:''}
    ORDER BY publication_time DESC,id DESC LIMIT $5`;
   const sql=watch?historySql+pick:historySql+`, chosen AS MATERIALIZED (${pick})
-   SELECT display.*,coalesce(s.document,v.document) AS document,k.cid,k.publication_time,k.translation_ready,k.briefing_published_at
+   SELECT display.*,coalesce(s.document,v.document) AS document,k.cid,k.publication_time,k.translation_ready,k.briefing_published_at,k.opening_default_approval
    FROM chosen k JOIN items i ON i.id=k.id LEFT JOIN story_documents s ON s.item_id=k.id AND s.document IS NOT NULL
    LEFT JOIN briefing_versions v ON s.item_id IS NULL AND v.item_id=k.id AND v.cid=k.cid
    ${readerDisplayJoin}
