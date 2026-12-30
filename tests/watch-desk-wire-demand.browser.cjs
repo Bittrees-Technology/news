@@ -4,6 +4,7 @@ const { EventEmitter, once } = require('node:events');
 const { readFileSync } = require('node:fs');
 const { stripTypeScriptTypes } = require('node:module');
 const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
 const test = require('node:test');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
@@ -25,7 +26,7 @@ if (overlay) {
   assets.set('/desk.js',readFileSync(join(overlay,'mobile-map-desk.js'),'utf8'));
 }
 
-function setupRoute() {
+async function setupRoute() {
   const callbacks=[], receipts=[];
   let title='Fixture Opening';
   const date='2026-12-28T00:55:00.000Z';
@@ -52,6 +53,19 @@ function setupRoute() {
   };
   const trackedRoute=tracked('app/watch-wire/[[...asset]]/route.ts');
   const names=[...trackedRoute.matchAll(/^import \{([\w,]+)\} from '[^']+';$/gm)].flatMap(match=>match[1].split(','));
+  if (names.includes('feedSemanticOriginParams') || names.includes('denyFeedRequest')) {
+    const [origin,wire]=await Promise.all([
+      import(pathToFileURL(join(repo,'lib/feed-semantic-origin.mjs')).href),
+      import(pathToFileURL(join(repo,'edge/feed-wire.mjs')).href),
+    ]);
+    for (const [name,value] of Object.entries({
+      feedSemanticOriginParams:origin.feedSemanticOriginParams,feedArtifactOriginParams:origin.feedArtifactOriginParams,
+      feedHistoryOriginParams:origin.feedHistoryOriginParams,
+      denyFeedRequest:wire.denyFeedRequest,feedNoStoreHeaders:wire.feedNoStoreHeaders,
+    })) {
+      if(names.includes(name))inputs[name]=value;
+    }
+  }
   assert.deepEqual(names.sort(),Object.keys(inputs).sort());
   const js=stripTypeScriptTypes(trackedRoute.replace(/^import .*;$/gm,'').replace(/^export /gm,''));
   const get= new Function('inputs','const {'+names.join(',')+'}=inputs;\n'+js+'\nreturn GET;')(inputs);
@@ -72,7 +86,7 @@ function setupRoute() {
 async function fixture(browser, width, path, deskGate) {
   const context=await browser.newContext({viewport:{width,height:800},serviceWorkers:'block'});
   const page=await context.newPage();
-  const server=setupRoute(), wires=[], semantic=[], errors=[];
+  const server=await setupRoute(), wires=[], semantic=[], errors=[];
   let pendingAction;
   const wireEvents=new EventEmitter();
   const firstWireResponse=Promise.withResolvers();

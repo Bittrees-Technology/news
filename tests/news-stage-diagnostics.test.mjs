@@ -16,6 +16,12 @@ function collectionFixture(claims) {
   const collect = runSource(source.slice(source.indexOf('export async function collect()')), 'collect', {
     sources,
     async scheduleCatalogSources() { reads.push('schedule'); },
+    async claimSources(ids, limit) {
+      assert.deepEqual(ids, sources.map(source => source.id));
+      assert.equal(limit, 3);
+      reads.push('claim-batch');
+      return claims.splice(0, limit);
+    },
     async claimSource() { reads.push('claim'); return claims.shift(); },
     collectionMinutes: () => 5, nextSourcePoll: () => '2026-12-28T22:00:00Z',
     retryMinutes: () => 5, SourceFetchError: Error,
@@ -40,7 +46,7 @@ test('actual collector records distinct seen candidates without changing job out
   assert.equal(f.stored.length, 3);
   assert.deepEqual(f.recent, [[f.items[0].id, f.items[1].id, f.items[0].id]]);
   assert.deepEqual(f.translations, [[f.items[1]]]);
-  assert.deepEqual(f.reads, ['schedule', ...Array(6).fill('claim')]);
+  assert.deepEqual(f.reads, ['schedule', 'claim-batch', ...Array(3).fill('claim')]);
   assert.equal(f.statements.length, 4);
   const [sql, [raw]] = f.statements.at(-1);
   assert.match(sql, /INSERT INTO worker_state.+collection/);
@@ -51,7 +57,7 @@ test('actual collector records distinct seen candidates without changing job out
 test('idle collection writes one existing aggregate and does not enqueue translations', async () => {
   const f = collectionFixture([]);
   const output = await f.collect();
-  assert.deepEqual(f.reads, ['schedule', 'claim', 'claim', 'claim']);
+  assert.deepEqual(f.reads, ['schedule', 'claim-batch']);
   assert.deepEqual(f.translations, []);
   assert.equal(f.statements.length, 1);
   assert.deepEqual(JSON.parse(f.statements[0][1][0]), {...output, stages: {version: 1, distinctSeenItemIds: 0, publicRankingCandidates: 0}});
