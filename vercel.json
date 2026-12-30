@@ -44,7 +44,8 @@
       "perf/home-edition-shell": false,
       "perf/feed-translation-projection": false,
       "perf/briefings-opening-default-review": false,
-      "perf/news-home-shared-display": false
+      "perf/news-home-shared-display": false,
+      "perf/briefings-cold-review": false
     }
   }
 }
