@@ -121,6 +121,7 @@ export async function briefingBatch(before:string|null=null,selected:string|null
  const read=(db:ReaderDb)=>readBatch(db,before,selected,snapshot,channel,sourceId);
  return publicReaderSnapshot(read);
 }
+type ReaderWindowRow=Record<string,any>&{id:string;briefing_published_at:string;opening_default_approval?:boolean|null};
 async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string){
  const watch=channel==='watch';
  const historySql=historyQuery(watch);
@@ -147,7 +148,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  // Continue past any remaining malformed, rejected or untranslated documents until a real next post or EOF.
  const scanSize=64;
  const initialSize=watch?52:16;
- const append=async(rows:Record<string,any>[])=>{
+ const append=async(rows:ReaderWindowRow[])=>{
   const published=watch?await publishedBriefingEntries(rows,db):await publishedOpeningEntries(rows,db);
   entries.push(...(watch?published.filter(eligibleForWatch):published));
  };
@@ -173,13 +174,13 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
    ${readerDisplayJoin}
    ORDER BY k.publication_time DESC,k.id DESC`;
   const args=[snapshot,position?.time??null,position?.id??null,englishSourceIds,scanSize,...(sourceId?[sourceId]:[])];
-  let rows:Record<string,any>[];
+  let rows:ReaderWindowRow[];
   if(firstWindow){
    // Resume the same ordered window if exact checks leave too few entries.
    // COMMIT or ROLLBACK closes the cursor before releasing the connection.
    await db.query('DECLARE reader_window NO SCROLL CURSOR FOR '+sql,args);
    const fetchRows=async(count:number)=>{
-    const batch=(await db.query(`FETCH FORWARD ${count} FROM reader_window`)).rows;
+    const batch=(await db.query<ReaderWindowRow>(`FETCH FORWARD ${count} FROM reader_window`)).rows;
     await append(batch);
     return batch;
    };
@@ -197,7 +198,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
    if(rows.length<remaining)break;
    firstWindow=false;
   }else{
-   rows=(await db.query(sql,args)).rows;
+   rows=(await db.query<ReaderWindowRow>(sql,args)).rows;
    await append(rows);
    if(rows.length<scanSize)break;
   }
