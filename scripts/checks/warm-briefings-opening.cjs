@@ -28,7 +28,7 @@ const zero=()=>({queries:0,outbound:0,inbound:0,afterQueries:0,afterOutbound:0,a
 let stats,after=false,wireClient;
 async function moduleFor(candidate){
  const result=await build({absWorkingDir:root,platform:'node',format:'cjs',target:'node22',
-  bundle:true,write:false,logLevel:'silent',nodePaths:[process.env.NODE_PATH],jsx:'automatic',
+  bundle:true,write:false,logLevel:'silent',nodePaths:process.env.NODE_PATH?[process.env.NODE_PATH]:[],jsx:'automatic',
   external:['pg','pg-native','cloudflare:sockets','react','react/*','react-dom','react-dom/*'],
   stdin:{contents:'export {default as page,generateMetadata} from "./app/briefings/page";export {GET as next} from "./app/api/briefings/route";export {schema} from "./lib/db";export {sourceEvidence} from "./lib/source-evidence";export {briefingFingerprintSql} from "./lib/briefing-semantic-review";export {translationKey} from "./lib/translation";export {translationFingerprint} from "./lib/translation-review";',resolveDir:root},
   plugins:[{name:'fixture-lifecycle',setup(b){
