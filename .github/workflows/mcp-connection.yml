@@ -54,6 +54,15 @@ jobs:
           APP_URL: http://127.0.0.1:3070
           AUTH_SECRET: ci-only-news-session-proof-test-secret
       - run: npm run build
+      - name: Sitemap projection and HTTP parity on disposable PostgreSQL
+        timeout-minutes: 2
+        run: |
+          if ! git cat-file -e '3dce04f5f35266465c748c294762bf548a402ab3:app/sitemap.ts' 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin '3dce04f5f35266465c748c294762bf548a402ab3'
+          fi
+          npx tsx scripts/checks/sitemap-projection.ts
+        env:
+          NEWS_SITEMAP_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
       - run: npm run typecheck
       - name: Actual MCP credential isolation on disposable PostgreSQL
         run: npx tsx scripts/check-mcp-connection.ts
