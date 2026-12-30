@@ -151,9 +151,16 @@ try{
  assert.ok(!withdrawn.data.some(row=>row.url===siteUrl+'/story/'+withdrawnId));
  await checkHttp(withdrawn.data,'Googlebot fixture');
 
- await db.query('UPDATE story_documents SET cid=$2 WHERE item_id=$1',[id(5008),'b'+'x'.repeat(31)+'\n']);
- await assert.rejects(measure(original),/Invalid briefing CID/);
- await assert.rejects(measure(candidate),/Invalid briefing CID/);
+ for(const cid of ['b'+'x'.repeat(29),'b'+'x'.repeat(121),'B'+'x'.repeat(30),
+                   'b'+'x'.repeat(29)+'é','b'+'x'.repeat(30)+'\n','b'+'x'.repeat(29)+'0']){
+  await db.query('UPDATE story_documents SET cid=$2 WHERE item_id=$1',[id(5008),cid]);
+  await assert.rejects(measure(original),/Invalid briefing CID/);
+  await assert.rejects(measure(candidate),/Invalid briefing CID/);
+ }
+ for(const cid of ['b'+'x'.repeat(30),'b'+'x'.repeat(120)]){
+  await db.query('UPDATE story_documents SET cid=$2 WHERE item_id=$1',[id(5008),cid]);
+  assert.deepEqual((await measure(candidate)).data,(await measure(original)).data);
+ }
 
  function bytes(result:Awaited<ReturnType<typeof measure>>){
   return {queries:result.metrics.length,outbound:result.metrics.reduce((n,r)=>n+r.outbound,0),
