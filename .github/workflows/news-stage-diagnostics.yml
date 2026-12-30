@@ -9,6 +9,8 @@ on:
       - 'worker/model_runtime.py'
       - 'worker/model_supervisor.py'
       - 'worker/briefing_failure.py'
+      - 'worker/briefing_quality.py'
+      - 'worker/test_briefing_quality.py'
       - 'worker/test_briefing_model_context.py'
       - 'lib/editor-worker.ts'
       - 'lib/publish.ts'

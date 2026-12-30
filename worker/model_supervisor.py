@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Local-only model lifecycle/proxy. No News, database, email or IPFS credentials."""
 import argparse,atexit,hashlib,json,os,pathlib,subprocess,threading,time,urllib.request,urllib.error,socketserver
+import http.client, re
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from model_registry import read_registry
 from model_runtime import model_slot,ModelBusy, ModelContextExceeded, CONTEXT_REJECTION, model_http_error_body
+from briefing_quality import BRIEFING_RESPONSE_TOKENS
 from briefing_recovery import transient
 
 class Supervisor:
@@ -63,7 +65,10 @@ class Supervisor:
                 if task=='daily-report':
                     result=self.review_completion(m,request)
                 else:
-                    req=urllib.request.Request(m['endpoint']+'/chat/completions',data=json.dumps(request).encode(),headers={'Content-Type':'application/json'})
+                    payload = json.dumps(request).encode()
+                    if task == 'briefing' and mode == 'production' and m.get('briefing_token_budget') is True:
+                        check_briefing_context(m, payload, request['max_tokens'])
+                    req=urllib.request.Request(m['endpoint']+'/chat/completions',data=payload,headers={'Content-Type':'application/json'})
                     try:
                         with urllib.request.urlopen(req,timeout=900) as response:result=json.load(response)
                     except urllib.error.HTTPError as error:
@@ -119,6 +124,44 @@ class Supervisor:
                 try:
                     if self.process and time.monotonic()-self.last_used>read_registry(self.registry)['idle_seconds']:self.unload()
                 finally:self.mutex.release()
+
+class BriefingTokenCountUnavailable(ModelBusy):
+    pass
+
+
+class NoTokenCountRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def check_briefing_context(model, payload, response_tokens):
+    """Use only the opted-in backend's chat tokenizer, with the exact generation payload."""
+    endpoint = model['endpoint']
+    context = model.get('context')
+    if (not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}/v1', endpoint)
+            or type(context) is not int or context <= BRIEFING_RESPONSE_TOKENS + 1
+            or type(response_tokens) is not int or response_tokens != BRIEFING_RESPONSE_TOKENS):
+        raise BriefingTokenCountUnavailable('Briefing token budget configuration unavailable')
+    request = urllib.request.Request(
+        endpoint + '/chat/completions/input_tokens', data=payload,
+        headers={'Content-Type': 'application/json'},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoTokenCountRedirect())
+    try:
+        with opener.open(request, timeout=2) as response:
+            raw = response.read(513)
+        counted = json.loads(raw) if len(raw) <= 512 else None
+    except (OSError, ValueError, http.client.HTTPException):
+        counted = None
+    if not isinstance(counted, dict) or counted.get('object') != 'response.input_tokens':
+        raise BriefingTokenCountUnavailable('Briefing token count unavailable')
+    tokens = counted.get('input_tokens')
+    if type(tokens) is not int or tokens < 1:
+        raise BriefingTokenCountUnavailable('Briefing token count unavailable')
+    # Leave the end-of-context token the server reserves before stopping or shifting.
+    if tokens + response_tokens >= context:
+        raise ModelContextExceeded()
+
 
 def confirmed_context_overflow(error):
     if error.code != 400:
