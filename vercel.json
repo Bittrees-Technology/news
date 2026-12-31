@@ -40,7 +40,25 @@
       "test/briefings-keyboard-focus-boundary": false,
       "perf/defer-hidden-briefings-reading": false,
       "perf/briefings-own-reading-write": false,
-      "ops/news-stage-diagnostics": false
+      "ops/news-stage-diagnostics": false,
+      "perf/collector-first-admission": false,
+      "perf/home-edition-shell": false,
+      "perf/feed-translation-projection": false,
+      "perf/briefings-opening-default-review": false,
+      "perf/news-home-shared-display": false,
+      "perf/briefings-cold-review": false,
+      "perf/top-three-reuse-ranking": false,
+      "test/news-main-fence-compatibility": false,
+      "test/news-collector-workload-binding": false,
+      "test/news-collector-commit-ordering": false,
+      "ops/news-translation-result-diagnostics": false,
+      "ops/news-translation-result-disposition": false,
+      "test/news-guarded-translation-receipt-compatibility": false,
+      "feat/feed-edge-wire-rss": false,
+      "ops/news-feed-admission-intake": false,
+      "test/feed-news-admission-integration": false,
+      "test/feed-main-stack-compatibility": false,
+      "test/feed-guarded-translation-stack": false
     }
   }
 }

@@ -57,11 +57,27 @@ export function translatedResult(
     model: b.model,
   };
 }
-export async function translationStatus(keys: string[],db?:Pick<import('pg').Pool,'query'>) {
+// The existing verifier only reads the source payload for a completed result
+// which can still pass review. The public feed can omit it for the other rows.
+const readerPayload=`CASE WHEN t.status COLLATE "C"='done' AND t.result IS NOT NULL THEN
+  CASE WHEN q.category COLLATE "C"='translation_approved' AND q.note COLLATE "C"<>''
+    THEN t.payload
+    WHEN q.category COLLATE "C" IS DISTINCT FROM 'translation_rejected' AND (t.result->>'language') COLLATE "C"='en'
+    THEN t.payload END END`;
+
+export function translationStatus(keys:string[],db?:Pick<import('pg').Pool,'query'>){
+  return queryTranslationStatus(keys,db,'t.payload');
+}
+
+export function readerTranslationStatus(items:Item[],db?:Pick<import('pg').Pool,'query'>){
+  return queryTranslationStatus(items.map(translationKey),db,readerPayload);
+}
+
+async function queryTranslationStatus(keys:string[],db:Pick<import('pg').Pool,'query'>|undefined,payloadSql:string) {
   if (!keys.length) return [];
   return (
     await (db??pool()).query(
-      `SELECT t.key,t.status,t.payload,t.result,q.category AS review_category,q.note AS review_note
+      `SELECT t.key,t.status,${payloadSql} AS payload,t.result,q.category AS review_category,q.note AS review_note
        FROM translations t LEFT JOIN quality_reviews q ON q.task='translation' AND q.artifact_id=t.key
        WHERE t.key=ANY($1::text[])`,
       [keys],
@@ -199,10 +215,15 @@ export async function claimTranslation(transaction:typeof tx=tx,scope?:{expiredK
   const job=await recordClaim(d,publicJob('translation',row.key,row.payload,row.lease,row.priority));
   return {...row,queue_wait_ms:Math.max(0,Date.now()-new Date(row.created_at).getTime()),job};
  });}
+export type TranslationResultReceipt = {
+  ok: true;
+  disposition: "translated" | "retry" | "review" | "deferred";
+};
+
 export async function saveTranslation(
   b: z.infer<typeof translationResultSchema>,
   transaction:typeof tx=tx,
-) {return transaction(async d=>{
+): Promise<TranslationResultReceipt> {return transaction(async d=>{
   const active = (
     await d.query(
       "SELECT payload FROM translations WHERE key=$1 AND lease=$2 AND status='working' AND claimed_at>now()-interval '40 minutes'",
@@ -213,7 +234,9 @@ export async function saveTranslation(
     throw new HttpError(409, "Translation lease is no longer active");
   if(b.deferred){
     const r=await d.query("UPDATE translations SET status='pending',attempts=greatest(0,attempts-1),lease=NULL,claimed_at=NULL,available_at=now()+interval '30 seconds' WHERE key=$1 AND lease=$2 AND status='working' AND claimed_at>now()-interval '40 minutes' RETURNING key",[b.key,b.lease]);
-    if(!r.rowCount)throw new HttpError(409,'Translation lease is no longer active');await recordOutcome(d,b.lease,'deferred');return {ok:true};
+    if (!r.rowCount) throw new HttpError(409, "Translation lease is no longer active");
+    await recordOutcome(d,b.lease,"deferred");
+    return { ok: true, disposition: "deferred" };
   }
   const rejected = !!b.error || (b.language !== 'en' && !translationNumbersSupported(active.payload, b));
   const result = rejected ? null : translatedResult(b, active.payload);
@@ -223,6 +246,7 @@ export async function saveTranslation(
   );
   if (!r.rowCount)
     throw new HttpError(409, "Translation lease is no longer active");
-  await recordOutcome(d,b.lease,rejected?(r.rows[0].status==='failed'?'review':'retry'):'translated');
-  return { ok: true };
+  const disposition = rejected ? (r.rows[0].status === "failed" ? "review" : "retry") : "translated";
+  await recordOutcome(d,b.lease,disposition);
+  return { ok: true, disposition };
  });}

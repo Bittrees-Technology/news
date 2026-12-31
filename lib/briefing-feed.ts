@@ -4,7 +4,7 @@ import {briefingCursor,briefingItemId,parseBriefingCursor} from './briefing-curs
 import {publicReaderSnapshot,type ReaderDb} from './public-reader-snapshot';
 import {englishSourceIds,firstDraftSql,noBriefingReviewRequiredSql} from './briefing-semantic-review';
 import {eligibleForWatch} from './watch-desk';
-import {briefingTranslationInput,publishedBriefingEntries,readerDisplayJoin} from './briefing-display';
+import {briefingTranslationInput,publishedBriefingEntries,publishedOpeningEntries,readerDisplayJoin} from './briefing-display';
 import type {BriefingListingCut} from './briefing-listing-compiler';
 import {exactBriefingClock,publicBriefingClock} from './briefing-listing-clock';
 import {readTranslationOrigins,sourceIsEnglish} from './translation';
@@ -24,9 +24,13 @@ const translationJoin=(watch:boolean,englishIds:string)=>{
  return `LEFT JOIN translations tr ON tr.key=CASE WHEN ${needed} THEN ${key} END AND tr.status='done'
  LEFT JOIN quality_reviews tq ON tq.task='translation' AND tq.artifact_id=tr.key AND tq.category='translation_approved'`;
 };
-const historyQuery=(watch:boolean,byIds=false)=>{
+const historyQuery=(watch:boolean,byIds=false,opening=false,readerDefault=true)=>{
  const englishIds=byIds?'$3':'$4';
- const legacyTime=watch?watchTime:'coalesce(d.published,greatest(d.generated_at,q.reviewed_at),i.published_at)';
+ // The warm opening needs to see every review, but only an approval sets the reader clock.
+ const reviewTime=opening?"CASE WHEN q.category='briefing_approved' THEN q.reviewed_at END":'q.reviewed_at';
+ const legacyTime=watch?watchTime:`coalesce(d.published,greatest(d.generated_at,${reviewTime}),i.published_at)`;
+ const defaultApproval=`,CASE WHEN q.artifact_id IS NULL
+      THEN ${noBriefingReviewRequiredSql('i.source_id','d.document',englishIds)} END AS opening_default_approval`;
  const current=`
  SELECT s.item_id,s.document,s.cid,
    CASE WHEN s.pinned_at<=$1 THEN s.pinned_at END AS published,s.generated_at
@@ -48,10 +52,10 @@ const historyQuery=(watch:boolean,byIds=false)=>{
    (NOT (${firstDraft} AND ${needsTranslation(englishIds)}) OR
       (tq.artifact_id IS NOT NULL AND tr.result->>'language'<>'en'
        AND nullif(btrim(tr.result->>'title'),'') IS NOT NULL
-       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready
+       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready${(narrow&&readerDefault)||opening?defaultApproval:''}
  FROM ${relation} d JOIN items i ON i.id=d.item_id
- LEFT JOIN quality_reviews q ON ${watch||narrow?'':'d.published IS NULL AND '}q.task='briefing_semantics'
-   AND q.artifact_id=i.id ${narrow||filterHolds?'':"AND q.category='briefing_approved'"}
+ LEFT JOIN quality_reviews q ON ${watch||narrow||opening?'':'d.published IS NULL AND '}q.task='briefing_semantics'
+   AND q.artifact_id=i.id ${narrow||filterHolds||opening?'':"AND q.category='briefing_approved'"}
  ${translationJoin(watch,englishIds)}
  ${displayById?readerDisplayJoin:''}
  WHERE i.owner_id IS NULL AND i.fetched_at<=$1
@@ -106,11 +110,11 @@ export async function latestReader():ReturnType<typeof briefingBatch>{
  if(loaded)return loaded;
  if(!seed.next || Date.now()-Date.parse(seed.snapshot)>=orderLifetimeMs)return briefingBatch();
  return publicReaderSnapshot(async db=>{
-  const rows=(await db.query(historyQuery(false,true)+`
+  const rows=(await db.query(historyQuery(false,true,true)+`
    SELECT *,${stampSql} AS briefing_published_at FROM history
    WHERE translation_ready AND publication_time<=$1 ORDER BY publication_time DESC,id DESC`,
    [seed.snapshot,seed.ids,englishSourceIds])).rows;
-  const entries=await publishedBriefingEntries(rows,db);
+  const entries=await publishedOpeningEntries(rows,db);
   if(entries.length!==seed.ids.length||entries.some((e,i)=>briefingCursor(e)!==seed.keys[i]))
    return readBatch(db,null,null,new Date().toISOString(),'reader');
   return JSON.parse(JSON.stringify({entries,next:seed.next,snapshot:seed.snapshot}));
@@ -120,9 +124,12 @@ export async function briefingBatch(before:string|null=null,selected:string|null
  const read=(db:ReaderDb)=>readBatch(db,before,selected,snapshot,channel,sourceId);
  return publicReaderSnapshot(read);
 }
+type ReaderWindowRow=Record<string,any>&{id:string;briefing_published_at:string;opening_default_approval?:boolean|null};
 async function readBatch(db:ReaderDb,before:string|null,selected:string|null,snapshot:string,channel:'reader'|'watch',sourceId?:string,scanBudget?:{remaining:number},listingOrigins=false){
  const watch=channel==='watch';
- const historySql=historyQuery(watch);
+ // Compiler rows retain the exact translation-origin gate and existing payload.
+ const readerDefault=!watch&&!listingOrigins;
+ const historySql=historyQuery(watch,false,false,readerDefault);
  const pageSize=watch?48:8;
  const empty={entries:[],next:null,snapshot};
  let position=before?parseBriefingCursor(before):null;
@@ -131,7 +138,8 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  if(!watch && (selected||(before&&!position))){
   const id=selected||before!;
   if(!briefingItemId(id))return empty;
-  const row=(await db.query(historyQuery(false,true)+` SELECT *,${stampSql} AS briefing_published_at
+  // A legacy ID-only bookmark needs the row's position, not its display data.
+  const row=(await db.query(historyQuery(false,true)+` SELECT ${selected?'*':'id'},${stampSql} AS briefing_published_at
     FROM history WHERE translation_ready AND publication_time<=$1`,[snapshot,[id],englishSourceIds])).rows[0];
   if(!row)return empty;
   if(selected){
@@ -145,12 +153,13 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  // Continue past any remaining malformed, rejected or untranslated documents until a real next post or EOF.
  const scanSize=64;
  const initialSize=watch?52:16;
- const append=async(rows:Record<string,any>[])=>{
+ const append=async(rows:ReaderWindowRow[])=>{
   if(scanBudget){
    scanBudget.remaining-=rows.length;
    if(scanBudget.remaining<0)throw Error('Briefing listing bootstrap scan exceeds capacity');
   }
-  const published=listingOrigins?await listingEntries(rows,db):await publishedBriefingEntries(rows,db);
+  const published=listingOrigins?await listingEntries(rows,db)
+   :watch?await publishedBriefingEntries(rows,db):await publishedOpeningEntries(rows,db);
   entries.push(...(watch?published.filter(eligibleForWatch):published));
  };
  let firstWindow=true;
@@ -161,7 +170,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
   const watchFields=`id,source_id,owner_id,kind,title,url,topic,tags,authors,publication,
    excerpt,summary,CASE WHEN source_context COLLATE "C"=excerpt COLLATE "C" THEN NULL ELSE source_context END AS source_context,
    published_at,fetched_at,date_basis,released_at,document,cid,briefing_drafted_at`;
-  const pick=` SELECT ${watch?watchFields:'id,cid,publication_time,translation_ready'},${stampSql} AS briefing_published_at FROM history
+  const pick=` SELECT ${watch?watchFields:'id,cid,publication_time,translation_ready'+(readerDefault?',opening_default_approval':'')},${stampSql} AS briefing_published_at FROM history
    WHERE translation_ready AND publication_time<=$1 AND ($2::timestamptz IS NULL OR (publication_time,id)<($2,$3::text))
     ${sourceId?'AND source_id=$6':''}
     AND document#>>'{evidence,revision}' IS NOT NULL
@@ -169,19 +178,19 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
       WHERE task='briefing_semantics' AND category='briefing_approved'))`:''}
    ORDER BY publication_time DESC,id DESC LIMIT $5`;
   const sql=watch?historySql+pick:historySql+`, chosen AS MATERIALIZED (${pick})
-   SELECT display.*,coalesce(s.document,v.document) AS document,k.cid,k.publication_time,k.translation_ready,k.briefing_published_at
+   SELECT display.*,coalesce(s.document,v.document) AS document,k.cid,k.publication_time,k.translation_ready,k.briefing_published_at${readerDefault?',k.opening_default_approval':''}
    FROM chosen k JOIN items i ON i.id=k.id LEFT JOIN story_documents s ON s.item_id=k.id AND s.document IS NOT NULL
    LEFT JOIN briefing_versions v ON s.item_id IS NULL AND v.item_id=k.id AND v.cid=k.cid
    ${readerDisplayJoin}
    ORDER BY k.publication_time DESC,k.id DESC`;
   const args=[snapshot,position?.time??null,position?.id??null,englishSourceIds,scanSize,...(sourceId?[sourceId]:[])];
-  let rows:Record<string,any>[];
+  let rows:ReaderWindowRow[];
   if(firstWindow){
    // Resume the same ordered window if exact checks leave too few entries.
    // COMMIT or ROLLBACK closes the cursor before releasing the connection.
    await db.query('DECLARE reader_window NO SCROLL CURSOR FOR '+sql,args);
    const fetchRows=async(count:number)=>{
-    const batch=(await db.query(`FETCH FORWARD ${count} FROM reader_window`)).rows;
+    const batch=(await db.query<ReaderWindowRow>(`FETCH FORWARD ${count} FROM reader_window`)).rows;
     await append(batch);
     return batch;
    };
@@ -199,7 +208,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
    if(rows.length<remaining)break;
    firstWindow=false;
   }else{
-   rows=(await db.query(sql,args)).rows;
+   rows=(await db.query<ReaderWindowRow>(sql,args)).rows;
    await append(rows);
    if(rows.length<scanSize)break;
   }
