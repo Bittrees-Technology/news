@@ -124,6 +124,17 @@ test("completed briefing evidence keeps public feed and approval parity over Pos
     assert.equal(after.value.cache, "private, no-store");
     assert.equal(after.statements.length, before.statements.length);
     assert(after.outbound < before.outbound && after.inbound < before.inbound);
+    const sourceIndex = after.statements.findIndex(s => s.sql.includes(target));
+    const reviewIndex = after.statements.findIndex(s => s.sql.includes("jsonb_to_recordset"));
+    assert(sourceIndex >= 0 && reviewIndex > sourceIndex);
+    assert(after.statements[sourceIndex].outbound < before.statements[sourceIndex].outbound);
+    assert(after.statements[reviewIndex].inbound < before.statements[reviewIndex].inbound);
+    for (let i = 0; i < after.statements.length; i++) {
+      if (i !== sourceIndex && i !== reviewIndex) {
+        assert.equal(after.statements[i].sql, before.statements[i].sql);
+        assert.deepEqual(after.statements[i].args, before.statements[i].args);
+      }
+    }
     const first = after.value.body.items as Item[];
     for (const item of [approved, distinct, whitespace, absent, empty, identicalUnicode, distinctUnicode, translated]) {
       assert(first.some(r => r.id === item.id), "eligible exact evidence must remain visible");
