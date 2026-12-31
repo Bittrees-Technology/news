@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import pg, { type PoolClient } from "pg";
 import { schema } from "../lib/db";
 import { createSemanticWriters, semanticWriterFixtureSchema } from "../lib/news-semantic-writers";
-import { semanticWriterScopes } from "../lib/news-semantic-writer-gate.mjs";
+import { semanticScopedIdentity, semanticWriterScopes } from "../lib/news-semantic-writer-gate.mjs";
+import { createFeedSourceIngressGateway } from "../edge/feed-gateway.mjs";
+import { canonical, describeFile, digest, domains, publicationRoute } from "../lib/news-publication-authority.mjs";
+import { semanticRecentUrl } from "../lib/news-semantic-archive-scope.mjs";
 import { newsApiRoute } from "../lib/news-api-route";
 import { HttpError } from "../lib/model";
 
@@ -94,6 +98,107 @@ test("guarded worker dispositions preserve private settlement and deny either pu
       return receipt.result;
     },
   });
+
+  async function warmFeedScopes() {
+    const clock = Date.now();
+    const publicSourceIds: string[] = [], registeredSourceIds: string[] = [];
+    const keyPair = generateKeyPairSync("ed25519");
+    const publicKeySpki = keyPair.publicKey.export({ type: "spki", format: "der" });
+    const keyId = await digest(publicKeySpki);
+    const seal = (domain: string, value: object) => Buffer.from(canonical({
+      value, keyId, signature: sign(null, Buffer.from(domain + canonical(value)), keyPair.privateKey).toString("base64"),
+    }));
+    const mirrorIds = ["fixture-primary", "fixture-offsite"];
+    const manifests = new Map<string, Buffer>(), payloads = new Map<string, Buffer>();
+    const fixture = JSON.parse(readFileSync(new URL("./fixtures/feed-semantic-overview-v1.json", import.meta.url), "utf8"));
+    const heads = new Map(await Promise.all(semanticWriterScopes.map(async url => {
+      const body = Buffer.from(JSON.stringify({ ...fixture, window: url === semanticRecentUrl ? "72h" : "all" }));
+      const artifact = await describeFile(body);
+      const identity = { incarnation, generation: 1, epoch: 5, policyDigest: "b".repeat(64),
+        releaseId: randomUUID(), validThrough: clock + 10_000 };
+      const scope = { version: 1, issuer: "https://news.bittrees.org", ...publicationRoute(url) };
+      const manifest = seal(domains.manifest, { ...scope, ...identity, kind: "news-publication-manifest",
+        artifact, custody: mirrorIds });
+      const head = { ...identity, status: "published", manifest: await describeFile(manifest) };
+      manifests.set(head.manifest.cid, manifest);
+      payloads.set(artifact.cid, body);
+      return [url, { scope, head, body }] as const;
+    })));
+    const installed = { ...control.value, heads: [...heads].map(([url, row]) => semanticScopedIdentity(url, row.head)) };
+    control = { ...control, value: installed };
+
+    const cache = new Map<string, Response>();
+    const trace: string[] = [];
+    const tasks: Promise<unknown>[] = [];
+    let admissions = 0;
+    const invoke = createFeedSourceIngressGateway({
+      sourcePublications: { publicSourceIds, registeredSourceIds }, originHostnames: [],
+      semanticArchiveEnabled: true, readRecentOverview: async () => "enrolled",
+      clock: () => clock,
+      authority: {
+        publicKeySpki,
+        async readCurrent({ url, nonce }: { url: string; nonce: string }) {
+          trace.push("current");
+          const row = heads.get(url)!;
+          return seal(domains.current, { ...row.scope, ...row.head, kind: "news-current-publication",
+            nonce, issuedAt: clock, expiresAt: clock + 1000, availableMirrors: mirrorIds });
+        },
+        readFence(request: { url: string; signal: AbortSignal }) {
+          trace.push("fence");
+          return writer.gate.readFence(request, async () => {
+            trace.push("scoped");
+            return heads.get(request.url)!.head;
+          });
+        },
+        async readManifest({ cid }: { cid: string }) {
+          trace.push("manifest");
+          return manifests.get(cid) ?? null;
+        },
+      },
+      mirrors: new Map(mirrorIds.map(id => [id, async ({ cid }: { cid: string }) => {
+        trace.push("mirror");
+        const body = payloads.get(cid);
+        return new Response(body ? Uint8Array.from(body) : null);
+      }])),
+      cacheStorage: { async open() {
+        trace.push("cache");
+        return {
+          async match(key: Request) { return cache.get(key.url)?.clone(); },
+          async put(key: Request, response: Response) { cache.set(key.url, response.clone()); },
+        };
+      } },
+      recordFirstServe: async () => { admissions++; },
+    });
+    const readScope = (url: string, tag?: string) => invoke(
+      new Request(url, { headers: tag ? { "If-None-Match": tag } : {} }),
+      { originalUrl: url, targetsProtectedOrigin: false },
+      { waitUntil(task: Promise<unknown>) { tasks.push(task); } },
+    );
+    const tags = new Map<string, string>();
+    for (const [url, { body }] of heads) {
+      const initial = await readScope(url);
+      assert.equal(initial?.status, 200);
+      assert.deepEqual(Buffer.from(await initial!.arrayBuffer()), body);
+      tags.set(url, initial!.headers.get("etag")!);
+    }
+    await Promise.all(tasks.splice(0));
+    assert.equal(cache.size, 2);
+    for (const [url, tag] of tags) assert.equal((await readScope(url, tag))?.status, 304);
+    return async () => {
+      trace.length = 0;
+      for (const [url, tag] of tags) {
+        const denied = await readScope(url, tag);
+        assert.equal(denied?.status, 503);
+        assert.equal(denied!.headers.get("etag"), null);
+        assert.equal(await denied!.text(), "");
+      }
+      assert.equal(cache.size, 2);
+      assert.ok(trace.includes("fence"));
+      assert.ok(trace.every(event => event === "current" || event === "fence"), trace.join(","));
+      await Promise.all(tasks.splice(0));
+      assert.equal(admissions, 0);
+    };
+  }
 
   async function denyBoth() {
     for (const url of semanticWriterScopes) await assert.rejects(writer.gate.readFence({ url, signal }, async () => {
@@ -196,6 +301,7 @@ test("guarded worker dispositions preserve private settlement and deny either pu
     await denyBoth();
 
     const failed = await setup();
+    const deniedAfterRollback = await warmFeedScopes();
     fail = true;
     const rejected = await request({ ...failed, ...positive });
     fail = false;
@@ -204,8 +310,10 @@ test("guarded worker dispositions preserve private settlement and deny either pu
     assert.deepEqual((await read(failed)).events, []);
     assert.equal((await read(failed)).receipt, undefined);
     await denyBoth();
+    await deniedAfterRollback();
 
     const lost = await setup();
+    const deniedAfterRevocation = await warmFeedScopes();
     const locker = await pool.connect();
     let pending: Promise<Response> | undefined;
     try {
@@ -223,6 +331,7 @@ test("guarded worker dispositions preserve private settlement and deny either pu
       assert.deepEqual((await read(lost)).events, []);
       await denyBoth();
       allowed = false;
+      await deniedAfterRevocation();
     } finally {
       await locker.query("SELECT pg_advisory_unlock($1::bigint)", [lockKey]);
       locker.release();
@@ -242,6 +351,7 @@ test("guarded worker dispositions preserve private settlement and deny either pu
     assert.equal(writes, written);
     assert.deepEqual(await read(lost), committed);
     await denyPublish(committed.receipt);
+    await deniedAfterRevocation();
     assert.equal(scopedReads, 0);
     assert.equal(callbacks, 0);
   } finally {

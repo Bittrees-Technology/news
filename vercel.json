@@ -53,7 +53,12 @@
       "test/news-collector-commit-ordering": false,
       "ops/news-translation-result-diagnostics": false,
       "ops/news-translation-result-disposition": false,
-      "test/news-guarded-translation-receipt-compatibility": false
+      "test/news-guarded-translation-receipt-compatibility": false,
+      "feat/feed-edge-wire-rss": false,
+      "ops/news-feed-admission-intake": false,
+      "test/feed-news-admission-integration": false,
+      "test/feed-main-stack-compatibility": false,
+      "test/feed-guarded-translation-stack": false
     }
   }
 }

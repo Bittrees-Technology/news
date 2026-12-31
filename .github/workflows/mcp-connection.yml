@@ -131,5 +131,15 @@ jobs:
         run: npx tsx --test --test-concurrency=1 tests/translation-result-disposition.integration.ts tests/guarded-translation-receipt.integration.ts
         env:
           NEWS_TRANSLATION_RESULT_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
+      - name: Durable Feed admission intake on disposable PostgreSQL
+        timeout-minutes: 2
+        run: npx tsx scripts/checks/feed-admission-intake.ts
+        env:
+          NEWS_FEED_ADMISSION_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
+      - name: Signed Feed admission through durable News intake on disposable PostgreSQL
+        timeout-minutes: 2
+        run: npx tsx scripts/checks/feed-news-admission-integration.mjs
+        env:
+          NEWS_FEED_ADMISSION_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
       - name: Bounded worker idle polling
         run: python3 -m unittest discover -s worker -p test_idle_polling.py
