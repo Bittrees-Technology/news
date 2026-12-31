@@ -46,7 +46,8 @@
       "perf/briefings-opening-default-review": false,
       "perf/news-home-shared-display": false,
       "perf/briefings-cold-review": false,
-      "perf/top-three-reuse-ranking": false
+      "perf/top-three-reuse-ranking": false,
+      "ops/news-translation-result-diagnostics": false
     }
   }
 }

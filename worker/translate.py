@@ -4,7 +4,8 @@ import json, os, time, pathlib, urllib.request, logging, fcntl
 from langdetect import detect_langs, DetectorFactory
 from stage_metrics import report
 from model_runtime import completion, ModelBusy
-from translation_failure import failure_category
+from translation_failure import failure_category, result_rejection_category
+from uuid import uuid4
 from local_translators import LocalTranslators
 DetectorFactory.seed = 0
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
@@ -50,6 +51,10 @@ def _translate_text(text, language):
     if not value or len(value)>1800:raise ValueError('Invalid translation')
     return value
 
+def code_point_length(value):
+    utf16 = value.encode('utf-16-le', errors='surrogatepass')
+    return len(utf16.decode('utf-16-le', errors='surrogatepass'))
+
 def translate(payload):
     used_models.clear()
     fields=[v for v in [payload['title'],payload['summary']] if v.strip()]
@@ -71,6 +76,15 @@ def translate(payload):
         raise ValueError('Source text was not translated')
     # Even mixed-language inputs need translated fields retained.
     if language=='en':language=next((p.lang.split('-')[0] for p in predictions if p.lang!='en'),'en')
+    # Match the result endpoint's Zod limits in Unicode code points.
+    title_too_long = code_point_length(title) > 600
+    summary_too_long = code_point_length(summary) > 1800
+    if title_too_long and summary_too_long:
+        raise ValueError('Translation title and summary exceed result limits')
+    if title_too_long:
+        raise ValueError('Translation title exceeds result limit')
+    if summary_too_long:
+        raise ValueError('Translation summary exceeds result limit')
     return {'language':language,'title':title,'summary':summary,'_model':' + '.join(sorted(used_models))}
 from idle_polling import IdlePolling
 idle_polling = IdlePolling(15, 60)
@@ -97,6 +111,17 @@ while True:
     except Exception as error:
         logging.warning('Translation failed: category=%s phase=%s type=%s status=%s',failure_category(error,phase),phase,type(error).__name__,getattr(error,'code','local'))
         if job:
-            try:api('result',{'key':job['key'],'lease':job['lease'],'language':'und','model':'Bittrees-hosted Qwen3.5 2B','error':True})
-            except Exception:pass
+            rejection = result_rejection_category(error, phase, config['site']+'/api/editor/translation/result')
+            attempt = uuid4().hex if phase == 'persist' or rejection != 'unknown' else None
+            if attempt:
+                logging.info('Translation result failure: attempt=%s phase=%s reason=%s',attempt,phase,rejection)
+            settlement = 'unconfirmed'
+            try:
+                reply = api('result',{'key':job['key'],'lease':job['lease'],'language':'und','model':'Bittrees-hosted Qwen3.5 2B','error':True})
+                if isinstance(reply, dict) and reply.get('ok') is True:
+                    settlement = 'acknowledged'
+            except Exception:
+                pass
+            if attempt:
+                logging.info('Translation failure report: attempt=%s outcome=%s',attempt,settlement)
         time.sleep(15)
