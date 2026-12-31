@@ -4,7 +4,7 @@ import json, os, time, pathlib, urllib.request, logging, fcntl
 from langdetect import detect_langs, DetectorFactory
 from stage_metrics import report
 from model_runtime import completion, ModelBusy
-from translation_failure import failure_category, result_rejection_category
+from translation_failure import failure_category, result_disposition, result_rejection_category
 from uuid import uuid4
 from local_translators import LocalTranslators
 DetectorFactory.seed = 0
@@ -13,8 +13,15 @@ config=json.loads(pathlib.Path(os.environ.get('NEWS_EDITOR_CONFIG',str(pathlib.P
 state=pathlib.Path.home()/'.local/state/bittrees-news';state.mkdir(parents=True,exist_ok=True)
 lock=open(state/'translation.lock','w');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 def api(path,data):
-    req=urllib.request.Request(config['site']+'/api/editor/translation/'+path,data=json.dumps(data).encode(),headers={'Authorization':'Bearer '+config['token'],'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=60) as response:return json.load(response)
+    headers = {'Authorization': 'Bearer '+config['token'], 'Content-Type': 'application/json'}
+    if path == 'result':
+        headers['X-News-Translation-Receipt'] = '1'
+    req = urllib.request.Request(config['site']+'/api/editor/translation/'+path, data=json.dumps(data).encode(), headers=headers)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        reply = json.load(response)
+        if path == 'result' and (response.status != 200 or response.geturl() != req.full_url):
+            return None
+        return reply
 enabled_file=state/'translation-enabled.json'
 enabled_languages=json.loads(enabled_file.read_text()) if enabled_file.exists() else ['pt']
 local_models=LocalTranslators(state/'models',enabled=enabled_languages)
@@ -100,28 +107,36 @@ while True:
         start=time.monotonic();result=translate(job['payload']);timings['validation']=max(0,(time.monotonic()-start)*1000-timings['generation'])
         model=result.pop('_model','Bittrees-hosted language detection')
         phase='persist'
-        api('result',{**result,'key':job['key'],'lease':job['lease'],'model':model})
+        reply = api('result',{**result,'key':job['key'],'lease':job['lease'],'model':model})
         report(config,job,'translation',timings)
-        logging.info('Translated public story %s (%s)',job['key'][:10],result.get('language'))
+        logging.info('Translation result disposition: action=output disposition=%s',
+                     result_disposition(reply, 'translated', 'retry', 'review'))
     except ModelBusy:
         if job:
-            try:api('result',{'key':job['key'],'lease':job['lease'],'language':'und','model':'local scheduler','deferred':True})
-            except Exception:pass
+            reply = None
+            try:
+                reply = api('result',{'key':job['key'],'lease':job['lease'],'language':'und','model':'local scheduler','deferred':True})
+            except Exception:
+                pass
+            logging.info('Translation result disposition: action=defer disposition=%s',
+                         result_disposition(reply, 'deferred'))
         time.sleep(10)
     except Exception as error:
         logging.warning('Translation failed: category=%s phase=%s type=%s status=%s',failure_category(error,phase),phase,type(error).__name__,getattr(error,'code','local'))
+        if phase == 'persist':
+            logging.info('Translation result disposition: action=output disposition=unconfirmed')
         if job:
             rejection = result_rejection_category(error, phase, config['site']+'/api/editor/translation/result')
             attempt = uuid4().hex if phase == 'persist' or rejection != 'unknown' else None
             if attempt:
                 logging.info('Translation result failure: attempt=%s phase=%s reason=%s',attempt,phase,rejection)
-            settlement = 'unconfirmed'
+            reply = None
             try:
                 reply = api('result',{'key':job['key'],'lease':job['lease'],'language':'und','model':'Bittrees-hosted Qwen3.5 2B','error':True})
-                if isinstance(reply, dict) and reply.get('ok') is True:
-                    settlement = 'acknowledged'
             except Exception:
                 pass
+            settlement = result_disposition(reply, 'retry', 'review')
+            logging.info('Translation result disposition: action=failure disposition=%s',settlement)
             if attempt:
                 logging.info('Translation failure report: attempt=%s outcome=%s',attempt,settlement)
         time.sleep(15)

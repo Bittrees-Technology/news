@@ -122,5 +122,9 @@ jobs:
           npx tsx scripts/checks/collector-first-claims.mjs
         env:
           NEWS_COLLECTOR_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
+      - name: Translation result dispositions on disposable PostgreSQL
+        run: npx tsx --test tests/translation-result-disposition.integration.ts
+        env:
+          NEWS_TRANSLATION_RESULT_TEST_URL: postgresql://integration:ci-only@127.0.0.1:5432/news_test
       - name: Bounded worker idle polling
         run: python3 -m unittest discover -s worker -p test_idle_polling.py

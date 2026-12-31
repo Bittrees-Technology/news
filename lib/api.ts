@@ -228,7 +228,8 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
     if (path === "editor/translation/result" && method === "POST") {
       authorizeBearer(r, "EDITOR_SECRET");
       try {
-        return json(await saveTranslation(translationResultSchema.parse(await body(r))));
+        const receipt = await saveTranslation(translationResultSchema.parse(await body(r)));
+        return json(r.headers.get("X-News-Translation-Receipt") === "1" ? receipt : { ok: receipt.ok });
       } catch (error) {
         const rejection = translationResultRejection(error);
         if (!rejection) throw error;
