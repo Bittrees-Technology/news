@@ -42,6 +42,7 @@ import {
   withTranslations,
   claimTranslation,
   saveTranslation,
+  type TranslationResultReceipt,
   translationResultSchema,
   translationStatus,
 } from "./translation";
@@ -126,13 +127,34 @@ async function body(r: Request) {
     throw new HttpError(400, "Invalid request.");
   }
 }
+function translationResultRejection(error: unknown) {
+  if (error instanceof z.ZodError) {
+    const limits = error.issues.map(issue => {
+      if (issue.code !== "too_big" || issue.origin !== "string" || issue.path.length !== 1)
+        return null;
+      if (issue.path[0] === "title" && issue.maximum === 600) return "title_too_long";
+      if (issue.path[0] === "summary" && issue.maximum === 1800) return "summary_too_long";
+      return null;
+    });
+    if (limits.some(limit => limit === null)) return "invalid_schema";
+    if (limits.includes("title_too_long") && limits.includes("summary_too_long"))
+      return "title_and_summary_too_long";
+    return limits[0] ?? "invalid_schema";
+  }
+  if (!(error instanceof HttpError) || error.status !== 400) return;
+  if (error.message === "Invalid request.") return "invalid_json";
+  if (error.message === "Translated title and summary are required") return "missing_translated_fields";
+  if (error.message === "Source text was not translated") return "unchanged_source";
+}
+export type FencedTranslationResult=(input:z.infer<typeof translationResultSchema>,
+  authorize:()=>Promise<void>,signal:AbortSignal)=>Promise<TranslationResultReceipt>;
 export type FencedStoryResult=(input:unknown,authorize:()=>Promise<void>,signal:AbortSignal)=>Promise<unknown>;
 export type FencedStoryPin=(input:unknown,authorize:()=>Promise<void>,signal:AbortSignal)=>Promise<{ok:boolean}>;
 export function api(r: Request) {return apiWithReviewReceipt(r);}
 // Optional route-local receipt. No caller-supplied ID or response payload controls indexing.
 export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:string)=>void,
   projectPublicEdition?:(request:Request)=>Promise<Response>, fencedSemanticReview?:FencedSemanticReview,
-  fencedStoryPin?:FencedStoryPin,fencedStoryResult?:FencedStoryResult) {
+  fencedStoryPin?:FencedStoryPin,fencedStoryResult?:FencedStoryResult,fencedTranslationResult?:FencedTranslationResult) {
   try {
     const url = new URL(r.url),
       path = url.pathname.replace(/^\/api\//, ""),
@@ -214,9 +236,18 @@ export async function apiWithReviewReceipt(r: Request, committedReview?:(itemId:
     }
     if (path === "editor/translation/result" && method === "POST") {
       authorizeBearer(r, "EDITOR_SECRET");
-      return json(
-        await saveTranslation(translationResultSchema.parse(await body(r))),
-      );
+      try {
+        const settlement = translationResultSchema.parse(await body(r));
+        const receipt = fencedTranslationResult
+          ? await fencedTranslationResult(settlement, async()=>authorizeBearer(r,"EDITOR_SECRET"), r.signal)
+          : await saveTranslation(settlement);
+        return json(r.headers.get("X-News-Translation-Receipt") === "1" ? receipt : { ok: receipt.ok });
+      } catch (error) {
+        const rejection = translationResultRejection(error);
+        if (!rejection) throw error;
+        const message = error instanceof HttpError ? error.message : "Please check the supplied fields.";
+        return json({ error: message }, 400, { "X-News-Translation-Rejection": rejection });
+      }
     }
     if(path.startsWith('editor/story/') && method==='POST'){
       authorizeBearer(r,'EDITOR_SECRET');

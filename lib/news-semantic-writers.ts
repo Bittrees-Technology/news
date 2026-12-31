@@ -9,7 +9,7 @@ import {refreshSemanticIndexInTransaction} from './semantic-index';
 import {briefingSemanticDecisionSchema,reviewBriefingSemantics} from './briefing-semantic-review';
 import {reviewTranslation,translationDecisionSchema} from './translation-review';
 import {qualityReviewSchema,saveQualityReview} from './quality-review';
-import {claimTranslation,saveTranslation,translationClaimJournalLimit,translationResultSchema} from './translation';
+import {claimTranslation,saveTranslation,translationClaimJournalLimit,translationResultSchema,type TranslationResultReceipt} from './translation';
 import type {Item} from './model';
 import {sources} from './catalog';
 import {storyPinSchema,storyResultSchema} from './story-documents';
@@ -37,7 +37,7 @@ const workloadName=(value:string)=>typeof value==='string'&&value.length<=128&&/
 const validTurn=(value:string)=>typeof value==='string'&&/^(?:0|[1-9]\d{0,14})$/.test(value)&&BigInt(value)<999999999999999n&&BigInt(value).toString()===value;
 type State={incarnation:string;epoch:number;source_revision:string};
 type Result={ok:boolean;itemId?:string;documentDigest?:string}|{processed:number|null}|{affectedIds:string[]}|{claim:{key:string;lease:string}|null;expired:number}|{settled:number};
-type Receipt={intent:Intent;incarnation:string;epoch:number;sourceRevision:string;publication:'eligible'|'authority-held';result:Result};
+type Receipt<T extends Result=Result>={intent:Intent;incarnation:string;epoch:number;sourceRevision:string;publication:'eligible'|'authority-held';result:T};
 type PendingPolicy=Omit<Awaited<ReturnType<ReadSemanticApprovalCut>>,'status'|'sourceRevision'>;
 type GateStore={
  read(signal:AbortSignal):Promise<{revision:number|string;value:unknown}|null>;
@@ -99,8 +99,8 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    return saved.installation;
   });
  }});
- async function execute(command:Command,kind:string,input:unknown,authorize:Authorization,
-  apply:(db:PoolClient)=>Promise<Result>,signal:AbortSignal,authorityHeld?:{beforeCommit:(db:PoolClient)=>Promise<void>}){
+ async function execute<T extends Result>(command:Command,kind:string,input:unknown,authorize:Authorization,
+  apply:(db:PoolClient)=>Promise<T>,signal:AbortSignal,authorityHeld?:{beforeCommit:(db:PoolClient)=>Promise<void>}):Promise<Receipt<T>>{
   await authorize();
   const intent={operationId:command.operationId,expectedEpoch:command.expectedEpoch,
    expectedSourceRevision:command.expectedSourceRevision,intentDigest:fingerprint([kind,input])};
@@ -117,7 +117,7 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
     if(!equal(previous.receipt.intent,intent)||!sameEpoch(row,previous.receipt)||
        previous.receipt.incarnation!==closed.incarnation||previous.receipt.epoch!==closed.epoch)throw unavailable();
     if(!reopened)await gate.requireClosed(intent,signal);
-    return previous.receipt;
+    return previous.receipt as Receipt<T>;
    }
    if(reopened||row.incarnation!==closed.incarnation||row.epoch!==intent.expectedEpoch||
       row.source_revision!==intent.expectedSourceRevision||row.position>=limit)throw unavailable();
@@ -127,7 +127,7 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    await gate.requireClosed(intent,signal);
    signal.throwIfAborted();
    const sourceRevision=fingerprint([closed.incarnation,closed.epoch,intent]);
-   const receipt:Receipt={intent,incarnation:closed.incarnation,epoch:closed.epoch,sourceRevision,
+   const receipt:Receipt<T>={intent,incarnation:closed.incarnation,epoch:closed.epoch,sourceRevision,
     publication:authorityHeld?'authority-held':'eligible',result};
    await db.query('INSERT INTO news_semantic_writer_receipts(operation_id,epoch,receipt) VALUES($1,$2,$3)',
     [intent.operationId,receipt.epoch,JSON.stringify(receipt)]);
@@ -139,6 +139,16 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    }
    return receipt;
   });
+ }
+ function settleTranslation(command:Command,input:unknown,authorize:Authorization,signal:AbortSignal,
+  authorityHeld?:{beforeCommit:()=>Promise<void>}):Promise<Receipt<TranslationResultReceipt>>{
+   const settlement=translationResultSchema.parse(input);
+   // Do not change the stored receipt identity of the earlier unmounted path.
+   const kind=authorityHeld?'translation-worker-result-v1':'translation-result';
+   return execute(command,kind,settlement,authorize,async db=>{
+    await verifyPublicTranslation(db,settlement.key);
+    return saveTranslation(settlement,transactionOn(db));
+   },signal,authorityHeld);
  }
  // Existing writer implementations participate in exactly the journal transaction.
  function transactionOn(db:PoolClient):Transaction{return fn=>fn(db);}
@@ -323,11 +333,12 @@ export function createSemanticWriters({transaction,store,readScopedInstall,verif
    },signal);
   },
   settleTranslation(command:Command,input:unknown,authorize:Authorization,signal:AbortSignal){
-   const settlement=translationResultSchema.parse(input);
-   return execute(command,'translation-result',settlement,authorize,async db=>{
-    await verifyPublicTranslation(db,settlement.key);
-    return saveTranslation(settlement,transactionOn(db));
-   },signal);
+   return settleTranslation(command,input,authorize,signal);
+  },
+  settleTranslationFromWorker(command:Command,input:unknown,authorize:Authorization,signal:AbortSignal){
+   // A private source settlement can commit. External worker authorization and
+   // source COMMIT have no common ordering boundary for public installation.
+   return settleTranslation(command,input,authorize,signal,{beforeCommit:authorize});
   },
   refreshIndex(command:Command,ids:readonly string[]|undefined,authorize:Authorization,signal:AbortSignal){
    const scope=ids?[...ids]:undefined;
