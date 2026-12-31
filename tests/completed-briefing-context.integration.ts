@@ -102,9 +102,9 @@ test("completed briefing evidence keeps public feed and approval parity over Pos
     const failed = await seed(11, {excerpt: "Access denied."});
     const staleSource = await seed(12, {broken: true});
     const translated = await seed(13, {foreign: true, decision: "valid"});
-    const plenty = [];
+    const plenty: Item[] = [];
     for (let n = 20; n < 76; n++) plenty.push(await seed(n));
-    const onlyDistinct = [];
+    const onlyDistinct: Item[] = [];
     for (let n = 80; n < 104; n++) onlyDistinct.push(await seed(n, {context: excerpt + " Details continue beyond the excerpt."}));
 
     async function sample<T>(old: boolean, read: () => Promise<T>) {
@@ -173,7 +173,7 @@ test("completed briefing evidence keeps public feed and approval parity over Pos
       else { oldMs.push(await explain(baselineSql)); newMs.push(await explain(candidateSql)); }
     }
     const median = (a: number[]) => a.sort((x, y) => x - y)[Math.floor(a.length / 2)];
-    const metrics = (r: typeof before) => ({queries: r.statements.length, outbound: r.outbound, inbound: r.inbound});
+    const metrics = (r: Omit<typeof before, "value">) => ({queries: r.statements.length, outbound: r.outbound, inbound: r.inbound});
     console.log("Public feed completed-context fixture", {
       opening: [metrics(before), metrics(after)], continuation: [metrics(nextBefore), metrics(nextAfter)],
       sharedLanes: [metrics(left), metrics(right)], distinctOnly: [metrics(distinctBefore), metrics(distinctAfter)],
