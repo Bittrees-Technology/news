@@ -175,7 +175,9 @@ try{
  const corrected=await linked();
  assert.equal(pair(corrected,'cross alpha','cross beta'),undefined);
  assert.deepEqual((await semanticMap(null,'','range focus','','','',false,false,'72h')).aliases,['Zeta Focus']);
- await reviewRefreshFixture({db,add,id});
+ // The editorial review fixture meters a Unix socket. Hosted reader checks
+ // use the disposable PostgreSQL service's loopback TCP connection.
+ if(!process.argv.includes('--reader-only'))await reviewRefreshFixture({db,add,id});
  console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
 }finally{
  await db.end();
