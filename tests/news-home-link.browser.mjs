@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { gzipSync } from 'node:zlib';
 import ts from 'typescript';
 
 const repo = resolve(import.meta.dirname, '..');
@@ -41,7 +42,7 @@ try {
   await put('components/candidate.js', compile(header, 'client.tsx'));
   await put('components/baseline.js', compile(header.replace(current, '<Link className="brand" href="/">'), 'client.tsx'));
   for (const file of [
-    'app/page.tsx', 'lib/browser-api.ts', 'lib/seo.ts', 'app/briefings/page.tsx', 'app/briefings/loading.tsx',
+    'app/page.tsx', 'lib/browser-api.ts', 'lib/seo.ts', 'lib/briefing-reader-display.ts', 'app/briefings/loading.tsx',
     'app/api/briefings/route.ts', 'app/story/[id]/page.tsx', 'components/briefing-reader.tsx',
     'components/briefing-links.tsx', 'lib/briefing-cursor.ts', 'lib/briefing-prefetch.ts', 'lib/briefing-links.ts',
     'lib/briefing-reader-appearance.ts', 'lib/briefing-appearance.ts', 'lib/reading-sync.ts',
@@ -49,6 +50,13 @@ try {
   ]) {
     await put(file.replace(/\.tsx?$/, '.js'), compile(await readFile(join(repo, file), 'utf8'), file));
   }
+  const openingPage = await readFile(join(repo, 'app/briefings/page.tsx'), 'utf8');
+  const projection = 'entries:batch.entries.map(briefingReaderEntry)';
+  assert.equal(openingPage.split(projection).length, 2);
+  await put('app/briefings/page.js', compile("import {cookies} from 'next/headers';\n" +
+    openingPage.replace(projection,
+      "entries:(await cookies()).get('fixture-lane')?.value==='payload-old'?batch.entries:batch.entries.map(briefingReaderEntry)"),
+    'app/briefings/page.tsx'));
   const reader = await readFile(join(repo, 'components/briefing-reader.tsx'), 'utf8');
   const defer = 'deferHiddenStorage:true,';
   const self = ',\n   sourceWrite:{origin:writeOrigin,onCommitted:()=>{if(pending)void load();}}';
@@ -258,6 +266,7 @@ try {
     return { prefetch, backgroundEditionLoads, session };
   }
 
+  await qualifyOpeningPayload();
   const guestBefore = await lane('baseline', false);
   const guestAfter = await lane('candidate', false);
   const memberBefore = await lane('baseline', true);
@@ -280,6 +289,32 @@ try {
   await rm(fixture, { recursive: true, force: true });
 }
 
+async function qualifyOpeningPayload() {
+  const old = await measure('payload-old', '3');
+  const current = await measure('payload-new', '4');
+  assert(current.identityBytes < old.identityBytes);
+  assert(current.gzipBytes < old.gzipBytes);
+  assert.deepEqual(current.calls, old.calls);
+  console.log('Briefings opening HTTP payload fixture', {old, current});
+
+  async function measure(lane, prefix) {
+    const before = (await briefingsTrace()).length;
+    const url = fixtureOrigin + '/briefings';
+    const response = await fetch(url, {headers: {cookie: 'fixture-lane=' + lane, 'Accept-Encoding': 'identity'}});
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert(html.includes('Fixture briefing 1'));
+    assert(html.includes('Fixture briefing 5'));
+    assert.equal(html.includes('Unused recorded notice for display payload test only.'), lane === 'payload-old');
+    const id = prefix.repeat(63) + '0';
+    await waitUntil(async () => (await briefingsTrace()).slice(before)
+      .some(row => row.name === 'appearance write' && row.rows[0].id === id), 'opening payload appearance write');
+    const calls = (await briefingsTrace()).slice(before).map(row => row.name);
+    assert.deepEqual(calls, ['latest', 'appearance lookup', 'appearance write']);
+    return {requests: 1, identityBytes: Buffer.byteLength(html), gzipBytes: gzipSync(html).length, calls};
+  }
+}
+
 async function writeBriefingsFixture() {
   await put('components/article-feedback.js', 'export function ArticleFeedback(){return null;}');
   await put('components/story-content.js', `
@@ -295,12 +330,26 @@ async function writeBriefingsFixture() {
     export async function fixtureEntries() {
       const lane = (await cookies()).get('fixture-lane')?.value;
       const prefix = ({baseline:'a',candidate:'b','baseline-signed':'d','candidate-signed':'e',
-        'auth-0':'f','auth-1':'9','own-baseline':'1','own-candidate':'2'})[lane] || 'b';
+        'auth-0':'f','auth-1':'9','own-baseline':'1','own-candidate':'2','payload-old':'3','payload-new':'4'})[lane] || 'b';
       return Array.from({length: 6}, (_, i) => {
         const id = prefix.repeat(63) + i;
         return {id, title: 'Fixture briefing ' + (i + 1), url: 'https://sources.invalid/' + id,
           briefing_published_at: '2026-01-02T00:00:00.000000Z',
-          document: {evidence: {revision: id}, briefing: {overview: 'Approved fixture overview'}}};
+          document: {evidence: {revision: id}, briefing: {overview: 'Approved fixture overview'}},
+          ...(lane?.startsWith('payload-') && {
+            evidence: {revision: id, retrievedAt: snapshot}, source_id: 'bbc-world', topic: 'Science',
+            excerpt: 'A publisher describes a public scientific observation.', authors: ['Fixture author'],
+            translation_key: id, briefing_semantic_approved: true, publication_ready: true,
+            document: {
+              id, version: 2, generatedAt: snapshot, model: 'fixture',
+              source: {url: 'https://sources.invalid/' + id, authors: ['Fixture author'],
+                publishedAt: snapshot, publication: 'Fixture source'},
+              evidence: {revision: id, retrievedAt: snapshot},
+              notice: 'Unused recorded notice for display payload test only.',
+              briefing: {overview: 'Approved fixture overview', points: ['A point from the source.'],
+                context: 'Context from publisher evidence.', limitations: 'The fixture is a partial observation.'},
+            },
+          })};
       });
     }
   `);
