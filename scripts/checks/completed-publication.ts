@@ -127,6 +127,18 @@ try{
   wire.on('dataRow',count);
   try{return {rows:await run(),bytes};}finally{wire.off('dataRow',count);}
  }
+ const watchHead=await briefingBatch(null,null,snapshot,'watch','bbc-world');
+ const head=watchHead.entries[0];
+ const beforeHistory=head.briefing_published_at+'~'+head.id;
+ const timedHistory=await dataBytes(()=>briefingBatch(beforeHistory,null,snapshot,'watch','bbc-world'));
+ const publicHistory=await dataBytes(()=>briefingBatch(beforeHistory,null,snapshot,'watch','bbc-world',false));
+ assert.ok(timedHistory.rows.entries.some(row=>typeof row.briefing_drafted_at==='string'));
+ assert.deepEqual(publicHistory.rows,{
+  ...timedHistory.rows,
+  entries:timedHistory.rows.entries.map(({briefing_drafted_at,...entry})=>entry),
+ });
+ assert.ok(publicHistory.bytes<timedHistory.bytes,'History needs the release clock but not the draft timestamp');
+ console.log('Watch History draft projection bytes',JSON.stringify({before:timedHistory.bytes,after:publicHistory.bytes}));
  const shown=new Map<string,unknown>((await briefingBatch(null,englishId,snapshot)).entries.map(i=>[i.id,i.document]));
  assert.equal(shown.size,1);
  const baseline=async(map:ReadonlyMap<string,unknown>)=>(await semanticSourceRows(d,[...map.keys()],snapshot))
