@@ -25,6 +25,7 @@ const briefing = {
 test("completed briefing evidence keeps public feed and approval parity over PostgreSQL", async () => {
   const local = process.env.NEWS_COMPLETED_CONTEXT_TEST_URL;
   assert.equal(local, "postgresql://integration:ci-only@127.0.0.1:5432/news_test");
+  process.env.DATABASE_URL = local;
   const pool = new pg.Pool({connectionString: local});
   const client = await pool.connect();
   const namespace = "completed_context_" + randomUUID().replaceAll("-", "");
@@ -117,7 +118,11 @@ test("completed briefing evidence keeps public feed and approval parity over Pos
         outbound: statements.reduce((total, s) => total + s.outbound, 0),
         inbound: statements.reduce((total, s) => total + s.inbound, 0)};
     }
-    const route = () => GET(request()).then(async r => ({status: r.status, cache: r.headers.get("cache-control"), body: await r.json()}));
+    const route = async () => {
+      const r = await GET(request());
+      assert.equal(r.status, 200, "the route must read the configured disposable database");
+      return {status: r.status, cache: r.headers.get("cache-control"), body: await r.json()};
+    };
     const before = await sample(true, route), after = await sample(false, route);
     assert.deepEqual(after.value, before.value);
     assert.equal(after.value.status, 200);
