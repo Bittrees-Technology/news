@@ -50,7 +50,8 @@
       "ops/news-translation-result-diagnostics": false,
       "ops/news-translation-result-disposition": false,
       "perf/briefings-opening-display-payload": false,
-      "perf/completed-briefing-context-projection": false
+      "perf/completed-briefing-context-projection": false,
+      "perf/feed-semantic-alias-projection": false
     }
   }
 }
