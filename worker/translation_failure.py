@@ -48,3 +48,11 @@ def result_rejection_category(error, phase, result_url):
     if len(codes) == 1 and codes[0] in _RESULT_REJECTION_CODES:
         return codes[0]
     return 'unknown'
+
+
+
+def result_disposition(reply, *expected):
+    if (type(reply) is dict and reply.keys() == {'ok', 'disposition'} and reply['ok'] is True
+            and type(reply['disposition']) is str and reply['disposition'] in expected):
+        return reply['disposition']
+    return 'unconfirmed'

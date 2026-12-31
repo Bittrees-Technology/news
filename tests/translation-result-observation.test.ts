@@ -79,6 +79,7 @@ function fixture() {
     auth?: string;
     active?: boolean;
     path?: string;
+    receipt?: string;
   }) => {
     statements = [];
     active = options.active ?? true;
@@ -86,7 +87,7 @@ function fixture() {
       "https://fixture.invalid/api/" + (options.path ?? "editor/translation/result"),
       {
         method: "POST",
-        headers: { authorization: options.auth ?? "Bearer fixture" },
+        headers: { authorization: options.auth ?? "Bearer fixture", "X-News-Translation-Receipt": options.receipt ?? "" },
         body: options.raw ?? JSON.stringify(options.body ?? valid),
       },
     ));
@@ -129,6 +130,9 @@ test("authenticated translation results add only the exact allowed rejection hea
   });
   assert.deepEqual(await submit({ body: { ...valid, error: true, language: "und", title: undefined, summary: undefined } }), {
     status: 200, rejection: null, body: { ok: true }, statements: ["lease", "settle"],
+  });
+  assert.deepEqual(await submit({ receipt: "1" }), {
+    status: 200, rejection: null, body: { ok: true, disposition: "translated" }, statements: ["lease", "settle"],
   });
 });
 

@@ -181,7 +181,9 @@ export async function saveTranslation(
     throw new HttpError(409, "Translation lease is no longer active");
   if(b.deferred){
     const r=await d.query("UPDATE translations SET status='pending',attempts=greatest(0,attempts-1),lease=NULL,claimed_at=NULL,available_at=now()+interval '30 seconds' WHERE key=$1 AND lease=$2 AND status='working' AND claimed_at>now()-interval '40 minutes' RETURNING key",[b.key,b.lease]);
-    if(!r.rowCount)throw new HttpError(409,'Translation lease is no longer active');await recordOutcome(d,b.lease,'deferred');return {ok:true};
+    if (!r.rowCount) throw new HttpError(409, "Translation lease is no longer active");
+    await recordOutcome(d,b.lease,"deferred");
+    return { ok: true, disposition: "deferred" as const };
   }
   const rejected = !!b.error || (b.language !== 'en' && !translationNumbersSupported(active.payload, b));
   const result = rejected ? null : translatedResult(b, active.payload);
@@ -191,6 +193,7 @@ export async function saveTranslation(
   );
   if (!r.rowCount)
     throw new HttpError(409, "Translation lease is no longer active");
-  await recordOutcome(d,b.lease,rejected?(r.rows[0].status==='failed'?'review':'retry'):'translated');
-  return { ok: true };
+  const disposition = rejected ? (r.rows[0].status === "failed" ? "review" : "retry") : "translated";
+  await recordOutcome(d,b.lease,disposition);
+  return { ok: true, disposition };
  });}
