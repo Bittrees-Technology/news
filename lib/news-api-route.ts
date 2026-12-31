@@ -1,4 +1,4 @@
-import {apiWithReviewReceipt,type FencedStoryPin,type FencedStoryResult} from './api';
+import {apiWithReviewReceipt,type FencedStoryPin,type FencedStoryResult,type FencedTranslationResult} from './api';
 import type {FencedSemanticReview} from './briefing-listing-editorial-route';
 
 const publicationChanges=new Set([
@@ -13,16 +13,18 @@ type RouteEffects={
  fencedSemanticReview?:FencedSemanticReview;
  fencedStoryPin?:FencedStoryPin;
  fencedStoryResult?:FencedStoryResult;
+ fencedTranslationResult?:FencedTranslationResult;
 };
 
-export function newsApiRoute({after,invalidateWatch,refreshIndex,projectPublicEdition,fencedSemanticReview,fencedStoryPin,fencedStoryResult}:RouteEffects){
+export function newsApiRoute({after,invalidateWatch,refreshIndex,projectPublicEdition,fencedSemanticReview,fencedStoryPin,fencedStoryResult,fencedTranslationResult}:RouteEffects){
  return async function handle(request:Request){
   let reviewedItem:string|undefined;
-  const response=await apiWithReviewReceipt(request,id=>{reviewedItem=id;},projectPublicEdition,fencedSemanticReview,fencedStoryPin,fencedStoryResult);
+  const response=await apiWithReviewReceipt(request,id=>{reviewedItem=id;},projectPublicEdition,fencedSemanticReview,fencedStoryPin,fencedStoryResult,fencedTranslationResult);
   const path=new URL(request.url).pathname;
   // The enrolled candidate's durable source journal owns publication and
   // downstream delivery. A replay must not schedule legacy callbacks.
   if(fencedSemanticReview&&request.method==='POST'&&path==='/api/staff/briefing-semantic-reviews')return response;
+  if(fencedTranslationResult&&request.method==='POST'&&path==='/api/editor/translation/result')return response;
   const published=request.method==='POST' && publicationChanges.has(path);
   if(response.ok && published){
    // Publication has committed. A cache outage must never prompt a duplicate write.

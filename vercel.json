@@ -50,7 +50,10 @@
       "perf/top-three-reuse-ranking": false,
       "test/news-main-fence-compatibility": false,
       "test/news-collector-workload-binding": false,
-      "test/news-collector-commit-ordering": false
+      "test/news-collector-commit-ordering": false,
+      "ops/news-translation-result-diagnostics": false,
+      "ops/news-translation-result-disposition": false,
+      "test/news-guarded-translation-receipt-compatibility": false
     }
   }
 }

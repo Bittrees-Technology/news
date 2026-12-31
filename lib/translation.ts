@@ -215,10 +215,15 @@ export async function claimTranslation(transaction:typeof tx=tx,scope?:{expiredK
   const job=await recordClaim(d,publicJob('translation',row.key,row.payload,row.lease,row.priority));
   return {...row,queue_wait_ms:Math.max(0,Date.now()-new Date(row.created_at).getTime()),job};
  });}
+export type TranslationResultReceipt = {
+  ok: true;
+  disposition: "translated" | "retry" | "review" | "deferred";
+};
+
 export async function saveTranslation(
   b: z.infer<typeof translationResultSchema>,
   transaction:typeof tx=tx,
-) {return transaction(async d=>{
+): Promise<TranslationResultReceipt> {return transaction(async d=>{
   const active = (
     await d.query(
       "SELECT payload FROM translations WHERE key=$1 AND lease=$2 AND status='working' AND claimed_at>now()-interval '40 minutes'",
@@ -229,7 +234,9 @@ export async function saveTranslation(
     throw new HttpError(409, "Translation lease is no longer active");
   if(b.deferred){
     const r=await d.query("UPDATE translations SET status='pending',attempts=greatest(0,attempts-1),lease=NULL,claimed_at=NULL,available_at=now()+interval '30 seconds' WHERE key=$1 AND lease=$2 AND status='working' AND claimed_at>now()-interval '40 minutes' RETURNING key",[b.key,b.lease]);
-    if(!r.rowCount)throw new HttpError(409,'Translation lease is no longer active');await recordOutcome(d,b.lease,'deferred');return {ok:true};
+    if (!r.rowCount) throw new HttpError(409, "Translation lease is no longer active");
+    await recordOutcome(d,b.lease,"deferred");
+    return { ok: true, disposition: "deferred" };
   }
   const rejected = !!b.error || (b.language !== 'en' && !translationNumbersSupported(active.payload, b));
   const result = rejected ? null : translatedResult(b, active.payload);
@@ -239,6 +246,7 @@ export async function saveTranslation(
   );
   if (!r.rowCount)
     throw new HttpError(409, "Translation lease is no longer active");
-  await recordOutcome(d,b.lease,rejected?(r.rows[0].status==='failed'?'review':'retry'):'translated');
-  return { ok: true };
+  const disposition = rejected ? (r.rows[0].status === "failed" ? "review" : "retry") : "translated";
+  await recordOutcome(d,b.lease,disposition);
+  return { ok: true, disposition };
  });}
