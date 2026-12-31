@@ -56,6 +56,9 @@ export async function semanticMap(source:string|null, search:string, term:string
   }
   const selection=key?visible+' AND d.terms ? $3':documents+' CROSS JOIN LATERAL jsonb_each(d.terms) t '+filter+
     " AND d.published_at>now()-interval '8 days' AND jsonb_typeof(t.value)='object'";
+  const aliasProjection=key&&!overview
+    ? ", (array_agg(DISTINCT value->>'phrase' ORDER BY value->>'phrase') FILTER(WHERE value->>'alias'='true'))[1:12] AS term_aliases"
+    : '';
   const terms=(await db.query(`WITH hits AS (
      SELECT ${key?'$3::text AS key,d.terms->$3 AS value':'t.key,t.value'},d.family,d.origin,d.copy_key,d.published_at,
        floor(extract(epoch FROM (now()-d.published_at))/86400)::int AS day ${selection}),
@@ -65,14 +68,12 @@ export async function semanticMap(source:string|null, search:string, term:string
    trends AS (SELECT key,coalesce(max(origins) FILTER(WHERE day=0),0)::int AS recent,
       round(coalesce(sum(origins) FILTER(WHERE day BETWEEN 1 AND ${baselineDays}),0)/${baselineDays}.0,2)::float8 AS baseline FROM daily GROUP BY key),
    counts AS (SELECT key,min(coalesce(value->>'label',key)) AS label,min(published_at) AS first_seen,max(published_at) AS last_seen,
-      count(*)::int AS reports,count(DISTINCT family)::int AS publishers,
-      (array_agg(DISTINCT value->>'phrase' ORDER BY value->>'phrase') FILTER(WHERE value->>'alias'='true'))[1:12] AS term_aliases
+      count(*)::int AS reports,count(DISTINCT family)::int AS publishers${aliasProjection}
       FROM hits GROUP BY key)
    SELECT c.*,coalesce(t.recent,0) AS recent,coalesce(t.baseline,0) AS baseline FROM counts c LEFT JOIN trends t USING(key)
    ORDER BY (coalesce(t.recent,0)>=2 AND t.recent>t.baseline) DESC,
      coalesce(t.recent,0)-coalesce(t.baseline,0) DESC,c.publishers DESC,c.last_seen DESC,c.key LIMIT 32`,
     key?[...base,key]:base)).rows;
-  const aliases:string[]=terms[0]?.term_aliases??[];
   const result={ready,updatedAt:state?.updated_at??null,terms:terms.map(({term_aliases,...rest})=>rest)};
   if(!key||!terms.length)return {...result,connections:[],pairConnections:[],aliases:[],evidence:[]};
   const from=visible+" AND d.terms ? $3";
@@ -129,6 +130,7 @@ export async function semanticMap(source:string|null, search:string, term:string
      ORDER BY d.published_at DESC,d.item_id DESC LIMIT 13`,[...base,key,other,cursor?.time??null,cursor?.id??null])).rows;
   const unpack=(value:any)=>Array.isArray(value)?{phrase:value[0],field:value[1],kind:'word'}:value;
   const evidence=rows.slice(0,12).map(({cursor:_cursor,term,related,...row})=>({...row,term:unpack(term),related:unpack(related)}));
+  const aliases:string[]=terms[0].term_aliases??[];
   return {...result,connections,pairConnections,aliases,evidence,nextEvidence:rows.length>12?rows[11].cursor:null};
  });
 }
