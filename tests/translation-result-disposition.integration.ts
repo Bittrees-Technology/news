@@ -136,8 +136,8 @@ test("translation receipts describe committed results on disposable PostgreSQL",
     const rollback = await claim();
     await pool().query("ALTER TABLE public_job_events ADD CONSTRAINT fixture_block_event CHECK (false) NOT VALID");
     const unavailable = await submit(rollback, valid);
-    assert.equal(unavailable.status, 500);
-    assert.deepEqual(Object.keys(await unavailable.json()), ["error"]);
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(await unavailable.json(), { error: "This operation could not be completed. Please try again." });
     const unchanged = await state(rollback);
     assert.equal(unchanged.status, "working");
     assert.equal(unchanged.result, null);
