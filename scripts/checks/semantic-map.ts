@@ -148,7 +148,10 @@ try{
    [13,'independent-d','copy-c',['cross outside']],
  ] as const;
  for(const [n,origin,copy,names] of secondary){
-  const tags=Object.fromEntries(['range focus',...names].map(label=>[label,tag(label)]));
+  const tags={
+    ...Object.fromEntries(names.map(label=>[label,tag(label)])),
+    'range focus':{...tag('range focus'),alias:true,phrase:n===13?'Archive Focus':n===11?'Alpha Focus':'Zeta Focus'},
+  };
   await db.query("UPDATE news_semantic_documents SET terms=$2,origin=$3,copy_key=$4,published_at=now()-CASE WHEN $5::boolean THEN interval '73 hours' ELSE interval '1 minute' END WHERE item_id=$1",
    [id(n),JSON.stringify(tags),origin,copy,n===13]);
  }
@@ -160,17 +163,30 @@ try{
  assert.equal(pair(cluster,'cross alpha','cross solo'),undefined); // only one report
  assert.ok(!cluster.connections.some(row=>row.key==='cross outside'));
  assert.ok(cluster.pairConnections.length<=20);
+ const selected=await semanticMap(null,'','range focus','','','',false,false,'72h');
+ assert.deepEqual(selected.aliases,['Alpha Focus','Zeta Focus']);
+ assert.deepEqual(cluster.aliases,[]);
+ assert.deepEqual(cluster.terms,selected.terms);
+ assert.deepEqual(cluster.pairConnections,selected.pairConnections);
+ const recent=await semanticMap(null,'','','','','',true,false,'72h');
+ assert.deepEqual(recent.aliases,[]);
+ assert.deepEqual(recent.terms.find(row=>row.key==='range focus'),selected.terms[0]);
+ assert.deepEqual((await semanticMap(null,'','range focus','')).aliases,['Alpha Focus','Archive Focus','Zeta Focus']);
  // A changed source drops the stale occurrence before the asynchronous indexer runs.
  await db.query("UPDATE items SET title='New exact source revision' WHERE id=$1",[id(11)]);
- assert.equal(pair(await linked(),'cross alpha','cross beta'),undefined);
+ const corrected=await linked();
+ assert.equal(pair(corrected,'cross alpha','cross beta'),undefined);
+ assert.deepEqual((await semanticMap(null,'','range focus','','','',false,false,'72h')).aliases,['Zeta Focus']);
  if(process.argv.includes('--publisher-fixture')){
   await semanticOverviewPublisherFixture(db,id(13));
   await add(840,'observador','Nova central solar em Lisboa','Uma empresa anunciou um projeto novo.',0);
   await add(841,'observador','Nova evidência de investigação','Dados divulgados descrevem o estudo.',0);
   await db.query('UPDATE story_documents SET document=NULL,generated_at=NULL WHERE item_id=$1',[id(841)]);
   await semanticWriterGateFixture(db,id(10),id(6),id(840),id(841));
+ }else if(!process.argv.includes('--reader-only')){
+  // The editorial review fixture meters a Unix socket.
+  await reviewRefreshFixture({db,add,id});
  }
- else await reviewRefreshFixture({db,add,id});
  console.log('Verified approved archive history, source filtering, affiliation, syndication, trend baseline, corrections, translation approval and withdrawal, and idempotent backfill.');
 }finally{
  await db.end();

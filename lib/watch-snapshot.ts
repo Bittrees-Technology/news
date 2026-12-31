@@ -5,9 +5,12 @@ import {watchStories} from './watch-desk';
 
 export async function watchPage(before:string|null=null,sourceId?:string) {
   const now=new Date();
-  const {entries,next}=await briefingBatch(before,null,now.toISOString(),'watch',sourceId);
+  // Only the Wire and RSS head can record first appearances.
+  const recordAppearance=before===null;
+  const {entries,next}=await briefingBatch(before,null,now.toISOString(),'watch',sourceId,recordAppearance);
   const byId=new Map((await reviewedCoverage(entries,'web')).map(i=>[i.id,i.coverage]));
   const stories=watchStories(entries.map(i=>({...i,coverage:byId.get(i.id)})),now.valueOf());
+  if(!recordAppearance)return {stories,next,appearances:[]};
   const releases=new Map(entries.map(i=>[i.id,{id:i.id,draft:i.briefing_drafted_at,approval:i.briefing_published_at}]));
   const appearances=stories.flatMap(s=>{
     const release=releases.get(s.id);

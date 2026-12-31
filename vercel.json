@@ -58,7 +58,12 @@
       "ops/news-feed-admission-intake": false,
       "test/feed-news-admission-integration": false,
       "test/feed-main-stack-compatibility": false,
-      "test/feed-guarded-translation-stack": false
+      "test/feed-guarded-translation-stack": false,
+      "perf/briefings-opening-display-payload": false,
+      "perf/completed-briefing-context-projection": false,
+      "perf/feed-semantic-alias-projection": false,
+      "perf/feed-history-appearance-projection": false,
+      "test/feed-main-117-compatibility": false
     }
   }
 }
