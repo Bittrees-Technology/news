@@ -52,7 +52,8 @@
       "perf/briefings-opening-display-payload": false,
       "perf/completed-briefing-context-projection": false,
       "perf/feed-semantic-alias-projection": false,
-      "perf/feed-history-appearance-projection": false
+      "perf/feed-history-appearance-projection": false,
+      "perf/feed-watch-term-key-reuse": false
     }
   }
 }

@@ -9,13 +9,25 @@ import {semanticGroup,semanticTerms,termKey} from './semantic-terms';
 
 const deskUrl='https://feed.bittrees.org';
 const hour=3600000;
-export function watchTerms(item:Item, indexed=semanticTerms(item)) {
+function collectWatchTerms(item:Item, indexed:ReturnType<typeof semanticTerms>) {
   const evidence=Object.values(indexed);
+  const labels=new Set([
+    ...evidence.filter(e=>e.kind!=='category' && e.kind!=='word').map(e=>e.label),
+    ...articleTags(item),
+    ...evidence.map(e=>e.parent),
+    ...evidence.filter(e=>e.kind==='word').map(e=>e.label),
+  ]);
   const terms=new Map<string,string>();
-  for(const label of [...evidence.filter(e=>e.kind!=='category' && e.kind!=='word').map(e=>e.label),...articleTags(item),...evidence.map(e=>e.parent),...evidence.filter(e=>e.kind==='word').map(e=>e.label)]){
-    if(label && !['General','World'].includes(label) && !terms.has(termKey(label)))terms.set(termKey(label),label);
+  for(const label of labels){
+    if(!label || label==='General' || label==='World')continue;
+    const key=termKey(label);
+    if(!terms.has(key))terms.set(key,label);
   }
-  return [...terms.values()];
+  return terms;
+}
+
+export function watchTerms(item:Item, indexed=semanticTerms(item)) {
+  return [...collectWatchTerms(item,indexed).values()];
 }
 
 type PublishedItem=Item & {briefing_published_at:string;cid?:string;document?:{briefing?:{overview?:string}};quality_issue?:string};
@@ -41,9 +53,10 @@ export function watchStories(rows:PublishedItem[], now:number) {
     // Membership comes exclusively from current, reviewed coverage. Never export hidden reports.
     const group=i.coverage && i.coverage.reports.every(r=>ids.has(r.id)) ? i.coverage : undefined;
     const indexed=semanticTerms(i);
-    const terms=watchTerms(i,indexed);
-    const termGroups=Object.fromEntries(terms.flatMap(label=>{
-      const entry=indexed[termKey(label)];
+    const keyedTerms=collectWatchTerms(i,indexed);
+    const terms=[...keyedTerms.values()];
+    const termGroups=Object.fromEntries([...keyedTerms].flatMap(([key,label])=>{
+      const entry=indexed[key];
       const group=semanticGroup(entry?.kind??'category',entry?.parent);
       return group==='Words and phrases'?[]:[[label,group]];
     }));
