@@ -53,7 +53,8 @@
       "perf/completed-briefing-context-projection": false,
       "perf/feed-semantic-alias-projection": false,
       "perf/feed-history-appearance-projection": false,
-      "perf/feed-watch-term-key-reuse": false
+      "perf/feed-watch-term-key-reuse": false,
+      "perf/feed-wire-snapshot-validator": false
     }
   }
 }
