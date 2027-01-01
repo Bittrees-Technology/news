@@ -4,6 +4,7 @@ on:
     paths:
       - 'public/watch-desk/**'
       - 'app/watch-wire/**'
+      - 'lib/watch-desk.ts'
       - 'tests/watch-desk-wire-demand.browser.cjs'
       - '.github/workflows/watch-desk-browser.yml'
   push:
@@ -11,6 +12,7 @@ on:
     paths:
       - 'public/watch-desk/**'
       - 'app/watch-wire/**'
+      - 'lib/watch-desk.ts'
       - 'tests/watch-desk-wire-demand.browser.cjs'
       - '.github/workflows/watch-desk-browser.yml'
 permissions:

@@ -67,12 +67,20 @@ export function watchStories(rows:PublishedItem[], now:number) {
   });
 }
 
+// Match the shared XML encoder's ASCII replacements in one pass.
+const rssXmlCharacters=/[&<>"'\u0000-\u0008\u000b\u000c\u000e-\u001f]/g;
+const ascii=Array.from({length:128},(_,code)=>String.fromCharCode(code)).join('');
+const rssXmlReplacements=Object.fromEntries([...ascii.matchAll(rssXmlCharacters)].map(([character])=>[character,xml(character)]));
+function watchXml(text:string) {
+  return typeof text==='string'?text.replace(rssXmlCharacters,character=>rssXmlReplacements[character]):xml(text);
+}
+
 export function watchRss(stories:WatchStory[]) {
   const items=stories.map(s=>{
-    const attribution=`<p><a href="${xml(s.original)}">${xml(s.source)}</a>${s.license?' · <a href="'+xml(s.license)+'">Source license</a>':''}</p>`;
-    const description=xml('<p>'+xml(s.summary)+'</p>'+attribution);
-    const categories=[...s.terms.slice(0,24),...(s.breaking?['Breaking']:[])].map(t=>'<category>'+xml(t)+'</category>').join('');
-    return `<item><title>${xml(s.title)}</title><link>${xml(s.url)}</link><guid isPermaLink="false">tbn:${xml(s.id)}</guid><pubDate>${new Date(s.published).toUTCString()}</pubDate><description>${description}</description>${categories}</item>`;
+    const attribution=`<p><a href="${watchXml(s.original)}">${watchXml(s.source)}</a>${s.license?' · <a href="'+watchXml(s.license)+'">Source license</a>':''}</p>`;
+    const description=watchXml('<p>'+watchXml(s.summary)+'</p>'+attribution);
+    const categories=[...s.terms.slice(0,24),...(s.breaking?['Breaking']:[])].map(t=>'<category>'+watchXml(t)+'</category>').join('');
+    return `<item><title>${watchXml(s.title)}</title><link>${watchXml(s.url)}</link><guid isPermaLink="false">tbn:${watchXml(s.id)}</guid><pubDate>${new Date(s.published).toUTCString()}</pubDate><description>${description}</description>${categories}</item>`;
   }).join('');
   return `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>TBN Watch Desk</title><link>${deskUrl}/</link><atom:link href="${deskUrl}/rss.xml" rel="self" type="application/rss+xml"/><description>Published English briefings from The Bittrees News, newest first.</description><language>en</language>${items}</channel></rss>`;
 }
