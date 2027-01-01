@@ -3,7 +3,7 @@
 import sys,json,os,time,pathlib,urllib.request,logging,fcntl
 from briefing_recovery import PendingWrite, Backoff, transient, model_ready, watchdog
 from stage_metrics import report
-from archive_availability import archive_ready, defer_archive_error
+from archive_availability import ArchiveClaimWindow, archive_ready, defer_archive_error
 from worker_cadence import briefing_delay
 from briefing_quality import verify_source_job, briefing_request, evidence_review_signals, validate_briefing_content
 from briefing_failure import failure_category, failure_label
@@ -45,6 +45,7 @@ def pin(document):
 from idle_polling import IdlePolling
 idle_polling = IdlePolling(45, 60)
 recovery = Backoff()
+archive_claims = ArchiveClaimWindow() if archive_mode else None
 pending = PendingWrite(state / ("archive-pending.json" if archive_mode else "generation-pending.json"), api)
 while True:
  review_signals=[];timings={}
@@ -59,6 +60,9 @@ while True:
    logging.info('Local archive unavailable; waiting before claiming a briefing')
    time.sleep(60);continue
   job=api('claim',{'phase':'archive' if archive_mode else 'generation'})
+  if archive_claims is not None:
+   counts=archive_claims.observe(job,time.monotonic())
+   if counts is not None:logging.info('Archive claim outcomes: claimed=%d empty=%d',*counts)
   if not job:time.sleep(idle_polling.empty_delay());continue
   idle_polling.reset()
   timings={'queue':job.get('queue_wait_ms')}

@@ -35,6 +35,20 @@ def decode_json(stream, limit=None, status=None):
         raise EditorFailure("invalid_json", status) from None
 
 
+def response_media_class(response):
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return "missing"
+    content_type = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    if not content_type:
+        return "missing"
+    if content_type in ("text/html", "application/xhtml+xml"):
+        return "html"
+    if content_type == "application/json" or re.fullmatch(r"application/[a-z0-9._-]{1,80}\+json", content_type):
+        return "json"
+    return "other"
+
+
 def api(config, action, data, open_response=urlopen):
     request = Request(config["site"] + "/api/editor/" + action, data=json.dumps(data).encode(),
                       headers={"Authorization": "Bearer " + config["token"], "Content-Type": "application/json"})
@@ -42,7 +56,13 @@ def api(config, action, data, open_response=urlopen):
         with open_response(request, timeout=60) as response:
             status = response.status
             # A legacy source job has no server-enforced claim byte ceiling.
-            value = decode_json(response, None if action == "claim" else 4096, status)
+            try:
+                value = decode_json(response, None if action == "claim" else 4096, status)
+            except EditorFailure as error:
+                if error.category == "invalid_json":
+                    logging.warning("Editor response diagnostic: phase=%s_response status=%s media=%s",
+                                    action, status, response_media_class(response))
+                raise
     except HTTPError as error:
         status = error.code
         error.close()

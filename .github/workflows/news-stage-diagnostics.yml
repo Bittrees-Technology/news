@@ -6,6 +6,11 @@ on:
       - 'worker/excerpt_selection.py'
       - 'worker/idle_polling.py'
       - 'worker/test_editor_stage.py'
+      - 'worker/stories.py'
+      - 'worker/archive_availability.py'
+      - 'worker/test_archive_availability.py'
+      - 'worker/model_supervisor.py'
+      - 'worker/test_supervisor_outcomes.py'
       - 'lib/editor-worker.ts'
       - 'lib/publish.ts'
       - 'lib/grounding.ts'
@@ -29,5 +34,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: python3 -B -m unittest discover -s worker -p test_editor_stage.py
+      - run: |
+          python3 -B -m unittest discover -s worker -p test_editor_stage.py
+          python3 -B -m unittest discover -s worker -p test_archive_availability.py
+          python3 -B -m unittest discover -s worker -p test_supervisor_outcomes.py
       - run: node --test tests/news-stage-diagnostics.test.mjs tests/editor-worker-contract.test.mjs
