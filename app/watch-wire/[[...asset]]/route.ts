@@ -1,10 +1,9 @@
-import {createHash} from 'node:crypto';
 import {after} from 'next/server';
 import {unstable_cache} from 'next/cache';
 import {recordBriefingAppearances} from '@/lib/briefing-appearance';
 import {allSources} from '@/lib/catalog';
 import {parseBriefingCursor} from '@/lib/briefing-cursor';
-import {watchPage,watchSnapshot} from '@/lib/watch-snapshot';
+import {watchEtag,watchPage,watchSnapshot,watchWire} from '@/lib/watch-snapshot';
 import {semanticCoverage,semanticMap} from '@/lib/semantic-map';
 import {watchRss} from '@/lib/watch-desk';
 import {servedFeedProbe} from '@/lib/served-feed-probe';
@@ -40,17 +39,25 @@ export async function GET(req:Request,{params}:{params:Promise<{asset?:string[]}
       }
       return Response.json(await semanticMap(sourceId,search,term,related,after,before,params.get('view')!=='vocabulary',false,window),{headers:{'Cache-Control':'no-store'}});
     }
-    let page;
+    let page, etag:string|undefined;
     if(path==='history.json'){
       const before=params.get('before');
       if(!before||!parseBriefingCursor(before))return new Response('Invalid archive position',{status:400,headers:{'Cache-Control':'no-store'}});
       page=await watchPage(before,sourceId||undefined);
-    } else page=await watchSnapshot(sourceId);
-    const body=path==='rss.xml'?watchRss(page.stories):JSON.stringify({stories:page.stories,next:page.next});
-    const etag='"'+createHash('sha256').update(body).digest('hex')+'"';
+    } else {
+      const snapshot=await watchSnapshot(sourceId);
+      page=snapshot;
+      if(path==='wire.json')etag=snapshot.wireEtag;
+    }
+    let body:string|undefined;
+    if(etag===undefined){
+      body=path==='rss.xml'?watchRss(page.stories):watchWire(page);
+      etag=watchEtag(body);
+    }
     const headers={'Content-Type':path==='rss.xml'?'application/rss+xml; charset=utf-8':'application/json; charset=utf-8',
       'Cache-Control':'public, max-age=0, must-revalidate','Vercel-CDN-Cache-Control':'public, s-maxage=2, must-revalidate','ETag':etag};
     if(req.headers.get('if-none-match')?.split(',').some(t=>t.trim().replace(/^W\//,'')===etag))return new Response(null,{status:304,headers});
+    body??=watchWire(page);
     const response=new Response(body,{headers});
     if(path==='wire.json'||path==='rss.xml'){
       const at=Date.now(), releases=page.appearances;

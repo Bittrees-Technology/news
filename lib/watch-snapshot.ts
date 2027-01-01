@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {unstable_cache} from 'next/cache';
 import {briefingBatch} from './briefing-feed';
 import {reviewedCoverage} from './coverage-store';
@@ -20,5 +21,18 @@ export async function watchPage(before:string|null=null,sourceId?:string) {
   return {stories,next,appearances};
 }
 
-export const watchSnapshot=unstable_cache((sourceId:string|null)=>watchPage(null,sourceId||undefined),['public-watch-desk-page-v3'],
-  {revalidate:30,tags:['public-watch-desk']});
+type WatchPage=Awaited<ReturnType<typeof watchPage>>;
+// Entries written before the validator was introduced can still be read.
+type WatchSnapshot=WatchPage & {wireEtag?:string};
+
+export function watchWire({stories,next}:WatchPage) {
+  return JSON.stringify({stories,next});
+}
+export function watchEtag(body:string) {
+  return '"'+createHash('sha256').update(body).digest('hex')+'"';
+}
+
+export const watchSnapshot=unstable_cache(async(sourceId:string|null):Promise<WatchSnapshot>=>{
+  const page=await watchPage(null,sourceId||undefined);
+  return {...page,wireEtag:watchEtag(watchWire(page))};
+},['public-watch-desk-page-v3'],{revalidate:30,tags:['public-watch-desk']});

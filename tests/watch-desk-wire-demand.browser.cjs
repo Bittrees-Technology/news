@@ -25,36 +25,43 @@ if (overlay) {
   assets.set('/desk.js',readFileSync(join(overlay,'mobile-map-desk.js'),'utf8'));
 }
 
+function bindTracked(path, inputs, exported) {
+  const source=tracked(path);
+  const names=[...source.matchAll(/^import \{([\w,]+)\} from '[^']+';$/gm)].flatMap(match=>match[1].split(','));
+  assert.deepEqual(names.sort(),Object.keys(inputs).sort());
+  const js=stripTypeScriptTypes(source.replace(/^import .*;$/gm,'').replace(/^export /gm,''));
+  return new Function('inputs','const {'+names.join(',')+'}=inputs;\n'+js+'\nreturn {'+exported.join(',')+'};')(inputs);
+}
 function setupRoute() {
   const callbacks=[], receipts=[];
   let title='Fixture Opening';
   const date='2026-12-28T00:55:00.000Z';
   const itemId='a'.repeat(64);
   const releases=[{id:itemId,draft:'2026-12-28T00:50:00.000Z',approval:date}];
-  const snapshot=()=>({next:null,appearances:releases,
-    stories:[{id:itemId,title,summary:'Fixture briefing',published:date,sourceAt:date,
-      order:date+'~'+itemId,source:'Fixture publisher',terms:['Port','Freight'],thread:itemId,
-      url:'https://news.bittrees.org/briefings/fixture',original:'https://source.fixture.invalid/item'}]});
-  const unexpected=()=>assert.fail('Unexpected origin route');
-  const inputs={
+  const stories=()=>[{id:itemId,title,summary:'Fixture briefing',published:date,sourceAt:date,
+    order:date+'~'+itemId,source:'Fixture publisher',terms:['Port','Freight'],thread:itemId,
+    url:'https://news.bittrees.org/briefings/fixture',original:'https://source.fixture.invalid/item'}];
+  const snapshot=bindTracked('lib/watch-snapshot.ts',{
     createHash,
+    unstable_cache: handler=>handler,
+    briefingBatch:async()=>({entries:[{id:itemId,briefing_drafted_at:releases[0].draft,briefing_published_at:date}],next:null}),
+    reviewedCoverage:async entries=>entries,
+    watchStories:stories,
+  },['watchEtag','watchSnapshot','watchWire']);
+  const unexpected=()=>assert.fail('Unexpected origin route');
+  const {GET:get}=bindTracked('app/watch-wire/[[...asset]]/route.ts', {
+    ...snapshot,
     after: cb=>callbacks.push(cb),
     unstable_cache: handler=>handler,
     recordBriefingAppearances: async batch=>receipts.push(batch),
     allSources:[{id:'port-test',name:'Port Test'}],
     parseBriefingCursor:unexpected,
     watchPage:unexpected,
-    watchSnapshot:async()=>snapshot(),
     semanticCoverage:unexpected,
     semanticMap:unexpected,
     watchRss:unexpected,
     servedFeedProbe:{read:unexpected,remember(){}},
-  };
-  const trackedRoute=tracked('app/watch-wire/[[...asset]]/route.ts');
-  const names=[...trackedRoute.matchAll(/^import \{([\w,]+)\} from '[^']+';$/gm)].flatMap(match=>match[1].split(','));
-  assert.deepEqual(names.sort(),Object.keys(inputs).sort());
-  const js=stripTypeScriptTypes(trackedRoute.replace(/^import .*;$/gm,'').replace(/^export /gm,''));
-  const get= new Function('inputs','const {'+names.join(',')+'}=inputs;\n'+js+'\nreturn GET;')(inputs);
+  },['GET']);
   return {
     callbacks, receipts,
     response: (url, headers) => get(new Request('https://feed.bittrees.org'+url.pathname+url.search,{headers}),
