@@ -49,7 +49,7 @@ const historyQuery=(watch:boolean,byIds=false,opening=false,includeDraft=true)=>
    (NOT (${firstDraft} AND ${needsTranslation(englishIds)}) OR
       (tq.artifact_id IS NOT NULL AND tr.result->>'language'<>'en'
        AND nullif(btrim(tr.result->>'title'),'') IS NOT NULL
-       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready${narrow||opening?defaultApproval:''}
+       AND nullif(btrim(tr.result->>'summary'),'') IS NOT NULL)) AS translation_ready${narrow||opening||filterHolds?defaultApproval:''}
  FROM ${relation} d JOIN items i ON i.id=d.item_id
  LEFT JOIN quality_reviews q ON ${watch||narrow||opening?'':'d.published IS NULL AND '}q.task='briefing_semantics'
    AND q.artifact_id=i.id ${narrow||filterHolds||opening?'':"AND q.category='briefing_approved'"}
@@ -149,7 +149,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
  const scanSize=64;
  const initialSize=watch?52:16;
  const append=async(rows:ReaderWindowRow[])=>{
-  const published=watch?await publishedBriefingEntries(rows,db):await publishedOpeningEntries(rows,db);
+  const published=await publishedOpeningEntries(rows,db);
   entries.push(...(watch?published.filter(eligibleForWatch):published));
  };
  let firstWindow=true;
@@ -159,7 +159,7 @@ async function readBatch(db:ReaderDb,before:string|null,selected:string|null,sna
   // predicate are only needed inside SQL. Drop only byte-identical context.
   const watchFields=`id,source_id,owner_id,kind,title,url,topic,tags,authors,publication,
    excerpt,summary,CASE WHEN source_context COLLATE "C"=excerpt COLLATE "C" THEN NULL ELSE source_context END AS source_context,
-   published_at,fetched_at,date_basis,released_at,document,cid${includeDraft?',briefing_drafted_at':''}`;
+   published_at,fetched_at,date_basis,released_at,document,cid,opening_default_approval${includeDraft?',briefing_drafted_at':''}`;
   const pick=` SELECT ${watch?watchFields:'id,cid,publication_time,translation_ready,opening_default_approval'},${stampSql} AS briefing_published_at FROM history
    WHERE translation_ready AND publication_time<=$1 AND ($2::timestamptz IS NULL OR (publication_time,id)<($2,$3::text))
     ${sourceId?'AND source_id=$6':''}

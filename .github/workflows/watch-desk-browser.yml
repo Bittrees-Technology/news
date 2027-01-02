@@ -5,6 +5,7 @@ on:
       - 'public/watch-desk/**'
       - 'app/watch-wire/**'
       - 'lib/watch-desk.ts'
+      - 'lib/briefing-feed.ts'
       - 'tests/watch-desk-wire-demand.browser.cjs'
       - '.github/workflows/watch-desk-browser.yml'
   push:
@@ -13,6 +14,7 @@ on:
       - 'public/watch-desk/**'
       - 'app/watch-wire/**'
       - 'lib/watch-desk.ts'
+      - 'lib/briefing-feed.ts'
       - 'tests/watch-desk-wire-demand.browser.cjs'
       - '.github/workflows/watch-desk-browser.yml'
 permissions:
