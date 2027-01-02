@@ -55,7 +55,8 @@
       "perf/feed-history-appearance-projection": false,
       "perf/feed-watch-term-key-reuse": false,
       "perf/feed-wire-snapshot-validator": false,
-      "perf/feed-rss-single-pass": false
+      "perf/feed-rss-single-pass": false,
+      "perf/feed-watch-default-approval": false
     }
   }
 }
